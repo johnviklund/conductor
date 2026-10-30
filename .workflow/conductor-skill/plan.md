@@ -3,7 +3,6 @@ Created: 2026-10-30 · claude-opus-5-5
 Base:    0cdabaf
 Inputs:  .workflow/conductor-skill/brainstorm.md @ 9721518
 Status:  complete
-
 Docs read: none in scope, this repo has no PRODUCT.md or DESIGN.md
 Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,000: none
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
@@ -17,8 +16,9 @@ Session 1: T1, T2, T3
 Session 2: T4 prerequisite handoff; awaiting-human
 Session 3: T4 trial prepared; awaiting-human
 Session 4: T4 live verification failed; awaiting-human
+Session 5: T4 fresh trial prepared; awaiting-human
 Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
-Blocked: trial finished manually; T4 verification failed. See `receipts/t4-trial-1-failed.txt`; fresh conductor trial needed.
+Blocked: human starts `conductor trial` in `~/conductor-trial-2`. See `receipts/t4-handoff.md`; first trial preserved.
 ## Findings
 | # | What is true | What it changes |
 |---|---|---|
@@ -93,8 +93,8 @@ Delivers: B2, B3, B4, B5 · Blocked by: T1, T2, T3 · Lane: operator
 Runner: human
 Risk: costly
 Needs: j-skills run `model-overrides` landed, and `npx skills update -g` run on this server.
-Seam: a T3 thread in `~/conductor-trial` typing `conductor trial` → SKILL.md loop, T2 and T3 → `next_step()` in next-step.py → route.py, T1 → T3 `delegate_task`.
-Handoff: `receipts/t4-handoff.md`. The agent builds `~/conductor-trial` with a local bare origin, an AGENTS.md test command and a fixture brief: `Mode: unattended`, review overridden to `Anthropic · Sonnet 5.5` through `routing.md`, behaviours that yield one logic ticket and one human-run operator ticket. It plants a `waiting` D1, installs the conductor with `npx skills add`, and dry-runs next-step to show `blocker.decision: D1`. The human opens the thread, answers D1 and runs the operator step.
+Seam: a T3 thread in `~/conductor-trial-2` typing `conductor trial` → SKILL.md loop, T2 and T3 → `next_step()` in next-step.py → route.py, T1 → T3 `delegate_task`.
+Handoff: `receipts/t4-handoff.md`. The agent builds `~/conductor-trial-2` with a local bare origin, an AGENTS.md test command and a fixture brief: `Mode: unattended`, review overridden to `Anthropic · Sonnet 5.5` through `routing.md`, behaviours that yield one logic ticket and one human-run operator ticket. It plants a `waiting` D1, installs the conductor with `npx skills add`, and dry-runs next-step to show `blocker.decision: D1`. The human opens the thread, answers D1 and runs the operator step.
 Accept:
 - [ ] (live) Trial `next-step.py trial --json` → `phase: done`, and the conductor printed the `wrap.md` summary (B5)
 - [ ] (live) Trial decisions.md D1 → Status `answered`, its Answer holding the human's quoted words (B3)
