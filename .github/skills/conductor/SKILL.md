@@ -23,6 +23,7 @@ Invoke `plain` for human-facing messages. Run one slug per thread.
    Otherwise refuse and quote the missing or different line 6, requiring `Mode: unattended`.
 3. Keep the pending child taskId, last phase and ticket, and any human-wait schedule id
    in this thread across turns. On resume, handle that pending child before dispatching another.
+   Handling either human stop, decision or ticket, clears the stored last phase and ticket.
 
 ## Phase loop
 
@@ -41,7 +42,8 @@ Invoke `plain` for human-facing messages. Run one slug per thread.
    for decision and ticket blockers; stop naming any other blocker, including `findings`.
    With no blocker, `phase: done` prints this checkout's `.workflow/SLUG/wrap.md` summary
    and stops. `brainstorm`, `parked`, and unknown phases stop with their phase named.
-3. After a completed child, an unchanged phase and ticket with no blocker stops as `no progress`.
+3. Only on the first pass after a child completes, compare phase and ticket with the stored pair.
+   An unchanged pair with no blocker stops as `no progress`.
    Otherwise obtain ordered targets by running under `set -o pipefail`:
 
    ```bash

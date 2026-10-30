@@ -4,6 +4,12 @@ Base:    44c0b89
 Inputs:  .workflow/conductor-skill/review.md @ 44c0b89
 Status:  complete
 
+## Execution state
+Current: C1-T2 todo · writer: GPT-6.1 Sol
+C1-T1 @ 30fd6e4
+Baseline: 3 tests pass. No pre-existing failures.
+Uncommitted: execution records. Pending decision: none.
+
 ## Tickets
 ### C1-T1 — route.py catches only ValueError
 Delivers: B1 · Blocked by: none · Lane: logic
@@ -11,12 +17,13 @@ Fixes: C1-1 (P1)
 Budget: code -2 · tests +0
 Seam: `python3 .github/skills/conductor/scripts/route.py < step.json`, through `test_route.py`. No test changes: the null-model subtest already covers the guard once the broad catch is gone.
 Accept:
-- [ ] `route.py` catches only `ValueError` and reads the key as `step.get("key", "unknown")`, with no `isinstance` (B1)
-- [ ] Dropping `if not entry` in a throwaway worktree turns `test_unmapped_step` red (B1)
-- [ ] Empty stdin exits 1, stdout empty, stderr starting `unknown:` (B1)
+- [x] `route.py` catches only `ValueError` and reads the key as `step.get("key", "unknown")`, with no `isinstance` (B1)
+- [x] Dropping `if not entry` in a throwaway worktree turns `test_unmapped_step` red (B1)
+- [x] Empty stdin exits 1, stdout empty, stderr starting `unknown:` (B1)
 Verify: `python3 -m unittest discover -s .github/skills/conductor/scripts/tests && ! printf '' | python3 .github/skills/conductor/scripts/route.py` (pre: suite green, 3 tests; dropping `if not entry` survives)
 Skills: none
-Status: todo
+Status: done @ 30fd6e4
+Writer: GPT-6.1 Sol
 
 ### C1-T2 — No progress compares only the first pass after a child
 Delivers: B2, B3, B4 · Blocked by: none · Lane: logic
