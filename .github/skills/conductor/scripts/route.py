@@ -30,8 +30,8 @@ def main():
         result = targets(step)
         if not result:
             raise ValueError("no model maps to a T3 target")
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
-        key = step.get("key", "unknown") if isinstance(step, dict) else "unknown"
+    except ValueError as error:
+        key = step.get("key", "unknown")
         print(f"{key}: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result))
