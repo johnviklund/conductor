@@ -2,7 +2,7 @@ Command: workflow brainstorm conductor-skill
 Created: 2026-10-30 · claude-sonnet-5-5
 Base:    9721518
 Inputs:  none
-Status:  drafting
+Status:  complete
 Mode:    attended
 
 ## Problem
@@ -25,7 +25,8 @@ The `conductor` skill, run in a T3 Code thread, takes a slug whose brief says `M
 - D3 — children use `isolation: shared`; `run-worktree.py` stays the only worktree system (code: j-skills `references/worktrees.md`)
 - D4 — human stops are asked in the conductor thread and written to `decisions.md` — the live-question path (product call)
 - D5 — v1 drives unattended runs from plan to wrap; brainstorm and attended runs stay with the human (product call)
-- D6 — the model-to-T3 mapping is a stdlib Python script, not prose — the deterministic part is testable (proposed, confirm)
+- D6 — the model-to-T3 mapping is a stdlib Python script, not prose — the deterministic part is testable (product call)
+- D7 — layout mirrors j-skills: `.github/skills/conductor/` plus a `skills/conductor` symlink — `npx skills` installs it the same way (code: j-skills repo layout)
 
 ## Test seams
 - `scripts/route.py` CLI — observes B1 (new)
