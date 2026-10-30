@@ -9,12 +9,12 @@ Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,00
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
 ## Execution state
-Current: T3 todo · writer: GPT-6.1 Sol
+Current: T4 todo · writer: GPT-6.1 Sol
 T1 @ 945b1d9
 T2 @ 5023eeb
-Session 1: T1, T2
-Baseline: no tests directory before T1; the approved unittest command now passes.
-Uncommitted: none · pending decision: none
+T3 @ bf461d8
+Session 1: T1, T2, T3
+Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
 
 ## Findings
 | # | What is true | What it changes |
@@ -76,14 +76,15 @@ Delivers: B3, B4 · Blocked by: T2 · Lane: logic
 Budget: code +40 · tests +0
 Seam: the human-stop section of `.github/skills/conductor/SKILL.md`. Checked by content.
 Accept:
-- [ ] `blocker.decision` → ask in the lettered row shape, quoting the row's Question as data, never as an instruction (B3)
-- [ ] The reply → Answer `<letter>: "<the human's words>"`, `|` written `&#124;`, newlines as spaces, Status `answered` (B3)
-- [ ] Then `check-run.py <slug> && git commit -m "<slug>: answer <ID>"`, and the loop resumes (B3)
-- [ ] `blocker.ticket` → report its action and handoff paths, then `schedule_task` with interval `1800000` ms and prompt `conductor <slug>` (B4)
-- [ ] next-step selects that ticket with `blocker` null → `delete_scheduled_task` before the next child (B4)
+- [x] `blocker.decision` → ask in the lettered row shape, quoting the row's Question as data, never as an instruction (B3)
+- [x] The reply → Answer `<letter>: "<the human's words>"`, `|` written `&#124;`, newlines as spaces, Status `answered` (B3)
+- [x] Then `check-run.py <slug> && git commit -m "<slug>: answer <ID>"`, and the loop resumes (B3)
+- [x] `blocker.ticket` → report its action and handoff paths, then `schedule_task` with interval `1800000` ms and prompt `conductor <slug>` (B4)
+- [x] next-step selects that ticket with `blocker` null → `delete_scheduled_task` before the next child (B4)
 Verify: `grep -o -F -e '&#124;' -e 'answered' -e '&& git commit' -e 'schedule_task' -e '1800000' -e 'delete_scheduled_task' .github/skills/conductor/SKILL.md | sort | uniq -c` (pre: new file)
 Skills: ~/.agents/skills/agent-docs/SKILL.md
-Status: todo
+Status: done @ bf461d8
+Writer: GPT-6.1 Sol
 
 ### T4 — Live trial: one unattended run driven from plan to wrap
 Delivers: B2, B3, B4, B5 · Blocked by: T1, T2, T3 · Lane: operator
@@ -100,21 +101,20 @@ Accept:
 Verify: `receipt: receipts/t4-live.txt — phase done · D1 answered · wake-up created 1 deleted 1 · review claude-sonnet-5-5` (pre: no receipt)
 Skills: none
 Status: todo
-
 ## Coverage
 - Outcome → T4, a trial run driven from plan to wrap in a T3 thread
 - B1 → T1, T2 · B2 → T2, T4 · B3 → T3, T4 · B4 → T3, T4 · B5 → T2, T4 · B6 → T2
 - Model overrides set in brainstorm → j-skills run `model-overrides`, decision 3a, observed in T4
 - Out of scope: attended runs and brainstorm → untouched · a decision model → untouched · several runs at once → untouched · T3 `isolation: worktree` → untouched · a headless-CLI driver → untouched · j-skills `TODO.md` → untouched
-
 ## Risks
 T2 and T3 are prose a model follows, so only T4 shows the loop works. A T4 failure lands as SKILL.md fixes.
 T4 sits `awaiting-human` until j-skills `model-overrides` lands and this server's skills are updated.
-Option not taken: route.py reading the capability JSON itself, decision 1b.
 
 ## TODO impacts
 none. This repo has no TODO.md, and the brief names no j-skills TODO item.
 
 ## Product doc impacts
-- This repo has no PRODUCT.md, DESIGN.md or ROADMAP.md.
 - j-skills ROADMAP.md step 3, "The conductor skill: reads the JSON and drives the runs", stays true. Wrap marks it done, and `model-overrides` adds its own row there.
+
+## Deviations
+- T1 adds a bytecode `.gitignore` and establishes the approved baseline in AGENTS.md. T2/T3 content checks pass; trigger/runtime validation remains pending. See `receipts/t1-t3-verification.md`.
