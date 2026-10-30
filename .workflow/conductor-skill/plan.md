@@ -9,7 +9,11 @@ Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,00
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
 ## Execution state
-<filled by execute>
+Current: T2 todo · writer: GPT-6.1 Sol
+T1 @ 945b1d9
+Session 1: T1
+Baseline: no tests directory before T1; the approved unittest command now passes.
+Uncommitted: none · pending decision: none
 
 ## Findings
 | # | What is true | What it changes |
@@ -41,13 +45,14 @@ Delivers: B1 · Blocked by: none · Lane: logic
 Budget: code +50 · tests +45
 Seam: `python3 .github/skills/conductor/scripts/route.py < step.json` prints a JSON list of `delegate_task` targets. Tests read `scripts/tests/plan-step.json`, a copy of `receipts/plan-next-step.txt`. T1 also adds AGENTS.md, per F14.
 Accept:
-- [ ] The captured plan step → `claudeAgent claude-opus-5-5 {effort: high}`, `claudeAgent claude-sonnet-5-5 {effort: xhigh}`, `codex gpt-6-sol {reasoningEffort: xhigh}`, in that order (B1)
-- [ ] Model `OpenAI · GPT-6.1 Sol · medium` → first target `{"providerInstanceId": "codex", "model": "gpt-6.1-sol", "options": {"reasoningEffort": "medium"}}` (B1)
-- [ ] Model vendor `Google` → that entry is dropped, and the first fallback that maps comes first (B1)
-- [ ] No entry maps, including a step whose `model` is null → exit 1, stderr names the step's `key`, stdout empty (B1)
+- [x] The captured plan step → `claudeAgent claude-opus-5-5 {effort: high}`, `claudeAgent claude-sonnet-5-5 {effort: xhigh}`, `codex gpt-6-sol {reasoningEffort: xhigh}`, in that order (B1)
+- [x] Model `OpenAI · GPT-6.1 Sol · medium` → first target `{"providerInstanceId": "codex", "model": "gpt-6.1-sol", "options": {"reasoningEffort": "medium"}}` (B1)
+- [x] Model vendor `Google` → that entry is dropped, and the first fallback that maps comes first (B1)
+- [x] No entry maps, including a step whose `model` is null → exit 1, stderr names the step's `key`, stdout empty (B1)
 Verify: `python3 -m unittest discover -s .github/skills/conductor/scripts/tests && grep -c 'unittest discover -s .github/skills/conductor/scripts/tests' AGENTS.md` (pre: new file)
 Skills: none
-Status: todo
+Status: done @ 945b1d9
+Writer: GPT-6.1 Sol
 
 ### T2 — The conductor loop drives a run phase by phase
 Delivers: B2, B5, B6 · Blocked by: T1 · Lane: logic
