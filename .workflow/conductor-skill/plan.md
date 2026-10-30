@@ -16,8 +16,9 @@ T3 @ bf461d8
 Session 1: T1, T2, T3
 Session 2: T4 prerequisite handoff; awaiting-human
 Session 3: T4 trial prepared; awaiting-human
+Session 4: T4 live verification failed; awaiting-human
 Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
-Blocked: human runs `conductor trial` in `~/conductor-trial`; prerequisites satisfied. See `receipts/t4-handoff.md`.
+Blocked: trial finished manually; T4 verification failed. See `receipts/t4-trial-1-failed.txt`; fresh conductor trial needed.
 ## Findings
 | # | What is true | What it changes |
 |---|---|---|
@@ -40,7 +41,6 @@ Blocked: human runs `conductor trial` in `~/conductor-trial`; prerequisites sati
 | F17 | Reuse search: this repo has no code yet, so no helper exists to reuse. j-skills tests use stdlib unittest. | `route.py` tests use unittest under `.github/skills/conductor/scripts/tests/`. |
 | F18 | j-skills has no per-run model choice. ROUTING.md is global, `next-step.py --routing` takes one file, and phase-0-brainstorm.md writes no models. check-run.py:708 warns on a top-level run file outside its artifact list. | A brainstorm-time override needs a new place to live, see decision 3. |
 | F19 | Landed `model-overrides` uses a companion `routing.md`, rather than an inline brief override. Installed workflow supports it. | T4's brief names review on Sonnet 5.5; its `routing.md` sets that override. Live verification still checks the child's model. |
-
 ## Tickets
 
 ### T1 — route.py turns a step into ordered T3 targets

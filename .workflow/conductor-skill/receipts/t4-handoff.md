@@ -1,6 +1,13 @@
 # T4 live trial handoff
 
-## Ready
+## Latest verification
+
+The first trial finished through manually started workflow phases. It failed T4's conductor acceptance lines.
+See `receipts/t4-trial-1-failed.txt` for transcript links and literal checks. T4 remains `awaiting-human`.
+Preserve the completed trial. A fresh trial must load the conductor skill in the chosen runtime, then exercise delegation and scheduling.
+The setup details below describe the original fixture; do not restart its already-done slug as a retry.
+
+## Original preparation
 
 The prerequisite is satisfied. j-skills `origin/main` is `5804f53`, with `model-overrides` landed.
 The installed workflow supports `routing.md`; its run checker accepts the trial's review override.

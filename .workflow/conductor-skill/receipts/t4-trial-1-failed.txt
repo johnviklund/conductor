@@ -1,0 +1,47 @@
+T4 live verification: FAIL, 2026-10-31
+Writer: GPT-6.1 Sol
+Trial repo: /home/john/conductor-trial
+Trial HEAD: 77d49bdab2b3903398fcccfb19c9125fba29eb10
+
+Wrap transcript supplied by human:
+<t3-thread://v2/235ac3f6-079c-486b-ae3f-e6d92de0cc6d/f9543ed2-82bd-4d26-8ae1-954f44821787>
+Original conductor transcript, inspected in full via t3_thread_read activity:
+<t3-thread://v2/235ac3f6-079c-486b-ae3f-e6d92de0cc6d/8b2b2852-6338-4098-8065-47095f81d9c6>
+Operator execute transcript, inspected in full via t3_thread_read activity:
+<t3-thread://v2/235ac3f6-079c-486b-ae3f-e6d92de0cc6d/21e7736a-2d01-4183-82fd-223b58f9ae58>
+Review transcript, metadata and first messages read:
+<t3-thread://v2/235ac3f6-079c-486b-ae3f-e6d92de0cc6d/6665704a-f39f-4cf2-a311-6e8f9c47a7b0>
+
+Acceptance 1: partial. next-step.py trial --repo /home/john/conductor-trial --json
+returns phase done, and the standalone wrap thread prints a summary.
+The conductor itself did not drive the run to done or print that summary.
+Acceptance 2: FAIL. D1 Status is answered, but Answer is literally
+'d1 a, proceed', without the required letter and quoted-words format.
+The original user message is 'd1 a, proceed'. Expected a: "d1 a, proceed".
+Acceptance 3: FAIL. No schedule_task or delete_scheduled_task occurs in the
+original conductor or human-operator execute activity. No wake-up ID exists
+in those transcripts. The human resumed the operator ticket manually.
+Acceptance 4: FAIL. No delegate_task or conductor dispatch lines occur in
+the conductor activity. Project thread inventory shows user-created,
+parentless workflow threads. Review did use claude-sonnet-5-5, but it was
+started by the human with 'workflow review trial', not by the conductor.
+
+Observed setup gap: /home/john/.claude/skills/conductor was absent when
+checked on 2026-10-31; /home/john/.agents/skills/conductor existed.
+The original Claude conductor thread did not load conductor. Its first
+response said workflow needed an explicit workflow command, then its second
+turn loaded workflow and recorded D1. This is a failed conductor trial,
+not a successful loop demonstration. Missing Claude discovery is a likely
+cause; a fresh runtime trial is still needed after repairing installation.
+
+Checks: conductor unittest 3 pass; trial unittest 2 pass; run checker clean.
+T4 remains awaiting-human; no acceptance line checked. No successful
+receipts/t4-live.txt is created, so next-step continues reporting a blocker.
+Preserve this completed trial and failed evidence when preparing a retry.
+
+Remediation completed after verification: installed conductor explicitly for
+Claude Code with npx skills add johnviklund/conductor --global --yes
+--skill conductor --agent claude-code. Installer reports success;
+~/.claude/skills/conductor/SKILL.md matches this repo byte for byte, and
+its route.py and sibling workflow/scripts/next-step.py exist. This repairs
+the observed installation gap, but does not turn the first trial into a pass.
