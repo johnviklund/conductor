@@ -9,9 +9,10 @@ Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,00
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
 ## Execution state
-Current: T2 todo · writer: GPT-6.1 Sol
+Current: T3 todo · writer: GPT-6.1 Sol
 T1 @ 945b1d9
-Session 1: T1
+T2 @ 5023eeb
+Session 1: T1, T2
 Baseline: no tests directory before T1; the approved unittest command now passes.
 Uncommitted: none · pending decision: none
 
@@ -59,15 +60,16 @@ Delivers: B2, B5, B6 · Blocked by: T1 · Lane: logic
 Budget: code +70 · tests +0
 Seam: `.github/skills/conductor/SKILL.md`, read by a T3 thread on `conductor <slug>`, plus the `skills/conductor` symlink and a README install line. Checked by content.
 Accept:
-- [ ] Each pass runs the sibling workflow's `run-worktree.py where`, then `next-step.py --json` piped into `route.py` under `set -o pipefail` (B2)
-- [ ] One `orchestrator_capabilities` search per target `model`, in order; the first one listed is used; none listed → stop, naming the key (B1, B2)
-- [ ] `blocker` null, whatever `approval` says → print `▶ <phase> · <ticket> · <model id>`, then one `delegate_task` with `mode: "wait"`, `isolation: "shared"`, task the JSON `command` (B2)
-- [ ] Same phase and ticket after a child, no blocker → stop with `no progress`; a wait timeout ends the turn and reads `task_status` on wake (B2)
-- [ ] `phase: done` → print the `wrap.md` summary and stop (B5)
-- [ ] Brief line 6 is not `Mode: unattended` → refuse, naming that line; phase `brainstorm`, `parked`, blocker `findings` → stop, naming it (B6)
+- [x] Each pass runs the sibling workflow's `run-worktree.py where`, then `next-step.py --json` piped into `route.py` under `set -o pipefail` (B2)
+- [x] One `orchestrator_capabilities` search per target `model`, in order; the first one listed is used; none listed → stop, naming the key (B1, B2)
+- [x] `blocker` null, whatever `approval` says → print `▶ <phase> · <ticket> · <model id>`, then one `delegate_task` with `mode: "wait"`, `isolation: "shared"`, task the JSON `command` (B2)
+- [x] Same phase and ticket after a child, no blocker → stop with `no progress`; a wait timeout ends the turn and reads `task_status` on wake (B2)
+- [x] `phase: done` → print the `wrap.md` summary and stop (B5)
+- [x] Brief line 6 is not `Mode: unattended` → refuse, naming that line; phase `brainstorm`, `parked`, blocker `findings` → stop, naming it (B6)
 Verify: `readlink skills/conductor && grep -c '^name: conductor$' .github/skills/conductor/SKILL.md && grep -c 'npx skills add johnviklund/conductor' README.md && grep -o -F -e 'run-worktree.py where' -e 'set -o pipefail' -e 'orchestrator_capabilities' -e 'mode: "wait"' -e 'isolation: "shared"' -e 'no progress' -e 'task_status' -e 'wrap.md' -e 'Mode: unattended' .github/skills/conductor/SKILL.md | sort | uniq -c` (pre: new file)
 Skills: ~/.agents/skills/agent-docs/SKILL.md
-Status: todo
+Status: done @ 5023eeb
+Writer: GPT-6.1 Sol
 
 ### T3 — Human stops: waiting decisions and awaiting-human tickets
 Delivers: B3, B4 · Blocked by: T2 · Lane: logic
