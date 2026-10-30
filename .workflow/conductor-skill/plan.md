@@ -9,12 +9,14 @@ Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,00
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
 ## Execution state
-Current: T4 todo · writer: GPT-6.1 Sol
+Current: T4 awaiting-human · writer: GPT-6.1 Sol
 T1 @ 945b1d9
 T2 @ 5023eeb
 T3 @ bf461d8
 Session 1: T1, T2, T3
+Session 2: T4 prerequisite handoff; awaiting-human
 Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
+Blocked: land j-skills `model-overrides`, then run `npx skills update -g` on this server. See `receipts/t4-handoff.md`.
 
 ## Findings
 | # | What is true | What it changes |
@@ -100,7 +102,7 @@ Accept:
 - [ ] (live) The conductor's `▶` lines → one child per phase step, review on `claude-sonnet-5-5` per the override (B2)
 Verify: `receipt: receipts/t4-live.txt — phase done · D1 answered · wake-up created 1 deleted 1 · review claude-sonnet-5-5` (pre: no receipt)
 Skills: none
-Status: todo
+Status: awaiting-human
 ## Coverage
 - Outcome → T4, a trial run driven from plan to wrap in a T3 thread
 - B1 → T1, T2 · B2 → T2, T4 · B3 → T3, T4 · B4 → T3, T4 · B5 → T2, T4 · B6 → T2
@@ -112,9 +114,7 @@ T4 sits `awaiting-human` until j-skills `model-overrides` lands and this server'
 
 ## TODO impacts
 none. This repo has no TODO.md, and the brief names no j-skills TODO item.
-
 ## Product doc impacts
 - j-skills ROADMAP.md step 3, "The conductor skill: reads the JSON and drives the runs", stays true. Wrap marks it done, and `model-overrides` adds its own row there.
-
 ## Deviations
 - T1 adds a bytecode `.gitignore` and establishes the approved baseline in AGENTS.md. T2/T3 content checks pass; trigger/runtime validation remains pending. See `receipts/t1-t3-verification.md`.
