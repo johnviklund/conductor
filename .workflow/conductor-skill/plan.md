@@ -15,9 +15,9 @@ T2 @ 5023eeb
 T3 @ bf461d8
 Session 1: T1, T2, T3
 Session 2: T4 prerequisite handoff; awaiting-human
+Session 3: T4 trial prepared; awaiting-human
 Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
-Blocked: land j-skills `model-overrides`, then run `npx skills update -g` on this server. See `receipts/t4-handoff.md`.
-
+Blocked: human runs `conductor trial` in `~/conductor-trial`; prerequisites satisfied. See `receipts/t4-handoff.md`.
 ## Findings
 | # | What is true | What it changes |
 |---|---|---|
@@ -39,7 +39,7 @@ Blocked: land j-skills `model-overrides`, then run `npx skills update -g` on thi
 | F16 | check-run.py counts `*.md` files as receipts, line 65, so a SKILL.md ticket measures 0 code lines. | SKILL.md tickets budget their Markdown lines for size only and verify by `grep`. |
 | F17 | Reuse search: this repo has no code yet, so no helper exists to reuse. j-skills tests use stdlib unittest. | `route.py` tests use unittest under `.github/skills/conductor/scripts/tests/`. |
 | F18 | j-skills has no per-run model choice. ROUTING.md is global, `next-step.py --routing` takes one file, and phase-0-brainstorm.md writes no models. check-run.py:708 warns on a top-level run file outside its artifact list. | A brainstorm-time override needs a new place to live, see decision 3. |
-| F19 | `next-step.py` already returns `model` and `fallback[]` per run, so an override applied there reaches the conductor unchanged, decision 3a. | No conductor ticket handles overrides. T4's trial brief sets one and checks the child's model. |
+| F19 | Landed `model-overrides` uses a companion `routing.md`, rather than an inline brief override. Installed workflow supports it. | T4's brief names review on Sonnet 5.5; its `routing.md` sets that override. Live verification still checks the child's model. |
 
 ## Tickets
 
@@ -94,7 +94,7 @@ Runner: human
 Risk: costly
 Needs: j-skills run `model-overrides` landed, and `npx skills update -g` run on this server.
 Seam: a T3 thread in `~/conductor-trial` typing `conductor trial` → SKILL.md loop, T2 and T3 → `next_step()` in next-step.py → route.py, T1 → T3 `delegate_task`.
-Handoff: `receipts/t4-handoff.md`. The agent builds `~/conductor-trial` with a local bare origin, an AGENTS.md test command and a fixture brief: `Mode: unattended`, review overridden to `Anthropic · Sonnet 5.5`, behaviours that yield one logic ticket and one human-run operator ticket. It plants a `waiting` D1, installs the conductor with `npx skills add`, and dry-runs next-step to show `blocker.decision: D1`. The human opens the thread, answers D1 and runs the operator step.
+Handoff: `receipts/t4-handoff.md`. The agent builds `~/conductor-trial` with a local bare origin, an AGENTS.md test command and a fixture brief: `Mode: unattended`, review overridden to `Anthropic · Sonnet 5.5` through `routing.md`, behaviours that yield one logic ticket and one human-run operator ticket. It plants a `waiting` D1, installs the conductor with `npx skills add`, and dry-runs next-step to show `blocker.decision: D1`. The human opens the thread, answers D1 and runs the operator step.
 Accept:
 - [ ] (live) Trial `next-step.py trial --json` → `phase: done`, and the conductor printed the `wrap.md` summary (B5)
 - [ ] (live) Trial decisions.md D1 → Status `answered`, its Answer holding the human's quoted words (B3)
@@ -110,7 +110,7 @@ Status: awaiting-human
 - Out of scope: attended runs and brainstorm → untouched · a decision model → untouched · several runs at once → untouched · T3 `isolation: worktree` → untouched · a headless-CLI driver → untouched · j-skills `TODO.md` → untouched
 ## Risks
 T2 and T3 are prose a model follows, so only T4 shows the loop works. A T4 failure lands as SKILL.md fixes.
-T4 sits `awaiting-human` until j-skills `model-overrides` lands and this server's skills are updated.
+T4 sits `awaiting-human` until the human completes the prepared trial and its live receipt exists.
 
 ## TODO impacts
 none. This repo has no TODO.md, and the brief names no j-skills TODO item.
