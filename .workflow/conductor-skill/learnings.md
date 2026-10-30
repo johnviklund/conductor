@@ -1,2 +1,3 @@
 - [durable→memory] review — A broad `except` and a guard can mask each other: deleting either one alone leaves the suite green. Mutate each guard and each `except` member by name; a sampled sweep reported route.py's null-entry guard as killed. Second case of an untested guard; see the exam set's privacy-guard and Resolved-row cases.
 - [durable→eval] code-review — The writer, GPT-6.1 Sol, missed that `route.py:10` and the `AttributeError` catch at `route.py:33` mask each other, so 5 error-path mutants survive; the reviewer, Opus 5.5, caught it (C1-1).
+- [durable→skill] plan — A Verify written as `! cmd` proves only a nonzero exit, and a crash passes it too. When an acceptance line names an output literal, the Verify checks that literal (C2-1).
