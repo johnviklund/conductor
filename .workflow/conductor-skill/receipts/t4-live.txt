@@ -1,0 +1,45 @@
+T4 live verification: PASS, 2026-10-31
+Writer: GPT-6.1 Sol
+Trial repo: /home/john/conductor-trial-2
+Trial HEAD: e5a27da4b383ac70020712d5474d259172718dd3
+Conductor transcript:
+<t3-thread://v2/235ac3f6-079c-486b-ae3f-e6d92de0cc6d/74df7060-0d6f-453d-9503-077d59663b18>
+Source: t3_thread_read activity, all 49 items, positions 0-48.
+
+Verify: phase done · D1 answered · wake-up created 1 deleted 1 · review claude-sonnet-5-5
+
+Acceptance 1: PASS. Position 46 reruns next-step, gets done with blocker
+None, and prints wrap.md. Position 47 prints the conductor's final summary.
+Rechecked next-step JSON locally: phase done, blocker null.
+Acceptance 2: PASS. Position 10 human reply is 1a. Position 11 records
+D1 Status answered and Answer a: "1a", then check-run and commit 9007e04.
+Rechecked the literal row in trial decisions.md.
+Acceptance 3: PASS. Position 26 schedule_task creates exactly one bound
+30-minute interval wake with prompt conductor trial, ID
+scheduled-task:a06d4194-84cb-455a-a095-71b330a8e1ce.
+Position 29 human says I ran the command. Position 30 next-step selects
+T2 with blocker null and reads the receipt. Position 33
+ delete_scheduled_task returns deleted: true for that same ID, before
+position 35 dispatches the receipt-check child. Counts: created 1, deleted 1.
+Rechecked receipt bytes: approved: Hello, Ada! plus exactly one newline.
+Acceptance 4: PASS. Dispatch positions 15,21,34,39,43 each precede exactly
+one child at positions 16,22,35,40,44. All use mode wait and isolation shared;
+all return completed, with no pending child, question or approval.
+- Position 16: plan, claude-opus-5-5, effort high, task suffix 8998f9f7-5a49-472e-b9e9-3a010f1578c3.
+- Position 22: execute T1, gpt-6.1-sol, reasoningEffort high, task suffix 30ba4610-6418-4cab-9a3a-7e9ca8333263.
+- Position 35: execute T2, gpt-6.1-sol, reasoningEffort high, task suffix 41bc949d-1e34-4d24-8656-98b995e0364f.
+- Position 40: review, claude-sonnet-5-5, effort xhigh, task suffix 861d0c43-5d6d-4671-be25-382dfe6b2da0.
+- Position 44: wrap, claude-sonnet-5-5, effort medium, task suffix a5c074c8-88c9-4070-ab41-79b97ceba71b.
+Review routing.md requests Anthropic · Sonnet 5.5 · xhigh. Position 37
+next-step selects it; position 40 passes effort xhigh and the tool result
+confirms claude-sonnet-5-5 with effort xhigh. No fallback was used.
+
+Checks: conductor unittest 3 pass; trial unittest 2 pass; trial run check
+0 errors, 0 warnings. Original failed trial and its receipt preserved.
+Mutation: none; operator receipt verification.
+
+Noticed for review: position 5 ran route.py before handling D1 and got
+exit 1, then recovered by asking D1. Per-target capability searches repeat.
+The review child reports reasoning effort 30 despite requested xhigh;
+the delegation result confirms xhigh, so actual internal effort is not
+independently established. These do not invalidate T4's literal criteria.
