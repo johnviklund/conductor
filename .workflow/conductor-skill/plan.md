@@ -2,11 +2,11 @@ Command: workflow plan conductor-skill
 Created: 2026-10-30 · claude-opus-5-5
 Base:    0cdabaf
 Inputs:  .workflow/conductor-skill/brainstorm.md @ 9721518
-Status:  drafting
+Status:  complete
 
 Docs read: none in scope, this repo has no PRODUCT.md or DESIGN.md
 Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,000: none
-Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run
+Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
 ## Execution state
 <filled by execute>
