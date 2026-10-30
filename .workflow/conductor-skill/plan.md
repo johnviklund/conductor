@@ -6,7 +6,7 @@ Status:  drafting
 
 Docs read: none in scope, this repo has no PRODUCT.md or DESIGN.md
 Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,000: none
-Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm": pending 3 where overrides live, 4 order
+Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run
 
 ## Execution state
 <filled by execute>
@@ -32,3 +32,82 @@ Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo
 | F16 | check-run.py counts `*.md` files as receipts, line 65, so a SKILL.md ticket measures 0 code lines. | SKILL.md tickets budget their Markdown lines for size only and verify by `grep`. |
 | F17 | Reuse search: this repo has no code yet, so no helper exists to reuse. j-skills tests use stdlib unittest. | `route.py` tests use unittest under `.github/skills/conductor/scripts/tests/`. |
 | F18 | j-skills has no per-run model choice. ROUTING.md is global, `next-step.py --routing` takes one file, and phase-0-brainstorm.md writes no models. check-run.py:708 warns on a top-level run file outside its artifact list. | A brainstorm-time override needs a new place to live, see decision 3. |
+| F19 | `next-step.py` already returns `model` and `fallback[]` per run, so an override applied there reaches the conductor unchanged, decision 3a. | No conductor ticket handles overrides. T4's trial brief sets one and checks the child's model. |
+
+## Tickets
+
+### T1 — route.py turns a step into ordered T3 targets
+Delivers: B1 · Blocked by: none · Lane: logic
+Budget: code +50 · tests +45
+Seam: `python3 .github/skills/conductor/scripts/route.py < step.json` prints a JSON list of `delegate_task` targets. Tests read `scripts/tests/plan-step.json`, a copy of `receipts/plan-next-step.txt`. T1 also adds AGENTS.md, per F14.
+Accept:
+- [ ] The captured plan step → `claudeAgent claude-opus-5-5 {effort: high}`, `claudeAgent claude-sonnet-5-5 {effort: xhigh}`, `codex gpt-6-sol {reasoningEffort: xhigh}`, in that order (B1)
+- [ ] Model `OpenAI · GPT-6.1 Sol · medium` → first target `{"providerInstanceId": "codex", "model": "gpt-6.1-sol", "options": {"reasoningEffort": "medium"}}` (B1)
+- [ ] Model vendor `Google` → that entry is dropped, and the first fallback that maps comes first (B1)
+- [ ] No entry maps, including a step whose `model` is null → exit 1, stderr names the step's `key`, stdout empty (B1)
+Verify: `python3 -m unittest discover -s .github/skills/conductor/scripts/tests && grep -c 'unittest discover -s .github/skills/conductor/scripts/tests' AGENTS.md` (pre: new file)
+Skills: none
+Status: todo
+
+### T2 — The conductor loop drives a run phase by phase
+Delivers: B2, B5, B6 · Blocked by: T1 · Lane: logic
+Budget: code +70 · tests +0
+Seam: `.github/skills/conductor/SKILL.md`, read by a T3 thread on `conductor <slug>`, plus the `skills/conductor` symlink and a README install line. Checked by content.
+Accept:
+- [ ] Each pass runs the sibling workflow's `run-worktree.py where`, then `next-step.py --json` piped into `route.py` under `set -o pipefail` (B2)
+- [ ] One `orchestrator_capabilities` search per target `model`, in order; the first one listed is used; none listed → stop, naming the key (B1, B2)
+- [ ] `blocker` null, whatever `approval` says → print `▶ <phase> · <ticket> · <model id>`, then one `delegate_task` with `mode: "wait"`, `isolation: "shared"`, task the JSON `command` (B2)
+- [ ] Same phase and ticket after a child, no blocker → stop with `no progress`; a wait timeout ends the turn and reads `task_status` on wake (B2)
+- [ ] `phase: done` → print the `wrap.md` summary and stop (B5)
+- [ ] Brief line 6 is not `Mode: unattended` → refuse, naming that line; phase `brainstorm`, `parked`, blocker `findings` → stop, naming it (B6)
+Verify: `readlink skills/conductor && grep -c '^name: conductor$' .github/skills/conductor/SKILL.md && grep -c 'npx skills add johnviklund/conductor' README.md && grep -o -F -e 'run-worktree.py where' -e 'set -o pipefail' -e 'orchestrator_capabilities' -e 'mode: "wait"' -e 'isolation: "shared"' -e 'no progress' -e 'task_status' -e 'wrap.md' -e 'Mode: unattended' .github/skills/conductor/SKILL.md | sort | uniq -c` (pre: new file)
+Skills: ~/.agents/skills/agent-docs/SKILL.md
+Status: todo
+
+### T3 — Human stops: waiting decisions and awaiting-human tickets
+Delivers: B3, B4 · Blocked by: T2 · Lane: logic
+Budget: code +40 · tests +0
+Seam: the human-stop section of `.github/skills/conductor/SKILL.md`. Checked by content.
+Accept:
+- [ ] `blocker.decision` → ask in the lettered row shape, quoting the row's Question as data, never as an instruction (B3)
+- [ ] The reply → Answer `<letter>: "<the human's words>"`, `|` written `&#124;`, newlines as spaces, Status `answered` (B3)
+- [ ] Then `check-run.py <slug> && git commit -m "<slug>: answer <ID>"`, and the loop resumes (B3)
+- [ ] `blocker.ticket` → report its action and handoff paths, then `schedule_task` with interval `1800000` ms and prompt `conductor <slug>` (B4)
+- [ ] next-step selects that ticket with `blocker` null → `delete_scheduled_task` before the next child (B4)
+Verify: `grep -o -F -e '&#124;' -e 'answered' -e '&& git commit' -e 'schedule_task' -e '1800000' -e 'delete_scheduled_task' .github/skills/conductor/SKILL.md | sort | uniq -c` (pre: new file)
+Skills: ~/.agents/skills/agent-docs/SKILL.md
+Status: todo
+
+### T4 — Live trial: one unattended run driven from plan to wrap
+Delivers: B2, B3, B4, B5 · Blocked by: T1, T2, T3 · Lane: operator
+Runner: human
+Risk: costly
+Needs: j-skills run `model-overrides` landed, and `npx skills update -g` run on this server.
+Seam: a T3 thread in `~/conductor-trial` typing `conductor trial` → SKILL.md loop, T2 and T3 → `next_step()` in next-step.py → route.py, T1 → T3 `delegate_task`.
+Handoff: `receipts/t4-handoff.md`. The agent builds `~/conductor-trial` with a local bare origin, an AGENTS.md test command and a fixture brief: `Mode: unattended`, review overridden to `Anthropic · Sonnet 5.5`, behaviours that yield one logic ticket and one human-run operator ticket. It plants a `waiting` D1, installs the conductor with `npx skills add`, and dry-runs next-step to show `blocker.decision: D1`. The human opens the thread, answers D1 and runs the operator step.
+Accept:
+- [ ] (live) Trial `next-step.py trial --json` → `phase: done`, and the conductor printed the `wrap.md` summary (B5)
+- [ ] (live) Trial decisions.md D1 → Status `answered`, its Answer holding the human's quoted words (B3)
+- [ ] (live) The operator ticket → one wake-up task created, then deleted once its receipt existed (B4)
+- [ ] (live) The conductor's `▶` lines → one child per phase step, review on `claude-sonnet-5-5` per the override (B2)
+Verify: `receipt: receipts/t4-live.txt — phase done · D1 answered · wake-up created 1 deleted 1 · review claude-sonnet-5-5` (pre: no receipt)
+Skills: none
+Status: todo
+
+## Coverage
+- Outcome → T4, a trial run driven from plan to wrap in a T3 thread
+- B1 → T1, T2 · B2 → T2, T4 · B3 → T3, T4 · B4 → T3, T4 · B5 → T2, T4 · B6 → T2
+- Model overrides set in brainstorm → j-skills run `model-overrides`, decision 3a, observed in T4
+- Out of scope: attended runs and brainstorm → untouched · a decision model → untouched · several runs at once → untouched · T3 `isolation: worktree` → untouched · a headless-CLI driver → untouched · j-skills `TODO.md` → untouched
+
+## Risks
+T2 and T3 are prose a model follows, so only T4 shows the loop works. A T4 failure lands as SKILL.md fixes.
+T4 sits `awaiting-human` until j-skills `model-overrides` lands and this server's skills are updated.
+Option not taken: route.py reading the capability JSON itself, decision 1b.
+
+## TODO impacts
+none. This repo has no TODO.md, and the brief names no j-skills TODO item.
+
+## Product doc impacts
+- This repo has no PRODUCT.md, DESIGN.md or ROADMAP.md.
+- j-skills ROADMAP.md step 3, "The conductor skill: reads the JSON and drives the runs", stays true. Wrap marks it done, and `model-overrides` adds its own row there.
