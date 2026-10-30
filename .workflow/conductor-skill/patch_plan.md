@@ -5,11 +5,12 @@ Inputs:  .workflow/conductor-skill/review.md @ 44c0b89
 Status:  complete
 
 ## Execution state
-Current: C1-T3 todo · writer: GPT-6.1 Sol
+Current: all patch tickets done; ready for review · writer: GPT-6.1 Sol
 C1-T1 @ 30fd6e4
 C1-T2 @ 265adad
+C1-T3 @ 28213ac
 Baseline: 3 tests pass. No pre-existing failures.
-Uncommitted: execution records. Pending decision: none.
+Uncommitted: final execution records. Pending decision: none.
 
 ## Tickets
 ### C1-T1 — route.py catches only ValueError
@@ -45,8 +46,12 @@ Fixes: C1-3 (P2)
 Budget: code +0 · tests +0
 Seam: the awaiting-human section of `.github/skills/conductor/SKILL.md`. Checked by content. Blocked by C1-T2 only because both edit this file.
 Accept:
-- [ ] A retained wait schedule is deleted with `t3_code:delete_scheduled_task` before any child starts, whatever step the child runs (B4)
-- [ ] The rule that waits for next-step to select that same ticket is gone (B4)
+- [x] A retained wait schedule is deleted with `t3_code:delete_scheduled_task` before any child starts, whatever step the child runs (B4)
+- [x] The rule that waits for next-step to select that same ticket is gone (B4)
 Verify: `grep -c 'before any child starts' .github/skills/conductor/SKILL.md; grep -c 'selects that ticket' .github/skills/conductor/SKILL.md` (pre: 0, then 1; after: 1, then 0)
 Skills: ~/.agents/skills/agent-docs/SKILL.md
-Status: todo
+Status: done @ 28213ac
+Writer: GPT-6.1 Sol
+
+## Verification
+Receipt: `receipts/c1-verification.md`. All acceptance checks pass; no test assertions changed.
