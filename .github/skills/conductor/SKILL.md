@@ -95,7 +95,7 @@ and schedule `{type: "interval", everyMs: 1800000}`. Thirty minutes allows human
 without frequent cold starts. Retain the returned scheduledTaskId with the blocked ticket,
 report the next wake time, and end the turn. Reuse that id on repeated blocked wakes.
 On a wake or human reply, resolve the checkout and rerun next-step before acting.
-Once next-step selects that ticket with `blocker: null`, call `t3_code:delete_scheduled_task`
-with its retained id before starting the next child. Delete this wait schedule on done,
+Delete a retained wait schedule with `t3_code:delete_scheduled_task` before any child starts,
+whatever step it runs. Delete this wait schedule on done,
 parked, cancellation, or a terminal error too; report any cleanup failure. A wake grants
 no approval: the workflow's receipt check still decides whether the ticket can continue.

@@ -8,7 +8,7 @@ Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,00
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
 ## Execution state
-Current: patch cycle 1 executing; C1-T1 done · writer: GPT-6.1 Sol
+Current: patch cycle 1 executing; C1-T2 done · writer: GPT-6.1 Sol
 T1 @ 945b1d9
 T2 @ 5023eeb
 T3 @ bf461d8
@@ -19,7 +19,7 @@ Session 3: T4 trial prepared; awaiting-human
 Session 4: T4 live verification failed; awaiting-human
 Session 5: T4 fresh trial prepared; awaiting-human
 Session 6: T4 live verification passed
-Session 7: C1-T1
+Session 7: C1-T1, C1-T2
 Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
 Blocked: none. Live proof and review observations: `receipts/t4-live.txt`. First failed trial preserved.
 ## Findings

@@ -5,8 +5,9 @@ Inputs:  .workflow/conductor-skill/review.md @ 44c0b89
 Status:  complete
 
 ## Execution state
-Current: C1-T2 todo · writer: GPT-6.1 Sol
+Current: C1-T3 todo · writer: GPT-6.1 Sol
 C1-T1 @ 30fd6e4
+C1-T2 @ 265adad
 Baseline: 3 tests pass. No pre-existing failures.
 Uncommitted: execution records. Pending decision: none.
 
@@ -31,11 +32,12 @@ Fixes: C1-2 (P2)
 Budget: code +2 · tests +0
 Seam: phase loop step 3 and entry step 3 of `.github/skills/conductor/SKILL.md`. Checked by content.
 Accept:
-- [ ] Step 3 compares phase and ticket only on the first pass after a child completes (B2)
-- [ ] Each handled human stop, a decision and a ticket wait alike, clears the stored last phase and ticket, so the same ticket starts a child again (B3, B4)
+- [x] Step 3 compares phase and ticket only on the first pass after a child completes (B2)
+- [x] Each handled human stop, a decision and a ticket wait alike, clears the stored last phase and ticket, so the same ticket starts a child again (B3, B4)
 Verify: `grep -c 'first pass after a child completes' .github/skills/conductor/SKILL.md && grep -c 'clears the stored last phase and ticket' .github/skills/conductor/SKILL.md` (pre: 0 and 0)
 Skills: ~/.agents/skills/agent-docs/SKILL.md
-Status: todo
+Status: done @ 265adad
+Writer: GPT-6.1 Sol
 
 ### C1-T3 — Delete the wait schedule before any child starts
 Delivers: B4 · Blocked by: C1-T2 · Lane: logic
