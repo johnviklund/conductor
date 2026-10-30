@@ -2,26 +2,11 @@ Command: workflow plan conductor-skill
 Created: 2026-10-30 · claude-opus-5-5
 Base:    0cdabaf
 Inputs:  .workflow/conductor-skill/brainstorm.md @ 9721518
-Status:  complete
+Status: done
 Docs read: none in scope, this repo has no PRODUCT.md or DESIGN.md
 Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,000: none
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
-## Execution state
-Current: patch cycle 1 done; ready for review · writer: GPT-6.1 Sol
-T1 @ 945b1d9
-T2 @ 5023eeb
-T3 @ bf461d8
-T4 @ 474cf9c
-Session 1: T1, T2, T3
-Session 2: T4 prerequisite handoff; awaiting-human
-Session 3: T4 trial prepared; awaiting-human
-Session 4: T4 live verification failed; awaiting-human
-Session 5: T4 fresh trial prepared; awaiting-human
-Session 6: T4 live verification passed
-Session 7: C1-T1, C1-T2, C1-T3
-Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
-Blocked: none. Live proof and review observations: `receipts/t4-live.txt`. First failed trial preserved.
 ## Findings
 | # | What is true | What it changes |
 |---|---|---|

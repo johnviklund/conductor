@@ -2,7 +2,7 @@ Command: workflow brainstorm conductor-skill
 Created: 2026-10-30 · claude-sonnet-5-5
 Base:    9721518
 Inputs:  none
-Status:  complete
+Status: done
 Mode:    attended
 
 ## Problem

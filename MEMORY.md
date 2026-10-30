@@ -1,0 +1,1 @@
+- [masked-guards-survive-mutation](memory/masked-guards-survive-mutation.md) — a broad `except` and a guard mask each other; mutate each by name · occurrences 1 · 2026-10-31

@@ -2,7 +2,7 @@ Command: workflow review conductor-skill
 Created: 2026-10-31 · claude-opus-5-5
 Base:    54817f6
 Inputs:  .workflow/conductor-skill/plan.md @ 0cdabaf · .workflow/conductor-skill/patch_plan.md @ 44c0b89
-Status:  complete
+Status: done
 
 ## Coverage
 - [x] T1 — acceptance 4/4 tested and passing: `test_route.py`, 3 methods, 5 cases; AGENTS.md command count 1
