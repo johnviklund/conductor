@@ -6,7 +6,7 @@ Status:  drafting
 
 Docs read: none in scope, this repo has no PRODUCT.md or DESIGN.md
 Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,000: none
-Decisions: pending, 1 availability check · 2 trial repo
+Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm": pending 3 where overrides live, 4 order
 
 ## Execution state
 <filled by execute>
@@ -31,3 +31,4 @@ Decisions: pending, 1 availability check · 2 trial repo
 | F15 | npx skills installs workflow and conductor side by side in `~/.agents/skills/`. This server's workflow copy had no unattended.md until `npx skills update -g` ran today. git reads this private repo over https without a prompt. | The conductor finds `next-step.py` in the `workflow` folder beside its own. The trial installs with `npx skills add`. |
 | F16 | check-run.py counts `*.md` files as receipts, line 65, so a SKILL.md ticket measures 0 code lines. | SKILL.md tickets budget their Markdown lines for size only and verify by `grep`. |
 | F17 | Reuse search: this repo has no code yet, so no helper exists to reuse. j-skills tests use stdlib unittest. | `route.py` tests use unittest under `.github/skills/conductor/scripts/tests/`. |
+| F18 | j-skills has no per-run model choice. ROUTING.md is global, `next-step.py --routing` takes one file, and phase-0-brainstorm.md writes no models. check-run.py:708 warns on a top-level run file outside its artifact list. | A brainstorm-time override needs a new place to live, see decision 3. |
