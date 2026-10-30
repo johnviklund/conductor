@@ -8,17 +8,19 @@ Size: code 0 · tests 0 · ratio n/a · largest touched README.md 3 · over 1,00
 Decisions: 1a route.py lists targets, one search per id · 2a local scratch repo, local bare origin · human adds "I must be able to override models to use during brainstorm" · 3a overrides live in the brief, applied by next-step.py, built in j-skills run `model-overrides` · 4a plan now, only T4 waits for that run · 5a tickets approved
 
 ## Execution state
-Current: T4 awaiting-human · writer: GPT-6.1 Sol
+Current: all tickets done; ready for review · writer: GPT-6.1 Sol
 T1 @ 945b1d9
 T2 @ 5023eeb
 T3 @ bf461d8
+T4 @ 474cf9c
 Session 1: T1, T2, T3
 Session 2: T4 prerequisite handoff; awaiting-human
 Session 3: T4 trial prepared; awaiting-human
 Session 4: T4 live verification failed; awaiting-human
 Session 5: T4 fresh trial prepared; awaiting-human
+Session 6: T4 live verification passed
 Baseline: no tests directory before T1; unittest now passes. Uncommitted: none; no pending decision.
-Blocked: human starts `conductor trial` in `~/conductor-trial-2`. See `receipts/t4-handoff.md`; first trial preserved.
+Blocked: none. Live proof and review observations: `receipts/t4-live.txt`. First failed trial preserved.
 ## Findings
 | # | What is true | What it changes |
 |---|---|---|
@@ -42,7 +44,6 @@ Blocked: human starts `conductor trial` in `~/conductor-trial-2`. See `receipts/
 | F18 | j-skills has no per-run model choice. ROUTING.md is global, `next-step.py --routing` takes one file, and phase-0-brainstorm.md writes no models. check-run.py:708 warns on a top-level run file outside its artifact list. | A brainstorm-time override needs a new place to live, see decision 3. |
 | F19 | Landed `model-overrides` uses a companion `routing.md`, rather than an inline brief override. Installed workflow supports it. | T4's brief names review on Sonnet 5.5; its `routing.md` sets that override. Live verification still checks the child's model. |
 ## Tickets
-
 ### T1 — route.py turns a step into ordered T3 targets
 Delivers: B1 · Blocked by: none · Lane: logic
 Budget: code +50 · tests +45
@@ -56,7 +57,6 @@ Verify: `python3 -m unittest discover -s .github/skills/conductor/scripts/tests 
 Skills: none
 Status: done @ 945b1d9
 Writer: GPT-6.1 Sol
-
 ### T2 — The conductor loop drives a run phase by phase
 Delivers: B2, B5, B6 · Blocked by: T1 · Lane: logic
 Budget: code +70 · tests +0
@@ -72,7 +72,6 @@ Verify: `readlink skills/conductor && grep -c '^name: conductor$' .github/skills
 Skills: ~/.agents/skills/agent-docs/SKILL.md
 Status: done @ 5023eeb
 Writer: GPT-6.1 Sol
-
 ### T3 — Human stops: waiting decisions and awaiting-human tickets
 Delivers: B3, B4 · Blocked by: T2 · Lane: logic
 Budget: code +40 · tests +0
@@ -87,7 +86,6 @@ Verify: `grep -o -F -e '&#124;' -e 'answered' -e '&& git commit' -e 'schedule_ta
 Skills: ~/.agents/skills/agent-docs/SKILL.md
 Status: done @ bf461d8
 Writer: GPT-6.1 Sol
-
 ### T4 — Live trial: one unattended run driven from plan to wrap
 Delivers: B2, B3, B4, B5 · Blocked by: T1, T2, T3 · Lane: operator
 Runner: human
@@ -96,13 +94,14 @@ Needs: j-skills run `model-overrides` landed, and `npx skills update -g` run on 
 Seam: a T3 thread in `~/conductor-trial-2` typing `conductor trial` → SKILL.md loop, T2 and T3 → `next_step()` in next-step.py → route.py, T1 → T3 `delegate_task`.
 Handoff: `receipts/t4-handoff.md`. The agent builds `~/conductor-trial-2` with a local bare origin, an AGENTS.md test command and a fixture brief: `Mode: unattended`, review overridden to `Anthropic · Sonnet 5.5` through `routing.md`, behaviours that yield one logic ticket and one human-run operator ticket. It plants a `waiting` D1, installs the conductor with `npx skills add`, and dry-runs next-step to show `blocker.decision: D1`. The human opens the thread, answers D1 and runs the operator step.
 Accept:
-- [ ] (live) Trial `next-step.py trial --json` → `phase: done`, and the conductor printed the `wrap.md` summary (B5)
-- [ ] (live) Trial decisions.md D1 → Status `answered`, its Answer holding the human's quoted words (B3)
-- [ ] (live) The operator ticket → one wake-up task created, then deleted once its receipt existed (B4)
-- [ ] (live) The conductor's `▶` lines → one child per phase step, review on `claude-sonnet-5-5` per the override (B2)
+- [x] (live) Trial `next-step.py trial --json` → `phase: done`, and the conductor printed the `wrap.md` summary (B5)
+- [x] (live) Trial decisions.md D1 → Status `answered`, its Answer holding the human's quoted words (B3)
+- [x] (live) The operator ticket → one wake-up task created, then deleted once its receipt existed (B4)
+- [x] (live) The conductor's `▶` lines → one child per phase step, review on `claude-sonnet-5-5` per the override (B2)
 Verify: `receipt: receipts/t4-live.txt — phase done · D1 answered · wake-up created 1 deleted 1 · review claude-sonnet-5-5` (pre: no receipt)
 Skills: none
-Status: awaiting-human
+Status: done @ 474cf9c
+Writer: GPT-6.1 Sol
 ## Coverage
 - Outcome → T4, a trial run driven from plan to wrap in a T3 thread
 - B1 → T1, T2 · B2 → T2, T4 · B3 → T3, T4 · B4 → T3, T4 · B5 → T2, T4 · B6 → T2
@@ -110,11 +109,11 @@ Status: awaiting-human
 - Out of scope: attended runs and brainstorm → untouched · a decision model → untouched · several runs at once → untouched · T3 `isolation: worktree` → untouched · a headless-CLI driver → untouched · j-skills `TODO.md` → untouched
 ## Risks
 T2 and T3 are prose a model follows, so only T4 shows the loop works. A T4 failure lands as SKILL.md fixes.
-T4 sits `awaiting-human` until the human completes the prepared trial and its live receipt exists.
+T4 passed its fresh live trial. Runtime observations for review are in `receipts/t4-live.txt`.
 
 ## TODO impacts
 none. This repo has no TODO.md, and the brief names no j-skills TODO item.
 ## Product doc impacts
 - j-skills ROADMAP.md step 3, "The conductor skill: reads the JSON and drives the runs", stays true. Wrap marks it done, and `model-overrides` adds its own row there.
 ## Deviations
-- T1 adds a bytecode `.gitignore` and establishes the approved baseline in AGENTS.md. T2/T3 content checks pass; trigger/runtime validation remains pending. See `receipts/t1-t3-verification.md`.
+- T1 adds a bytecode `.gitignore` and establishes the approved baseline in AGENTS.md. T2/T3 content checks pass; fresh T4 runtime verification passes. See `receipts/t1-t3-verification.md`.

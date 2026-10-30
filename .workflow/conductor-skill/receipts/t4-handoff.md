@@ -1,6 +1,11 @@
 # T4 fresh trial handoff
 
-## Ready
+## Complete
+
+The fresh live trial passed verification on 2026-10-31. See `receipts/t4-live.txt`.
+The preparation and human steps below are retained as the handoff record.
+
+## Preparation
 
 The human approved a fresh trial after the first attempt failed verification.
 The completed first repo remains `/home/john/conductor-trial` at `77d49bdab2b3903398fcccfb19c9125fba29eb10`, with a clean tree.
@@ -45,4 +50,4 @@ After observing the live evidence, the executor writes `.workflow/conductor-skil
 - Dispatch lines and tool results show one child per phase step, with review on `claude-sonnet-5-5`.
 - Include the conductor thread link and final fresh-trial HEAD.
 
-T4 stays `awaiting-human` with its live acceptance lines unchecked until that evidence passes.
+The evidence passed; T4 is complete. The first failed trial remains preserved.
