@@ -12,7 +12,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 TESTS = REPO / ".github/skills/conductor/scripts/tests"
-OUT = Path("/tmp/conductor-drives-jflow-check-5")
+OUT = Path("/tmp/conductor-drives-jflow-check-6")
 OUT.mkdir(exist_ok=True)
 spec = importlib.util.spec_from_file_location("conductor_tests", TESTS / "test_conductor.py")
 tests = importlib.util.module_from_spec(spec)
@@ -49,7 +49,7 @@ def proof():
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imports.add(node.module.split(".")[0])
         allowed = {"argparse", "datetime", "json", "os", "re", "subprocess", "sys", "tempfile",
-                   "uuid", "pathlib", "shutil", "unittest", "conductor"}
+                   "uuid", "pathlib", "pty", "shutil", "unittest", "conductor"}
         assert imports <= allowed, (path, imports - allowed)
     assert sys.version_info[:2] == (3, 9), sys.version
     print("Row 9: PASS Python " + sys.version.split()[0] + "; driver/tests import only stdlib and local conductor")
@@ -147,6 +147,57 @@ def no_answer():
         print("NEGATIVE-ANSWER: explicit refusal committed as Yes: gate; live step started=1, expected=0")
     finally:
         case.doCleanups()
+
+
+def answers():
+    """Attack all wait points through both input paths, beyond the gate proof row."""
+    total = 0
+    for point in ("approach", "gate", "done"):
+        for terminal in (False, True):
+            for words in ("yes, but wait", " yes please ", "YES\u200b", "n", "\t", " \tYeS\t ", " Y "):
+                case = tests.ConductorTests()
+                case.setUp()
+                approved = words.strip().lower() in ("yes", "y")
+                try:
+                    constraints = {"approach": "- Ask first: choose an approach",
+                                   "gate": "- Gate: local live step", "done": ""}[point]
+                    checks = [["PROVED", "WAITING"], ["PROVED", "PROVED"]] if point == "gate" else [["PROVED", "PROVED"]]
+                    case.fixture(constraints=constraints, checks=checks,
+                                 extra="\n## Human checks\n- human checks the result\n")
+                    notes = case.repo / ".jflow/demo/notes.md"
+                    if point == "approach":
+                        notes.write_text("## Approach\nUse a local fixture.\n")
+                        case.git("add", str(notes))
+                        case.git("commit", "-qm", "posted approach")
+                    stopped = case.conduct()
+                    assert stopped.returncode == 2 and "Yes: " + point in stopped.stdout, stopped
+                    before = case.git("rev-parse", "HEAD")
+                    calls = case.calls()
+                    old_notes = notes.read_text() if notes.exists() else ""
+                    # A second empty line refuses any later wait point instead of leaving the pseudo-terminal waiting.
+                    typed = words + "\n" if approved else words
+                    result = case.conduct(typed=typed) if terminal else case.conduct("--answer", words)
+                    save("answer-" + str(total), result)
+                    if approved:
+                        assert result.returncode == (0 if point == "done" else 2), result
+                        assert [r["point"] for r in case.lines("answer")] == [point]
+                        approval = case.git("log", "--format=%H", "--grep", "Yes: " + point).splitlines()
+                        assert len(approval) == 1, approval
+                        assert case.git("show", "--format=", "--name-only", approval[0]) == ".jflow/demo/notes.md"
+                        assert ('Yes: ' + point + ' · "' + words.strip() + '"') in notes.read_text()
+                        assert len(case.calls()) > len(calls)
+                        if point != "done":
+                            assert "Yes: done" in result.stdout and "Yes: done" not in notes.read_text()
+                    else:
+                        assert result.returncode == 2 and "Not approved" in result.stdout, result
+                        assert case.calls() == calls and case.lines("answer") == []
+                        assert (notes.read_text() if notes.exists() else "") == old_notes
+                        assert case.git("diff", "--name-only", before, "HEAD") == ".jflow/demo/run.jsonl"
+                    total += 1
+                finally:
+                    case.doCleanups()
+        print("ANSWERS: PASS " + point + "; CLI and terminal; refusals start no step; only yes/y approves", flush=True)
+    print("ANSWERS: PASS " + str(total) + " cases; approvals commit notes alone and clear only their point")
 
 
 def logged_session_text():
@@ -350,10 +401,10 @@ def live():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "plain-session-text", "dirty-session-text", "dirty-resume-states", "negative-answer", "live"])
+    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "plain-session-text", "dirty-session-text", "dirty-resume-states", "negative-answer", "answers", "live"])
     args = parser.parse_args()
     {"proof": proof, "router": old_router, "failed-fix": failed_fix,
      "fallback-resume": fallback_resume, "same-vendor-resume": lambda: fallback_resume(True),
      "logged-session-text": logged_session_text, "plain-session-text": plain_session_text,
      "dirty-session-text": dirty_session_text, "dirty-resume-states": dirty_resume_states,
-     "negative-answer": no_answer, "live": live}[args.case]()
+     "negative-answer": no_answer, "answers": answers, "live": live}[args.case]()
