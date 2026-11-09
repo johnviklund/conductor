@@ -190,21 +190,29 @@ class ConductorTests(unittest.TestCase):
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
             "model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": fallback}},
             "other_vendor": {"model": "claude-sonnet-5.5", "vendor": "anthropic", "effort": "high", "fallback": None}}))
-        self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
-        self.fixture(checks=ALL_PROVED, reject=[CLAUDE])
-        result = self.conduct()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        _, build, check, done = self.calls()
-        self.assertEqual((build[:2], build[build.index("-m") + 1]), (["codex", "exec"], "gpt-6.1-sol"))
-        # The checker moves to other_vendor; done resumes the codex builder on its own model.
-        self.assertEqual((check[0], check[check.index("--model") + 1]), ("claude", "claude-sonnet-5.5"))
-        self.assertEqual(done[:3], ["codex", "exec", "resume"])
-        self.assertEqual(done[done.index("-m") + 1], "gpt-6.1-sol")
+        config = self.tmp / "jflow.json"
+        for fail_resume in (False, True):
+            with self.subTest(fail_resume=fail_resume):
+                self.setUp()
+                shutil.copy(config, self.tmp / "jflow.json")
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                self.fixture(checks=ALL_PROVED, reject=[CLAUDE], fail_resume=fail_resume)
+                result = self.conduct()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                _, build, check, done, *fresh = self.calls()
+                self.assertEqual((build[:2], build[build.index("-m") + 1]), (["codex", "exec"], "gpt-6.1-sol"))
+                # The checker moves to other_vendor; done resumes the codex builder on its own model.
+                self.assertEqual((check[0], check[check.index("--model") + 1]), ("claude", "claude-sonnet-5.5"))
+                self.assertEqual(done[:3], ["codex", "exec", "resume"])
+                self.assertEqual(done[done.index("-m") + 1], "gpt-6.1-sol")
+                # A failed resume restarts on the builder's model, not the seat's first model.
+                self.assertEqual([(c[:2], c[c.index("-m") + 1]) for c in fresh],
+                                 [(["codex", "exec"], "gpt-6.1-sol")] if fail_resume else [])
 
     def test_failed_step_stops(self):
         broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
         cases = ((dict(fail=["build"]), "boom", 1), (dict(noop=["build"]), "no progress", 1),
-                 (dict(checks=broken, crash=["fix"]), "failed in the resumed builder session", 3))
+                 (dict(checks=broken, fail=["fix"]), "failed in the resumed builder session", 3))
         for scenario, message, cli_calls in cases:
             with self.subTest(message):
                 self.setUp()

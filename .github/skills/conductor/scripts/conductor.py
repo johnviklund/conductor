@@ -24,6 +24,8 @@ WAIT = re.compile(r"a yes is a Yes: (\w+) line")
 # What claude, codex and copilot print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
                       r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
+# What claude, codex and copilot print when a resume names a session they do not have (measured 2026-11-09).
+NO_SESSION = re.compile(r"No conversation found|no rollout found|No session, task, or name matched", re.I)
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
             "and record your steps with --session fresh.")
@@ -143,7 +145,7 @@ class Conductor:
         return code, text
 
     def step(self, n):
-        prompt, head = n["command"], self.git(self.repo, "rev-parse", "HEAD")
+        prompt, prev = n["command"], None
         if n["session"] == "builder":
             prev = self.builder()
             if prev:
@@ -153,15 +155,19 @@ class Conductor:
                 code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"])
                 if code == 0:
                     return
-                if self.git(self.repo, "rev-parse", "HEAD") != head:
+                # Only a missing CLI or an unknown session is a failed resume; any other error is the step's own.
+                if code is not None and not NO_SESSION.search(text):
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
-                reason = f"resume of {prev['cli']} session {prev['session_id']} exited {code} with no commit"
+                reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
                 reason = "run.jsonl names no builder session"
             self.log("resume-failed", reason=reason, **{"for": n["step"]})
             print(f"Resume failed: {reason}. Starting a fresh session on the builder's model.", flush=True)
             prompt += TAKEOVER
         seat = self.jflow_json("seat", n["step"])
+        if prev and prev["vendor"] != seat["vendor"]:
+            # The builder fell back to another vendor: restart on its model, then the seat's own chain.
+            seat = dict({k: prev[k] for k in ("model", "vendor", "effort")}, fallback=seat)
         while True:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:

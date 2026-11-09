@@ -2,7 +2,7 @@
 """Stands in for claude, codex and copilot: logs argv, then does the jflow step the prompt names.
 
 FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
-fail and noop (steps that exit 3 or do nothing), crash (steps that commit, then exit 3), fail_resume (refuse every resume).
+fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume).
 """
 import datetime as dt
 import json
@@ -77,8 +77,6 @@ subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], "record", slug, s
                 "--effort", effort, *extra], check=True, capture_output=True)
 git("add", "-A")
 git("commit", "-q", "-m", f"fake {step}")
-if step in scenario.get("crash", []):
-    sys.exit(3)
 if name == "codex":
     print(json.dumps({"type": "thread.started", "thread_id": session}))
 print(json.dumps({"session_id": session, "result": f"{step} done"}))

@@ -53,8 +53,8 @@ stops with `jflow spec SLUG`, which the human runs in their own session.
   `$CONDUCTOR_CONFIG` at a file such as `{"schema_version": 1, "clis": {"anthropic": "copilot",
   "openai": "copilot"}}` to change it per machine.
 - **Session.** Steps whose `session` is `builder` resume the newest builder session conductor
-  started. When that resume fails without a commit, a fresh session on the builder's model takes
-  over and is told to say so in `notes.md`.
+  started. When the CLI cannot find that session, a fresh session on the builder's model takes over
+  and is told to say so in `notes.md`. Any other failure in a resumed step stops the run.
 - **Log.** Each start, end, fallback, failed resume, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a temp folder
   whose path the script prints.
