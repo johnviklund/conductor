@@ -5,6 +5,7 @@ FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (
 fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume),
 exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
 uncommitted edit, or alone, then exit 3).
+dirty (steps that leave app.py modified after their commit).
 """
 import datetime as dt
 import json
@@ -90,6 +91,8 @@ git("commit", "-q", "-m", f"fake {step}")
 if exit_with:
     print(exit_with["text"])
     sys.exit(3)
+if step in scenario.get("dirty", []):
+    Path("app.py").write_text("# uncommitted\n")
 if name == "codex":
     print(json.dumps({"type": "thread.started", "thread_id": session}))
 print(json.dumps({"session_id": session, "result": f"{step} done"}))

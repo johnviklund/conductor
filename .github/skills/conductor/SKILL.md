@@ -54,9 +54,9 @@ stops with `jflow spec SLUG`, which the human runs in their own session.
   "openai": "copilot"}}` to change it per machine.
 - **Session.** Steps whose `session` is `builder` resume the newest builder session conductor
   started, on the step's seat; a builder that fell back from build's seat, or whose vendor differs
-  from the step's seat, keeps its own model. When the CLI's first line says it cannot find that session
-  and nothing was committed or edited, a fresh session on that model takes over and is told to say so in `notes.md`. Any other
-  failure in a resumed step stops the run.
+  from the step's seat, keeps its own model. When the CLI's first line says it cannot find that
+  session, and the tree was clean before and is unchanged after, a fresh session on that model takes
+  over and is told to say so in `notes.md`. Any other failure in a resumed step stops the run.
 - **Log.** Each start, end, fallback, failed resume, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a temp folder
   whose path the script prints.

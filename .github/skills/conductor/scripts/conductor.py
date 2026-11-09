@@ -159,10 +159,11 @@ class Conductor:
                 code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"])
                 if code == 0:
                     return
-                # A failed resume is a missing CLI, or an unknown-session first line from a session that
-                # changed nothing; any other failure is the step's own, and running it again could repeat work.
+                # A failed resume is a missing CLI, or an unknown-session first line with the tree clean before
+                # and unchanged after. A dirty tree cannot show whether the session edited it, so it stops, as any
+                # other failure does: running the step again could repeat its work.
                 first = next((l for l in text.splitlines() if l.strip()), "")
-                if code is not None and (self.tree() != before or not NO_SESSION.match(first)):
+                if code is not None and (before[1] or self.tree() != before or not NO_SESSION.match(first)):
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
@@ -188,7 +189,7 @@ class Conductor:
             seat = nxt
 
     def tree(self):
-        """HEAD plus the changed and untracked files, leaving out conductor's own log; steps start clean."""
+        """HEAD and the changed or untracked files, leaving out conductor's own log."""
         log = f":(exclude).jflow/{self.slug}/run.jsonl"
         return (self.git(self.repo, "rev-parse", "HEAD"),
                 self.git(self.repo, "status", "--porcelain", "--untracked-files=all", "--", ".", log))

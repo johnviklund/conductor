@@ -225,6 +225,10 @@ class ConductorTests(unittest.TestCase):
                   "failed in the resumed builder session", 3),
                  (dict(checks=broken, exit={"fix": {"commit": False, "edit": True,
                                                     "text": "No conversation found with session ID: x"}}),
+                  "failed in the resumed builder session", 3),
+                 # The tree was already dirty, so the session's own edit cannot be told apart from it.
+                 (dict(checks=broken, dirty=["check"], exit={"fix": {"commit": False, "edit": True,
+                                                                     "text": "No conversation found with session ID: x"}}),
                   "failed in the resumed builder session", 3))
         for scenario, message, cli_calls in cases:
             with self.subTest(scenario=scenario):
