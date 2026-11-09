@@ -2,7 +2,8 @@
 """Stands in for claude, codex and copilot: logs argv, then does the jflow step the prompt names.
 
 FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
-fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume).
+fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume),
+exit (step -> {"commit": bool, "text": str}: print text, commit or not, then exit 3).
 """
 import datetime as dt
 import json
@@ -38,7 +39,9 @@ if model in scenario.get("reject", []):
           else f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.")
     sys.exit(1)
 if resume and scenario.get("fail_resume"):
-    print(f"No conversation found with session ID: {session}")
+    print({"claude": f"No conversation found with session ID: {session}",
+           "codex": f"Error: thread/resume: thread/resume failed: no rollout found for thread id {session} (code -32600)",
+           "copilot": f"Error: No session, task, or name matched '{session}'."}[name])
     sys.exit(1)
 
 slug = re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/", prompt)
@@ -50,6 +53,10 @@ if step in scenario.get("fail", []):
     sys.exit(3)
 if step in scenario.get("noop", []):
     sys.exit(0)
+exit_with = scenario.get("exit", {}).get(step)
+if exit_with and not exit_with["commit"]:
+    print(exit_with["text"])
+    sys.exit(3)
 
 run = Path(".jflow") / slug
 
@@ -77,6 +84,9 @@ subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], "record", slug, s
                 "--effort", effort, *extra], check=True, capture_output=True)
 git("add", "-A")
 git("commit", "-q", "-m", f"fake {step}")
+if exit_with:
+    print(exit_with["text"])
+    sys.exit(3)
 if name == "codex":
     print(json.dumps({"type": "thread.started", "thread_id": session}))
 print(json.dumps({"session_id": session, "result": f"{step} done"}))

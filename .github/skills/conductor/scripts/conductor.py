@@ -24,8 +24,10 @@ WAIT = re.compile(r"a yes is a Yes: (\w+) line")
 # What claude, codex and copilot print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
                       r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
-# What claude, codex and copilot print when a resume names a session they do not have (measured 2026-11-09).
-NO_SESSION = re.compile(r"No conversation found|no rollout found|No session, task, or name matched", re.I)
+# The line claude, codex and copilot print when a resume names a session they do not have (measured 2026-11-09).
+# Anchored to a line start, so a running session quoting the words in its JSON events does not match.
+NO_SESSION = re.compile(r"^(?:No conversation found with session ID|Error: thread/resume: .*no rollout found"
+                        r"|Error: No session, task, or name matched)", re.M)
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
             "and record your steps with --session fresh.")
@@ -145,18 +147,21 @@ class Conductor:
         return code, text
 
     def step(self, n):
-        prompt, prev = n["command"], None
+        prompt, head = n["command"], self.git(self.repo, "rev-parse", "HEAD")
+        seat = self.jflow_json("seat", n["step"])
+        prev = self.builder() if n["session"] == "builder" else None
+        if prev and (prev["vendor"] != seat["vendor"] or prev["model"] != self.jflow_json("seat", "build")["model"]):
+            # The builder fell back from build's seat, or this seat is another vendor's: the builder keeps its
+            # model, with the step's seat behind it.
+            seat = dict({k: prev[k] for k in ("model", "vendor", "effort")}, fallback=seat)
         if n["session"] == "builder":
-            prev = self.builder()
             if prev:
-                # A session keeps its vendor: when the builder fell back to another vendor, it keeps its model.
-                same = n["model"]["vendor"] == prev["vendor"]
-                seat = n["model"] if same else {k: prev[k] for k in ("model", "vendor", "effort")}
                 code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"])
                 if code == 0:
                     return
-                # Only a missing CLI or an unknown session is a failed resume; any other error is the step's own.
-                if code is not None and not NO_SESSION.search(text):
+                # Only a missing CLI, or an unknown session with nothing committed, is a failed resume.
+                moved = self.git(self.repo, "rev-parse", "HEAD") != head
+                if code is not None and (moved or not NO_SESSION.search(text)):
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
@@ -164,10 +169,6 @@ class Conductor:
             self.log("resume-failed", reason=reason, **{"for": n["step"]})
             print(f"Resume failed: {reason}. Starting a fresh session on the builder's model.", flush=True)
             prompt += TAKEOVER
-        seat = self.jflow_json("seat", n["step"])
-        if prev and prev["vendor"] != seat["vendor"]:
-            # The builder fell back to another vendor: restart on its model, then the seat's own chain.
-            seat = dict({k: prev[k] for k in ("model", "vendor", "effort")}, fallback=seat)
         while True:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
