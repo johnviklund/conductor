@@ -12,7 +12,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 TESTS = REPO / ".github/skills/conductor/scripts/tests"
-OUT = Path("/tmp/conductor-drives-jflow-check-4")
+OUT = Path("/tmp/conductor-drives-jflow-check-5")
 OUT.mkdir(exist_ok=True)
 spec = importlib.util.spec_from_file_location("conductor_tests", TESTS / "test_conductor.py")
 tests = importlib.util.module_from_spec(spec)
@@ -237,12 +237,46 @@ def dirty_session_text():
         result = case.conduct()
         save("dirty-session-text", result)
         fixes = [call for call in case.calls()[before_calls:] if call[0] == "copilot" and call[2].startswith("Fix ")]
-        assert result.returncode == 1 and len(fixes) == 2, (result, fixes)
-        assert "Resume failed" in result.stdout
+        assert result.returncode == 1 and len(fixes) == 1, (result, fixes)
+        assert "Resume failed" not in result.stdout
         assert (case.repo / "app.py").read_text() == "# half done\n"
-        print("DIRTY-TEXT: fix changes already-dirty app.py and exits 3; starts=2; expected=1; resume-failed logged")
+        print("DIRTY-TEXT: PASS fix changes already-dirty app.py and exits 3; starts=1; exit=1; no fresh retry")
     finally:
         case.doCleanups()
+
+
+def dirty_resume_states():
+    """Vary the dirty starting state around the new resume guard."""
+    for cli in ("claude", "codex", "copilot"):
+        for state in ("clean", "unstaged", "staged", "untracked"):
+            case = fixture(fail=["fix"])
+            try:
+                (case.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "clis": {
+                    "anthropic": cli, "openai": cli}}))
+                case.env["CONDUCTOR_CONFIG"] = str(case.tmp / "conductor.json")
+                assert case.conduct().returncode == 1
+                before_calls = len(case.calls())
+                if state in ("unstaged", "staged"):
+                    (case.repo / "app.py").write_text("# user's draft\n")
+                    if state == "staged":
+                        case.git("add", "app.py")
+                elif state == "untracked":
+                    (case.repo / "draft.txt").write_text("user's draft\n")
+                (case.tmp / "scenario.json").write_text(json.dumps({
+                    "checks": [["BROKEN", "PROVED"], ["PROVED", "PROVED"]], "fail_resume": True}))
+                result = case.conduct()
+                save("resume-" + cli + "-" + state, result)
+                calls = case.calls()[before_calls:]
+                if state == "clean":
+                    assert result.returncode == 0 and "Resume failed" in result.stdout, (result, calls)
+                else:
+                    assert result.returncode == 1 and len(calls) == 1, (result, calls)
+                    assert "Resume failed" not in result.stdout
+                    path = case.repo / ("draft.txt" if state == "untracked" else "app.py")
+                    assert "user's draft" in path.read_text()
+                print("RESUME-STATE: PASS " + cli + " " + state, flush=True)
+            finally:
+                case.doCleanups()
 
 
 def live():
@@ -316,9 +350,10 @@ def live():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "plain-session-text", "dirty-session-text", "negative-answer", "live"])
+    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "plain-session-text", "dirty-session-text", "dirty-resume-states", "negative-answer", "live"])
     args = parser.parse_args()
     {"proof": proof, "router": old_router, "failed-fix": failed_fix,
      "fallback-resume": fallback_resume, "same-vendor-resume": lambda: fallback_resume(True),
      "logged-session-text": logged_session_text, "plain-session-text": plain_session_text,
-     "dirty-session-text": dirty_session_text, "negative-answer": no_answer, "live": live}[args.case]()
+     "dirty-session-text": dirty_session_text, "dirty-resume-states": dirty_resume_states,
+     "negative-answer": no_answer, "live": live}[args.case]()
