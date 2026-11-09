@@ -12,7 +12,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 TESTS = REPO / ".github/skills/conductor/scripts/tests"
-OUT = Path("/tmp/conductor-drives-jflow-check-3")
+OUT = Path("/tmp/conductor-drives-jflow-check-4")
 OUT.mkdir(exist_ok=True)
 spec = importlib.util.spec_from_file_location("conductor_tests", TESTS / "test_conductor.py")
 tests = importlib.util.module_from_spec(spec)
@@ -213,9 +213,34 @@ def plain_session_text():
         save("plain-session-text", result)
         fixes = [c for c in case.calls() if c[0] == "copilot" and c[2].startswith("Fix ")]
         commits = case.git("log", "--format=%s").splitlines().count("fake fix")
-        assert result.returncode == 0 and len(fixes) == 2 and commits == 1, (result, fixes, commits)
-        assert "Resume failed" in result.stdout and (case.repo / "partial-fix.txt").exists()
-        print("PLAIN-TEXT: Copilot fix exits 3 after an edit and quoted session error; starts=2; exit=0; expected starts=1, exit=1")
+        assert result.returncode == 1 and len(fixes) == 1 and commits == 0, (result, fixes, commits)
+        assert "Resume failed" not in result.stdout and (case.repo / "partial-fix.txt").exists()
+        print("PLAIN-TEXT: PASS Copilot fix exits 3 after an edit and quoted session error; starts=1; exit=1; no fresh retry")
+    finally:
+        case.doCleanups()
+
+
+def dirty_session_text():
+    """A user resumes a stopped run with a tracked file already modified."""
+    case = fixture(fail=["fix"])
+    try:
+        (case.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "clis": {
+            "anthropic": "copilot", "openai": "copilot"}}))
+        case.env["CONDUCTOR_CONFIG"] = str(case.tmp / "conductor.json")
+        assert case.conduct().returncode == 1
+        before_calls = len(case.calls())
+        (case.repo / "app.py").write_text("# user's uncommitted draft\n")
+        scenario = {"checks": [["BROKEN", "PROVED"], ["PROVED", "PROVED"]], "exit": {"fix": {
+            "commit": False, "edit": True,
+            "text": "Error: No session, task, or name matched 'fixture-id'.\nTransport disconnected after test output"}}}
+        (case.tmp / "scenario.json").write_text(json.dumps(scenario))
+        result = case.conduct()
+        save("dirty-session-text", result)
+        fixes = [call for call in case.calls()[before_calls:] if call[0] == "copilot" and call[2].startswith("Fix ")]
+        assert result.returncode == 1 and len(fixes) == 2, (result, fixes)
+        assert "Resume failed" in result.stdout
+        assert (case.repo / "app.py").read_text() == "# half done\n"
+        print("DIRTY-TEXT: fix changes already-dirty app.py and exits 3; starts=2; expected=1; resume-failed logged")
     finally:
         case.doCleanups()
 
@@ -291,9 +316,9 @@ def live():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "plain-session-text", "negative-answer", "live"])
+    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "plain-session-text", "dirty-session-text", "negative-answer", "live"])
     args = parser.parse_args()
     {"proof": proof, "router": old_router, "failed-fix": failed_fix,
      "fallback-resume": fallback_resume, "same-vendor-resume": lambda: fallback_resume(True),
      "logged-session-text": logged_session_text, "plain-session-text": plain_session_text,
-     "negative-answer": no_answer, "live": live}[args.case]()
+     "dirty-session-text": dirty_session_text, "negative-answer": no_answer, "live": live}[args.case]()
