@@ -12,7 +12,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 TESTS = REPO / ".github/skills/conductor/scripts/tests"
-OUT = Path("/tmp/conductor-drives-jflow-check-2")
+OUT = Path("/tmp/conductor-drives-jflow-check-3")
 OUT.mkdir(exist_ok=True)
 spec = importlib.util.spec_from_file_location("conductor_tests", TESTS / "test_conductor.py")
 tests = importlib.util.module_from_spec(spec)
@@ -119,8 +119,9 @@ def fallback_resume(same_vendor=False):
             resume, fresh = calls[resumed:resumed + 2]
             resumed_model = resume[resume.index("--model") + 1]
             fresh_model = fresh[fresh.index("--model") + 1]
-            assert resumed_model == fresh_model == primary, calls
-            print("SAME-VENDOR: builder=claude-sonnet-5.5; resume/fresh=" + fresh_model + "; expected=claude-sonnet-5.5")
+            assert resumed_model == fresh_model == fallback["model"], calls
+            assert result.returncode == 0, result
+            print("SAME-VENDOR: PASS builder=claude-sonnet-5.5; resume/fresh=claude-sonnet-5.5")
             return
         resumed = next(i for i, call in enumerate(calls) if call[:3] == ["codex", "exec", "resume"])
         fresh = calls[resumed + 1]
@@ -177,8 +178,44 @@ def logged_session_text():
         save("logged-session-text", result)
         fixes = [c for c in case.calls() if c[0] == "codex" and c[-1].startswith("Fix ")]
         commits = case.git("log", "--format=%s").splitlines().count("fake fix")
-        assert len(fixes) == commits == 2 and result.returncode == 0, (result, fixes, commits)
-        print("LOGGED-TEXT: tool output quotes No conversation found; exit=3 after commit; fix commits=2; expected=1 and stop")
+        assert len(fixes) == commits == 1 and result.returncode == 1, (result, fixes, commits)
+        print("LOGGED-TEXT: PASS tool output quotes No conversation found; exit=3 after commit; fix commits=1; stopped")
+    finally:
+        case.doCleanups()
+
+
+def plain_session_text():
+    """Copilot's default text output can quote a missing-session line before a step fails."""
+    case = tests.ConductorTests()
+    case.setUp()
+    (case.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "clis": {
+        "anthropic": "copilot", "openai": "copilot"}}))
+    case.env["CONDUCTOR_CONFIG"] = str(case.tmp / "conductor.json")
+    case.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+    fake = (TESTS / "fake_cli.py").read_text()
+    marker = 'run = Path(".jflow") / slug'
+    replacement = '''if step == "fix" and resume:
+    Path("partial-fix.txt").write_text("uncommitted edit before transport failure\\n")
+    print("The resume rejection test returned this expected error:")
+    print("Error: No session, task, or name matched 'fixture-id'.")
+    print("Error: transport disconnected before committing")
+    sys.exit(3)
+''' + marker
+    assert marker in fake
+    stub = case.tmp / "fake_cli.py"
+    stub.write_text(fake.replace(marker, replacement))
+    stub.chmod(0o755)
+    for name in ("claude", "codex", "copilot"):
+        (case.bin / name).unlink()
+        (case.bin / name).symlink_to(stub)
+    try:
+        result = case.conduct()
+        save("plain-session-text", result)
+        fixes = [c for c in case.calls() if c[0] == "copilot" and c[2].startswith("Fix ")]
+        commits = case.git("log", "--format=%s").splitlines().count("fake fix")
+        assert result.returncode == 0 and len(fixes) == 2 and commits == 1, (result, fixes, commits)
+        assert "Resume failed" in result.stdout and (case.repo / "partial-fix.txt").exists()
+        print("PLAIN-TEXT: Copilot fix exits 3 after an edit and quoted session error; starts=2; exit=0; expected starts=1, exit=1")
     finally:
         case.doCleanups()
 
@@ -254,8 +291,9 @@ def live():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "negative-answer", "live"])
+    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "plain-session-text", "negative-answer", "live"])
     args = parser.parse_args()
     {"proof": proof, "router": old_router, "failed-fix": failed_fix,
      "fallback-resume": fallback_resume, "same-vendor-resume": lambda: fallback_resume(True),
-     "logged-session-text": logged_session_text, "negative-answer": no_answer, "live": live}[args.case]()
+     "logged-session-text": logged_session_text, "plain-session-text": plain_session_text,
+     "negative-answer": no_answer, "live": live}[args.case]()
