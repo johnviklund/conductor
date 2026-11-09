@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Check-only fixtures. Raw evidence is kept outside the repository."""
+import argparse
+import ast
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parents[2]
+TESTS = REPO / ".github/skills/conductor/scripts/tests"
+OUT = Path("/tmp/conductor-drives-jflow-check-1")
+OUT.mkdir(exist_ok=True)
+spec = importlib.util.spec_from_file_location("conductor_tests", TESTS / "test_conductor.py")
+tests = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tests)
+
+
+def save(name, result):
+    (OUT / (name + ".log")).write_text(result.stdout + result.stderr)
+
+
+def proof():
+    assert tests.JFLOW, "jflow must be installed; skips are not proof"
+    assert tests.CLAUDE == "claude-opus-5.5", tests.CLAUDE
+    rows = [
+        ("1,7", "test_unattended_run_and_log"),
+        ("2", "test_fix_resumes_builder"),
+        ("3", "test_human_stops"),
+        ("4", "test_answer_clears_only_its_point"),
+        ("5", "test_fallback"),
+        ("6", "test_failed_step_stops"),
+        ("8", "test_copilot_for_both_vendors"),
+    ]
+    for row, name in rows:
+        case = tests.ConductorTests(name)
+        result = case.run()
+        assert result.wasSuccessful(), (name, result.errors, result.failures)
+        print("Rows " + row + ": PASS " + name, flush=True)
+    for path in [TESTS.parent / "conductor.py", *TESTS.glob("*.py")]:
+        tree = ast.parse(path.read_text())
+        imports = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imports.add(node.module.split(".")[0])
+        allowed = {"argparse", "datetime", "json", "os", "re", "subprocess", "sys", "tempfile",
+                   "uuid", "pathlib", "shutil", "unittest", "conductor"}
+        assert imports <= allowed, (path, imports - allowed)
+    assert sys.version_info[:2] == (3, 9), sys.version
+    print("Row 9: PASS Python " + sys.version.split()[0] + "; driver/tests import only stdlib and local conductor")
+
+
+def old_router():
+    result = subprocess.run(["rg", "-n", "workflow|next-step\\.py", str(TESTS.parent.parent / "SKILL.md"),
+                             str(TESTS.parent), "-g", "*.py"], capture_output=True, text=True)
+    save("row10", result)
+    assert result.returncode == 1 and not result.stdout, result.stdout
+    text = (TESTS.parent.parent / "SKILL.md").read_text()
+    assert "jflow.py next SLUG --json" in text
+    print("Row 10: PASS no workflow/next-step.py hits; skill describes jflow loop")
+
+
+def fixture(**scenario):
+    case = tests.ConductorTests()
+    case.setUp()
+    case.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]], **scenario)
+    return case
+
+
+def failed_fix():
+    case = fixture(fail=["fix"])
+    try:
+        result = case.conduct()
+        save("failed-fix", result)
+        calls = case.calls()
+        fixes = [c for c in calls if c[0] == "claude" and c[2].startswith("Fix ")]
+        assert result.returncode == 1 and len(fixes) == 2, (result.returncode, calls)
+        assert "boom" in result.stderr and "Resume failed" in result.stdout
+        print("FAILED-FIX: exit=3 ordinary fix error retried in fresh session; fix starts=2, expected=1")
+    finally:
+        case.doCleanups()
+
+
+def fallback_resume():
+    case = tests.ConductorTests()
+    case.setUp()
+    primary = tests.CLAUDE
+    fallback = {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "medium", "fallback": None}
+    config = {"schema_version": 1, "seats": {"build": {
+        "model": primary, "vendor": "anthropic", "effort": "medium", "fallback": fallback}},
+        "other_vendor": {"model": "claude-opus-5.5", "vendor": "anthropic", "effort": "high", "fallback": None}}
+    (case.tmp / "jflow.json").write_text(json.dumps(config))
+    case.env["JFLOW_CONFIG"] = str(case.tmp / "jflow.json")
+    case.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]], reject=[primary], fail_resume=True)
+    # Reject the primary only for build. It becomes available by the time fix starts.
+    fake = (TESTS / "fake_cli.py").read_text()
+    fake = fake.replace('if model in scenario.get("reject", []):',
+                        'if model in scenario.get("reject", []) and prompt.startswith("jflow build"):' )
+    stub = case.tmp / "fake_cli.py"
+    stub.write_text(fake)
+    stub.chmod(0o755)
+    for name in ("claude", "codex", "copilot"):
+        (case.bin / name).unlink()
+        (case.bin / name).symlink_to(stub)
+    try:
+        result = case.conduct()
+        save("fallback-resume", result)
+        calls = case.calls()
+        resumed = next(i for i, call in enumerate(calls) if call[:3] == ["codex", "exec", "resume"])
+        fresh = calls[resumed + 1]
+        assert fresh[0] == "claude" and fresh[fresh.index("--model") + 1] == primary, calls
+        assert "could not be resumed" in fresh[2], fresh
+        print("FALLBACK-RESUME: builder=gpt-6.1-sol; failed resume restarts claude-opus-5.5, expected=gpt-6.1-sol")
+    finally:
+        case.doCleanups()
+
+
+def no_answer():
+    case = tests.ConductorTests()
+    case.setUp()
+    case.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- confirm done\n",
+                 checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
+    try:
+        assert case.conduct().returncode == 2
+        result = case.conduct("--answer", "No, do not run the live steps")
+        save("negative-answer", result)
+        notes = (case.repo / ".jflow/demo/notes.md").read_text()
+        live = [c for c in case.calls() if c[0] == "claude" and c[2].startswith("Run the live")]
+        assert 'Yes: gate · "No, do not run the live steps"' in notes and len(live) == 1, (notes, live)
+        print("NEGATIVE-ANSWER: explicit refusal committed as Yes: gate; live step started=1, expected=0")
+    finally:
+        case.doCleanups()
+
+
+def live():
+    """Real sessions; invoke only with the human's authorization."""
+    trial = Path(tempfile.mkdtemp(prefix="real-trial-", dir=str(OUT)))
+    repo = trial / "repo"
+    repo.mkdir()
+    real_bin = trial / "bin"
+    real_bin.mkdir()
+    for name, binary in {
+        "claude": "/home/john/.local/share/mise/installs/claude/2.1.321/claude",
+        "codex": "/home/john/.local/share/mise/installs/codex/0.167.0/bin/codex",
+    }.items():
+        (real_bin / name).symlink_to(binary)
+    env = dict(os.environ, PATH=str(real_bin) + os.pathsep + os.environ["PATH"],
+               GIT_AUTHOR_NAME="Conductor trial", GIT_AUTHOR_EMAIL="trial@example.invalid",
+               GIT_COMMITTER_NAME="Conductor trial", GIT_COMMITTER_EMAIL="trial@example.invalid")
+    env.pop("JFLOW_CONFIG", None)
+    env.pop("CONDUCTOR_CONFIG", None)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, env=env,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    (repo / "README.md").write_text("Disposable conductor trial. No remote.\n")
+    (repo / "AGENTS.md").write_text(
+        "# Local trial\nThis is a disposable trial with no remote. Keep all work local. "
+        "For jflow done, finish after local verification and commit; skip the push and remote scan. "
+        "Use the installed jflow skill for each step.\n\n"
+        "## Verification\nRun `python3 hello.py` and expect exactly `hello` on stdout.\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "trial base")
+    base = git("rev-parse", "HEAD")
+    run = repo / ".jflow/trial"
+    run.mkdir(parents=True)
+    (run / "spec.md").write_text(
+        "# trial\nStatus: ready\nBase: " + base + "\n\n"
+        "## Problem\nThe repo has no greeting program.\n\n"
+        "## Goals\nCreate hello.py that prints hello followed by one newline.\n\n"
+        "## Constraints\n- Ask first: none\n- Gate: none\n\n"
+        "## Proof\n| # | Claim | Surface | Check | Pass signal | Kind | Base |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| 1 | Greeting works | terminal | python3 hello.py | stdout is exactly hello and one newline; exit 0 | new | red |\n")
+    seats = {step: {"model": "claude-opus-5-5", "vendor": "anthropic", "effort": "medium", "fallback": None}
+             for step in ("build", "done")}
+    (repo / ".jflow/config.json").write_text(json.dumps({"schema_version": 1, "seats": seats}) + "\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "trial spec")
+    assert git("remote") == ""
+    print("Real trial: " + str(repo), flush=True)
+    result = subprocess.run([sys.executable, str(TESTS.parent / "conductor.py"), "trial", "--repo", str(repo),
+                             "--jflow", tests.JFLOW], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True)
+    save("row11", result)
+    print(result.stdout, end="", flush=True)
+    print(result.stderr, end="", file=sys.stderr, flush=True)
+    if result.returncode:
+        print("Row 11: trial stopped with exit " + str(result.returncode), flush=True)
+        raise SystemExit(result.returncode)
+    next_result = subprocess.run([sys.executable, tests.JFLOW, "next", "trial", "--json", "--repo", str(repo)],
+                                 check=True, capture_output=True, text=True, env=env)
+    assert json.loads(next_result.stdout)["step"] is None, next_result.stdout
+    assert list((run / "receipts").glob("check-*.md"))
+    records = [json.loads(line) for line in (run / "run.jsonl").read_text().splitlines()]
+    starts = [r for r in records if r.get("step") == "conductor" and r.get("event") == "start"]
+    assert {r["cli"] for r in starts} == {"claude", "codex"}, starts
+    assert git("remote") == "" and git("status", "--porcelain") == ""
+    print("Row 11: PASS real claude/codex; next.step=null; receipt and conductor records exist; clean repo; no remote")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "negative-answer", "live"])
+    args = parser.parse_args()
+    {"proof": proof, "router": old_router, "failed-fix": failed_fix,
+     "fallback-resume": fallback_resume, "negative-answer": no_answer, "live": live}[args.case]()
