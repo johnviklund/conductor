@@ -12,7 +12,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 TESTS = REPO / ".github/skills/conductor/scripts/tests"
-OUT = Path("/tmp/conductor-drives-jflow-check-1")
+OUT = Path("/tmp/conductor-drives-jflow-check-2")
 OUT.mkdir(exist_ok=True)
 spec = importlib.util.spec_from_file_location("conductor_tests", TESTS / "test_conductor.py")
 tests = importlib.util.module_from_spec(spec)
@@ -79,21 +79,24 @@ def failed_fix():
         save("failed-fix", result)
         calls = case.calls()
         fixes = [c for c in calls if c[0] == "claude" and c[2].startswith("Fix ")]
-        assert result.returncode == 1 and len(fixes) == 2, (result.returncode, calls)
-        assert "boom" in result.stderr and "Resume failed" in result.stdout
-        print("FAILED-FIX: exit=3 ordinary fix error retried in fresh session; fix starts=2, expected=1")
+        assert result.returncode == 1 and len(fixes) == 1, (result.returncode, calls)
+        assert "boom" in result.stderr and "Resume failed" not in result.stdout
+        print("FAILED-FIX: PASS exit=3 stops; fix starts=1; no fresh retry")
     finally:
         case.doCleanups()
 
 
-def fallback_resume():
+def fallback_resume(same_vendor=False):
     case = tests.ConductorTests()
     case.setUp()
     primary = tests.CLAUDE
-    fallback = {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "medium", "fallback": None}
+    fallback = {"model": "claude-sonnet-5.5" if same_vendor else "gpt-6.1-sol",
+                "vendor": "anthropic" if same_vendor else "openai", "effort": "medium", "fallback": None}
     config = {"schema_version": 1, "seats": {"build": {
         "model": primary, "vendor": "anthropic", "effort": "medium", "fallback": fallback}},
         "other_vendor": {"model": "claude-opus-5.5", "vendor": "anthropic", "effort": "high", "fallback": None}}
+    if same_vendor:
+        config.pop("other_vendor")
     (case.tmp / "jflow.json").write_text(json.dumps(config))
     case.env["JFLOW_CONFIG"] = str(case.tmp / "jflow.json")
     case.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]], reject=[primary], fail_resume=True)
@@ -109,13 +112,21 @@ def fallback_resume():
         (case.bin / name).symlink_to(stub)
     try:
         result = case.conduct()
-        save("fallback-resume", result)
+        save("same-vendor-resume" if same_vendor else "fallback-resume", result)
         calls = case.calls()
+        if same_vendor:
+            resumed = next(i for i, call in enumerate(calls) if call[0] == "claude" and "--resume" in call)
+            resume, fresh = calls[resumed:resumed + 2]
+            resumed_model = resume[resume.index("--model") + 1]
+            fresh_model = fresh[fresh.index("--model") + 1]
+            assert resumed_model == fresh_model == primary, calls
+            print("SAME-VENDOR: builder=claude-sonnet-5.5; resume/fresh=" + fresh_model + "; expected=claude-sonnet-5.5")
+            return
         resumed = next(i for i, call in enumerate(calls) if call[:3] == ["codex", "exec", "resume"])
         fresh = calls[resumed + 1]
-        assert fresh[0] == "claude" and fresh[fresh.index("--model") + 1] == primary, calls
-        assert "could not be resumed" in fresh[2], fresh
-        print("FALLBACK-RESUME: builder=gpt-6.1-sol; failed resume restarts claude-opus-5.5, expected=gpt-6.1-sol")
+        assert fresh[:2] == ["codex", "exec"] and fresh[fresh.index("-m") + 1] == "gpt-6.1-sol", calls
+        assert "could not be resumed" in fresh[-1], fresh
+        print("FALLBACK-RESUME: PASS builder=gpt-6.1-sol; failed resume restarts gpt-6.1-sol")
     finally:
         case.doCleanups()
 
@@ -133,6 +144,41 @@ def no_answer():
         live = [c for c in case.calls() if c[0] == "claude" and c[2].startswith("Run the live")]
         assert 'Yes: gate · "No, do not run the live steps"' in notes and len(live) == 1, (notes, live)
         print("NEGATIVE-ANSWER: explicit refusal committed as Yes: gate; live step started=1, expected=0")
+    finally:
+        case.doCleanups()
+
+
+def logged_session_text():
+    """A Codex tool event quotes an expected missing-session error, then the running step fails."""
+    case = tests.ConductorTests()
+    case.setUp()
+    config = {"schema_version": 1, "seats": {"build": {
+        "model": "gpt-6.1-sol", "vendor": "openai", "effort": "medium", "fallback": None}}}
+    (case.tmp / "jflow.json").write_text(json.dumps(config))
+    case.env["JFLOW_CONFIG"] = str(case.tmp / "jflow.json")
+    case.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+    fake = (TESTS / "fake_cli.py").read_text()
+    marker = 'if name == "codex":\n    print(json.dumps({"type": "thread.started", "thread_id": session}))'
+    replacement = '''if step == "fix" and resume:
+    print(json.dumps({"type": "item.completed", "item": {"type": "command_execution",
+          "command": "python3 test_resume_errors.py", "aggregated_output": "No conversation found with session ID: fixture-id", "exit_code": 0}}))
+    print(json.dumps({"type": "error", "message": "transport disconnected after the commit"}))
+    sys.exit(3)
+''' + marker
+    assert marker in fake
+    stub = case.tmp / "fake_cli.py"
+    stub.write_text(fake.replace(marker, replacement))
+    stub.chmod(0o755)
+    for name in ("claude", "codex", "copilot"):
+        (case.bin / name).unlink()
+        (case.bin / name).symlink_to(stub)
+    try:
+        result = case.conduct()
+        save("logged-session-text", result)
+        fixes = [c for c in case.calls() if c[0] == "codex" and c[-1].startswith("Fix ")]
+        commits = case.git("log", "--format=%s").splitlines().count("fake fix")
+        assert len(fixes) == commits == 2 and result.returncode == 0, (result, fixes, commits)
+        print("LOGGED-TEXT: tool output quotes No conversation found; exit=3 after commit; fix commits=2; expected=1 and stop")
     finally:
         case.doCleanups()
 
@@ -208,7 +254,8 @@ def live():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "negative-answer", "live"])
+    parser.add_argument("case", choices=["proof", "router", "failed-fix", "fallback-resume", "same-vendor-resume", "logged-session-text", "negative-answer", "live"])
     args = parser.parse_args()
     {"proof": proof, "router": old_router, "failed-fix": failed_fix,
-     "fallback-resume": fallback_resume, "negative-answer": no_answer, "live": live}[args.case]()
+     "fallback-resume": fallback_resume, "same-vendor-resume": lambda: fallback_resume(True),
+     "logged-session-text": logged_session_text, "negative-answer": no_answer, "live": live}[args.case]()
