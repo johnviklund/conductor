@@ -35,15 +35,18 @@ it and its child sessions write `run.jsonl`.
 ## Answer a wait point
 
 A stop that ends in "a yes is a Yes: POINT line" is a wait point: `approach`, `gate` or `done`. In a
-terminal the script asks for the answer itself. Otherwise rerun it with the human's own words:
+terminal the script asks for the answer itself. Otherwise, once the human has said yes to that stop,
+rerun it with:
 
 ```bash
-python3 <this skill's folder>/scripts/conductor.py SLUG --answer "<the human's words>"
+python3 <this skill's folder>/scripts/conductor.py SLUG --answer yes
 ```
 
-The script commits `Yes: POINT · "<words>" · <date>` to `notes.md` alone and carries on. Pass only
-words the human said in reply to that stop: the line is their consent. A spec that is not ready
-stops with `jflow spec SLUG`, which the human runs in their own session.
+Only `yes` or `y`, trimmed and in any case, approves. The script then commits
+`Yes: POINT · "yes" · <date>` to `notes.md` alone and carries on. Any other answer, from the terminal
+or `--answer`, stops with exit 2, records nothing and starts no step, so a "no" or a conditional
+"yes, but" stays with the human. A spec that is not ready stops with `jflow spec SLUG`, which the
+human runs in their own session.
 
 ## How each step runs
 

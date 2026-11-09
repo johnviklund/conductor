@@ -1,5 +1,6 @@
 import json
 import os
+import pty
 from pathlib import Path
 import shutil
 import subprocess
@@ -55,9 +56,19 @@ class ConductorTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "spec")
 
-    def conduct(self, *args):
-        return subprocess.run([sys.executable, str(HERE.parent / "conductor.py"), SLUG, "--repo", str(self.repo), *args],
-                              capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
+    def conduct(self, *args, typed=None):
+        """Run conductor; with typed, its stdin is a terminal that already holds that line."""
+        command = [sys.executable, str(HERE.parent / "conductor.py"), SLUG, "--repo", str(self.repo), *args]
+        if typed is None:
+            return subprocess.run(command, capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
+        master, slave = pty.openpty()
+        try:
+            os.write(master, (typed + "\n").encode())
+            # A prompt with no typed line left would wait forever; 60 s is far above a fake run's time.
+            return subprocess.run(command, capture_output=True, text=True, env=self.env, stdin=slave, timeout=60)
+        finally:
+            os.close(slave)
+            os.close(master)
 
     def calls(self):
         path = self.tmp / "argv.jsonl"
@@ -141,21 +152,45 @@ class ConductorTests(unittest.TestCase):
                     self.assertEqual(len(self.calls()), cli_calls)
                 self.assertEqual(self.lines("stop")[-1]["exit"], 2)
 
-    def test_answer_clears_only_its_point(self):
+    def gate_fixture(self):
         self.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- does it feel right\n",
                      checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
         self.assertEqual(self.conduct().returncode, 2)
-        result = self.conduct("--answer", "go ahead,\n ship it")
-        self.assertEqual(result.returncode, 2, result.stderr)
-        sha = self.git("log", "--format=%H", "--grep", "Yes: gate")
-        self.assertEqual(self.git("show", "--format=", "--name-only", sha), f".jflow/{SLUG}/notes.md")
-        self.assertRegex(self.git("show", "--format=", sha),
-                         r'\n\+Yes: gate · "go ahead, ship it" · \d{4}-\d\d-\d\d$')
-        live, check = self.calls()[2:]
-        self.assertTrue(live[2].startswith("Run the live steps"))
-        self.assertEqual(check[-1], f"jflow check {SLUG}")
-        self.assertIn("Yes: done", result.stdout)
-        self.assertEqual([l["point"] for l in self.lines("answer")], ["gate"])
+
+    def test_answer_clears_only_its_point(self):
+        for args, typed, recorded in ((("--answer", "  YES \n"), None, "YES"), ((), " y\n", "y")):
+            with self.subTest(typed=typed):
+                self.setUp()
+                self.gate_fixture()
+                result = self.conduct(*args, typed=typed)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                sha = self.git("log", "--format=%H", "--grep", "Yes: gate")
+                self.assertEqual(self.git("show", "--format=", "--name-only", sha), f".jflow/{SLUG}/notes.md")
+                self.assertRegex(self.git("show", "--format=", sha),
+                                 rf'\n\+Yes: gate · "{recorded}" · \d{{4}}-\d\d-\d\d$')
+                live, check = self.calls()[2:]
+                self.assertTrue(live[2].startswith("Run the live steps"))
+                self.assertEqual(check[-1], f"jflow check {SLUG}")
+                # The run stops at the next point: --answer clears one point only, and the terminal's second
+                # line is empty, which refuses.
+                self.assertIn("Yes: done", result.stdout)
+                self.assertEqual([l["point"] for l in self.lines("answer")], ["gate"])
+
+    def test_refusal_records_nothing(self):
+        for answer in ("No, do not run the live steps", "go ahead", "yes please", "n", ""):
+            for terminal in (False, True):
+                with self.subTest(answer=answer, terminal=terminal):
+                    self.setUp()
+                    self.gate_fixture()
+                    head, calls = self.git("rev-parse", "HEAD"), self.calls()
+                    result = self.conduct(typed=answer) if terminal else self.conduct("--answer", answer)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("Not approved", result.stdout)
+                    self.assertEqual(self.calls(), calls)
+                    # Only conductor's own log commit follows; no Yes: line anywhere.
+                    self.assertEqual(self.git("diff", "--name-only", head, "HEAD"), f".jflow/{SLUG}/run.jsonl")
+                    self.assertFalse((self.repo / ".jflow" / SLUG / "notes.md").exists())
+                    self.assertEqual(self.lines("answer"), [])
 
     def test_answer_without_wait_point(self):
         self.fixture(checks=ALL_PROVED)

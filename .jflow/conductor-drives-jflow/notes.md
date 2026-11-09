@@ -14,7 +14,7 @@
 - Open: no trigger test for the new description; the skill's install copy in `~/.agents/skills/conductor` is a separate folder and is not updated by this change.
 - Row 11, run by the builder on 2026-11-09 in a throwaway repo with no remote: real claude and codex drove build, check-1 (a real BROKEN row), a resumed fix, check-2 and done; `next` says Status: done, the tree is clean, 14 conductor lines. It took a repo `.jflow/config.json` naming `claude-opus-5-5`: Claude Code 2.1.321 returns 404 for jflow's default `claude-opus-5.5`, and with the null build fallback conductor stopped on the first try, as designed. Codex accepts `gpt-6.1-sol` and `gpt-6-astra`.
 - The human chose to fix jflow's default Claude seat name in jflow itself, outside this run (2026-11-09): j-skills branch `jflow-claude-model-id`, commit d53d8d1, not pushed. Row 1's literal `claude-opus-5.5` holds until the installed jflow updates; the tests read the build model from jflow's config, so they pass with either.
-- Left for the human: check-1's Maybe on `--answer` with a refusal. Conductor treats any nonempty answer as the yes; `SKILL.md` tells the agent to pass only a human's yes.
+- Refusals, the human's decision on check-1's Maybe (2026-11-09): only `yes` or `y`, trimmed and in any case, records a `Yes:` line and continues, from the terminal and from `--answer`. Any other answer stops with exit 2, records nothing and starts no step. The terminal path is tested through a pseudo-terminal from the standard `pty` module.
 
 Checks allowed: 6
 The human approved a fourth check with "option A" on 2026-11-09.

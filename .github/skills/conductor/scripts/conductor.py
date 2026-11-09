@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """conductor: drive one jflow run from build to done, each step headless in its seat's CLI.
 
-  conductor.py <slug> [--repo DIR] [--config FILE] [--jflow FILE] [--answer WORDS]
+  conductor.py <slug> [--repo DIR] [--config FILE] [--jflow FILE] [--answer yes]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error.
 Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl.
@@ -216,9 +216,13 @@ class Conductor:
                 words = self.answer if first else None
                 if words is None and point and sys.stdin.isatty():
                     print(f"The human decides: {n['blocker']}.")
-                    words = input("Type your answer to say yes, or press Enter to stop: ")
-                if point and words and words.strip():
-                    self.yes(point.group(1), words)
+                    words = input("Type yes to approve; any other answer stops: ")
+                if point and words is not None:
+                    # Only a plain yes is consent: "No, do not run it" or "go ahead" must not become a Yes: line.
+                    if words.strip().lower() not in ("yes", "y"):
+                        raise Stop(2, f"Not approved: the answer was not yes, so nothing was recorded. "
+                                      f"The human decides: {n['blocker']}.")
+                    self.yes(point.group(1), words.strip())
                     before, first = None, False
                     continue
                 raise Stop(2, f"The human decides: {n['blocker']}.")
@@ -250,7 +254,7 @@ def main(argv_=None):
     parser.add_argument("--repo", default=".")
     parser.add_argument("--config", help="conductor config; default $CONDUCTOR_CONFIG, then the skill's config.json")
     parser.add_argument("--jflow", help="path to jflow's scripts/jflow.py")
-    parser.add_argument("--answer", help="the human's words that clear the wait point jflow next stops at")
+    parser.add_argument("--answer", help="yes or y clears the wait point jflow next stops at; any other answer stops")
     a = parser.parse_args(argv_)
     try:
         c = Conductor(a)
