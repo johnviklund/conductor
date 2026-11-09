@@ -16,5 +16,6 @@
 - The human chose to fix jflow's default Claude seat name in jflow itself, outside this run (2026-11-09): j-skills branch `jflow-claude-model-id`, commit d53d8d1, not pushed. Row 1's literal `claude-opus-5.5` holds until the installed jflow updates; the tests read the build model from jflow's config, so they pass with either.
 - Left for the human: check-1's Maybe on `--answer` with a refusal. Conductor treats any nonempty answer as the yes; `SKILL.md` tells the agent to pass only a human's yes.
 
-Checks allowed: 4
+Checks allowed: 5
 The human approved a fourth check with "option A" on 2026-11-09.
+The human approved a fix and fifth check with "option A" on 2026-11-09.
