@@ -24,10 +24,10 @@ WAIT = re.compile(r"a yes is a Yes: (\w+) line")
 # What claude, codex and copilot print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
                       r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
-# The line claude, codex and copilot print when a resume names a session they do not have (measured 2026-11-09).
-# Anchored to a line start, so a running session quoting the words in its JSON events does not match.
-NO_SESSION = re.compile(r"^(?:No conversation found with session ID|Error: thread/resume: .*no rollout found"
-                        r"|Error: No session, task, or name matched)", re.M)
+# The first line claude, codex and copilot print when a resume names a session they do not have (measured
+# 2026-11-09). They print it before any session output, so a running session quoting it never comes first.
+NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/resume: .*no rollout found"
+                        r"|Error: No session, task, or name matched")
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
             "and record your steps with --session fresh.")
@@ -147,7 +147,7 @@ class Conductor:
         return code, text
 
     def step(self, n):
-        prompt, head = n["command"], self.git(self.repo, "rev-parse", "HEAD")
+        prompt, before = n["command"], self.tree()
         seat = self.jflow_json("seat", n["step"])
         prev = self.builder() if n["session"] == "builder" else None
         if prev and (prev["vendor"] != seat["vendor"] or prev["model"] != self.jflow_json("seat", "build")["model"]):
@@ -159,9 +159,10 @@ class Conductor:
                 code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"])
                 if code == 0:
                     return
-                # Only a missing CLI, or an unknown session with nothing committed, is a failed resume.
-                moved = self.git(self.repo, "rev-parse", "HEAD") != head
-                if code is not None and (moved or not NO_SESSION.search(text)):
+                # A failed resume is a missing CLI, or an unknown-session first line from a session that
+                # changed nothing; any other failure is the step's own, and running it again could repeat work.
+                first = next((l for l in text.splitlines() if l.strip()), "")
+                if code is not None and (self.tree() != before or not NO_SESSION.match(first)):
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
@@ -185,6 +186,12 @@ class Conductor:
             self.log("fallback", reason=why, **{"for": n["step"], "from": seat["model"], "to": nxt["model"]})
             print(f"Fallback: {why}; {n['step']} moves to {nxt['model']} at {nxt['effort']}.", flush=True)
             seat = nxt
+
+    def tree(self):
+        """HEAD plus the changed and untracked files, leaving out conductor's own log; steps start clean."""
+        log = f":(exclude).jflow/{self.slug}/run.jsonl"
+        return (self.git(self.repo, "rev-parse", "HEAD"),
+                self.git(self.repo, "status", "--porcelain", "--untracked-files=all", "--", ".", log))
 
     def yes(self, point, words):
         notes = self.run / "notes.md"

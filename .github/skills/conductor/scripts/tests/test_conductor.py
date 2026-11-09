@@ -216,11 +216,15 @@ class ConductorTests(unittest.TestCase):
     def test_failed_step_stops(self):
         broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
         cases = ((dict(fail=["build"]), "boom", 1), (dict(noop=["build"]), "no progress", 1),
-                 # A running session quoting the unknown-session words, and one that committed first.
+                 # A running session quoting the unknown-session words, one that committed first, and one that
+                 # edited without committing.
                  (dict(checks=broken, exit={"fix": {"commit": False, "text": json.dumps(
                      {"type": "item.completed", "text": "No conversation found with session ID: x"})}}),
                   "failed in the resumed builder session", 3),
                  (dict(checks=broken, exit={"fix": {"commit": True, "text": "No conversation found with session ID: x"}}),
+                  "failed in the resumed builder session", 3),
+                 (dict(checks=broken, exit={"fix": {"commit": False, "edit": True,
+                                                    "text": "No conversation found with session ID: x"}}),
                   "failed in the resumed builder session", 3))
         for scenario, message, cli_calls in cases:
             with self.subTest(scenario=scenario):

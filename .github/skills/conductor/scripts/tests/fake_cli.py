@@ -3,7 +3,8 @@
 
 FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
 fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume),
-exit (step -> {"commit": bool, "text": str}: print text, commit or not, then exit 3).
+exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
+uncommitted edit, or alone, then exit 3).
 """
 import datetime as dt
 import json
@@ -55,6 +56,8 @@ if step in scenario.get("noop", []):
     sys.exit(0)
 exit_with = scenario.get("exit", {}).get(step)
 if exit_with and not exit_with["commit"]:
+    if exit_with.get("edit"):
+        Path("app.py").write_text("# half done\n")
     print(exit_with["text"])
     sys.exit(3)
 
