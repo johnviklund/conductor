@@ -16,6 +16,8 @@ try:
 except conductor.Stop:
     JFLOW = None
 
+# The default Claude seat model, read from jflow so the tests follow its config.
+CLAUDE = json.loads((Path(JFLOW).parents[1] / "config.json").read_text())["seats"]["build"]["model"] if JFLOW else None
 SLUG = "demo"
 PROOF = "## Proof\n| # | Claim |\n|---|---|\n| 1 | one |\n| 2 | two |\n"
 ALL_PROVED = [["PROVED", "PROVED"]]
@@ -81,7 +83,7 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         build, check, done = self.calls()
         self.assertEqual(build[:2], ["claude", "-p"])
-        self.assertEqual(build[3:7], ["--model", "claude-opus-5.5", "--effort", "medium"])
+        self.assertEqual(build[3:7], ["--model", CLAUDE, "--effort", "medium"])
         self.assertEqual(check[:2], ["codex", "exec"])
         self.assertIn("gpt-6.1-sol", check)
         self.assertIn('model_reasoning_effort="high"', check)
@@ -111,7 +113,7 @@ class ConductorTests(unittest.TestCase):
                     fresh = calls[3]
                     self.assertEqual(fresh[:2], ["claude", "-p"])
                     self.assertIn("could not be resumed", fresh[2])
-                    self.assertEqual(fresh[fresh.index("--model") + 1], "claude-opus-5.5")
+                    self.assertEqual(fresh[fresh.index("--model") + 1], CLAUDE)
                     self.assertNotEqual(fresh[fresh.index("--session-id") + 1], build_id)
                     # Every resume fails here, so done tries the new session, then starts fresh too.
                     done = calls[-2]
@@ -186,10 +188,10 @@ class ConductorTests(unittest.TestCase):
     def test_builder_on_other_vendor(self):
         fallback = {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "medium", "fallback": None}
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
-            "model": "claude-opus-5.5", "vendor": "anthropic", "effort": "medium", "fallback": fallback}},
+            "model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": fallback}},
             "other_vendor": {"model": "claude-sonnet-5.5", "vendor": "anthropic", "effort": "high", "fallback": None}}))
         self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
-        self.fixture(checks=ALL_PROVED, reject=["claude-opus-5.5"])
+        self.fixture(checks=ALL_PROVED, reject=[CLAUDE])
         result = self.conduct()
         self.assertEqual(result.returncode, 0, result.stderr)
         _, build, check, done = self.calls()
@@ -220,8 +222,8 @@ class ConductorTests(unittest.TestCase):
         result = self.conduct()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([(c[:2], c[c.index("--model") + 1], c[c.index("--reasoning-effort") + 1]) for c in self.calls()],
-                         [(["copilot", "-p"], "claude-opus-5.5", "medium"), (["copilot", "-p"], "gpt-6.1-sol", "high"),
-                          (["copilot", "-p"], "claude-opus-5.5", "medium")])
+                         [(["copilot", "-p"], CLAUDE, "medium"), (["copilot", "-p"], "gpt-6.1-sol", "high"),
+                          (["copilot", "-p"], CLAUDE, "medium")])
 
 
 if __name__ == "__main__":
