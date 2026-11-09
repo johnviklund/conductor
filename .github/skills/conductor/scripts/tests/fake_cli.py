@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Stands in for claude, codex and copilot: logs argv, then does the jflow step the prompt names.
+
+FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
+fail and noop (steps that exit 3 or do nothing), crash (steps that commit, then exit 3), fail_resume (refuse every resume).
+"""
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+name, args = Path(sys.argv[0]).name, sys.argv[1:]
+scenario = json.loads(Path(os.environ["FAKE_SCENARIO"]).read_text())
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(json.dumps([name] + args) + "\n")
+
+
+def opt(flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+if name == "codex":
+    resume = args[1] == "resume"
+    model, prompt = opt("-m"), args[-1]
+    session = args[-2] if resume else str(uuid.uuid4())
+    effort = re.search(r'model_reasoning_effort="(\w+)"', " ".join(args)).group(1)
+else:
+    model, prompt, resume = opt("--model"), args[1], "--resume" in args
+    session = opt("--resume") or opt("--session-id")
+    effort = opt("--effort") or opt("--reasoning-effort")
+
+if model in scenario.get("reject", []):
+    print(f"The '{model}' model is not supported when using Codex with a ChatGPT account." if name == "codex"
+          else f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.")
+    sys.exit(1)
+if resume and scenario.get("fail_resume"):
+    print(f"No conversation found with session ID: {session}")
+    sys.exit(1)
+
+slug = re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/", prompt)
+slug = slug.group(1) or slug.group(2)
+step = next(s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"),
+                          ("Run the live", "live"), ("jflow done", "done")) if prompt.startswith(p))
+if step in scenario.get("fail", []):
+    print("boom: the step failed")
+    sys.exit(3)
+if step in scenario.get("noop", []):
+    sys.exit(0)
+
+run = Path(".jflow") / slug
+
+
+def git(*a):
+    return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+
+if step in ("build", "fix"):
+    app = Path("app.py")
+    app.write_text((app.read_text() if app.exists() else "") + f"# {step}\n")
+elif step == "check":
+    n = len(list(run.glob("receipts/check-*.md"))) + 1
+    rows = "".join(f"| {i} | {v} | evidence |\n" for i, v in enumerate(scenario["checks"][n - 1], 1))
+    (run / "receipts").mkdir(exist_ok=True)
+    (run / "receipts" / f"check-{n}.md").write_text(f"# check-{n} @ {git('rev-parse', 'HEAD')}\n\n{rows}")
+elif step == "live":
+    notes = run / "notes.md"
+    notes.write_text((notes.read_text() if notes.exists() else "") + f"Live done: {dt.date.today()}\n")
+elif step == "done":
+    spec = run / "spec.md"
+    spec.write_text(spec.read_text().replace("Status: ready", "Status: done"))
+extra = ["--session", "fresh"] if "could not be resumed" in prompt and step != "check" else []
+subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], "record", slug, step, "--model", model,
+                "--effort", effort, *extra], check=True, capture_output=True)
+git("add", "-A")
+git("commit", "-q", "-m", f"fake {step}")
+if step in scenario.get("crash", []):
+    sys.exit(3)
+if name == "codex":
+    print(json.dumps({"type": "thread.started", "thread_id": session}))
+print(json.dumps({"session_id": session, "result": f"{step} done"}))

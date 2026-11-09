@@ -1,6 +1,5 @@
 # conductor
 
-A skill that drives unattended j-skills workflow runs through T3 Code. It reads `next-step.py --json` from j-skills and hands each phase to the model the JSON names.
+A skill and a script that drive one jflow run from build through done. It reads `jflow.py next --json`, runs each step headless in the CLI its seat maps to (`claude -p`, `codex exec` or `copilot -p`), and stops when the human has to decide.
 
-Install beside j-skills with `npx skills add johnviklund/conductor`.
-In a T3 Code thread for the target repo, run `conductor SLUG` for a brief with `Mode: unattended`.
+Install beside jflow with `npx skills add johnviklund/conductor`. In a repo with a ready jflow spec, run the skill's `scripts/conductor.py SLUG`, or send `conductor SLUG` to an agent session. Standard-library Python 3.9 or later, no other dependencies.

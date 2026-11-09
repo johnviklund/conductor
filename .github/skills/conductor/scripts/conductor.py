@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""conductor: drive one jflow run from build to done, each step headless in its seat's CLI.
+
+  conductor.py <slug> [--repo DIR] [--config FILE] [--jflow FILE] [--answer WORDS]
+
+Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error.
+Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parents[1]
+CLIS = ("claude", "codex", "copilot")
+SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+WAIT = re.compile(r"a yes is a Yes: (\w+) line")
+# What claude, codex and copilot print when the model is unknown or not allowed for this account.
+REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
+                      r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
+TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
+            "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
+            "and record your steps with --session fresh.")
+
+
+class Stop(Exception):
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code, self.reason = code, reason
+
+
+def find_jflow(explicit):
+    here = Path(__file__).absolute().parents[2]
+    for path in [explicit, os.environ.get("CONDUCTOR_JFLOW"), here / "jflow/scripts/jflow.py",
+                 SKILL.parent / "jflow/scripts/jflow.py",
+                 *(Path.home() / d / "skills/jflow/scripts/jflow.py" for d in (".claude", ".agents", ".codex", ".copilot"))]:
+        if path and Path(path).is_file():
+            return Path(path)
+    raise Stop(1, "cannot find jflow's scripts/jflow.py; pass --jflow or set CONDUCTOR_JFLOW")
+
+
+def load_config(explicit):
+    config = json.loads((SKILL / "config.json").read_text(encoding="utf-8"))
+    path = explicit or os.environ.get("CONDUCTOR_CONFIG")
+    if path:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise Stop(1, f"{path}: cannot read valid config JSON")
+        if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("clis", {}), dict):
+            raise Stop(1, f"{path}: needs schema_version 1 and an object of clis")
+        config["clis"].update(data.get("clis", {}))
+    bad = sorted(v for v in config["clis"].values() if v not in CLIS)
+    if bad:
+        raise Stop(1, f"unknown CLI {bad[0]}; use one of {', '.join(CLIS)}")
+    return config
+
+
+def argv(cli, prompt, seat, session_id, resume):
+    model, effort = seat["model"], seat["effort"]
+    if cli == "claude":
+        return ["claude", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
+                "--permission-mode", "auto", "--resume" if resume else "--session-id", session_id]
+    if cli == "copilot":
+        return ["copilot", "-p", prompt, "--model", model, "--reasoning-effort", effort, "--allow-all-tools",
+                "--resume" if resume else "--session-id", session_id]
+    opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'sandbox_mode="workspace-write"',
+            "-c", "sandbox_workspace_write.network_access=true"]
+    return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
+
+
+class Conductor:
+    def __init__(self, a):
+        if not SLUG.match(a.slug):
+            raise Stop(1, f"bad slug: {a.slug}")
+        try:
+            self.repo = Path(self.git(a.repo, "rev-parse", "--show-toplevel"))
+        except subprocess.CalledProcessError:
+            raise Stop(1, f"{a.repo} is not a git repository")
+        self.slug, self.answer = a.slug, a.answer
+        self.run = self.repo / ".jflow" / a.slug
+        self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
+        self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{a.slug}-"))
+        self.count = 0
+
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def log(self, event, **fields):
+        line = {"v": 1, "step": "conductor", "event": event,
+                "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **fields}
+        self.run.mkdir(parents=True, exist_ok=True)
+        with open(self.run / "run.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+
+    def builder(self):
+        """The newest builder session that ended cleanly, from conductor's own lines."""
+        path = self.run / "run.jsonl"
+        lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
+        ends = [l for l in lines if l.get("step") == "conductor" and l.get("event") == "end"
+                and l.get("role") == "builder" and l.get("exit") == 0 and l.get("session_id")]
+        return ends[-1] if ends else None
+
+    def jflow_json(self, *args):
+        prev = self.builder()
+        vendor = ["--builder-vendor", prev["vendor"]] if prev else []
+        result = subprocess.run([sys.executable, str(self.jflow), *args, "--repo", str(self.repo), *vendor],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise Stop(1, f"jflow.py {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
+        return json.loads(result.stdout)
+
+    def attempt(self, n, cli, seat, prompt, session_id=None):
+        """Run one CLI session; return its exit code, None when the binary is missing, and its output."""
+        resume = session_id is not None
+        session_id = session_id or (None if cli == "codex" else str(uuid.uuid4()))
+        fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
+                  **{k: seat[k] for k in ("model", "vendor", "effort")}}
+        self.log("start", session="resume" if resume else "fresh", **fields)
+        print(f"Start {n['step']}: {cli}, {seat['model']} at {seat['effort']}, "
+              f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
+        self.count += 1
+        out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
+        try:
+            with open(out, "w", encoding="utf-8") as f:
+                code = subprocess.run(argv(cli, prompt, seat, session_id or "", resume), cwd=self.repo,
+                                      stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT).returncode
+        except FileNotFoundError:
+            code = None
+        text = out.read_text(encoding="utf-8", errors="replace") if out.exists() else ""
+        if cli == "codex" and not resume:
+            found = re.search(r'"thread_id"\s*:\s*"([^"]+)"', text)
+            session_id = found.group(1) if found else None
+        self.log("end", exit=code, session_id=session_id, **fields)
+        print(f"End {n['step']}: exit {code if code is not None else f'{cli} not found'}. Output: {out}", flush=True)
+        return code, text
+
+    def step(self, n):
+        prompt, head = n["command"], self.git(self.repo, "rev-parse", "HEAD")
+        if n["session"] == "builder":
+            prev = self.builder()
+            if prev:
+                # A session keeps its vendor: when the builder fell back to another vendor, it keeps its model.
+                same = n["model"]["vendor"] == prev["vendor"]
+                seat = n["model"] if same else {k: prev[k] for k in ("model", "vendor", "effort")}
+                code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"])
+                if code == 0:
+                    return
+                if self.git(self.repo, "rev-parse", "HEAD") != head:
+                    raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
+                reason = f"resume of {prev['cli']} session {prev['session_id']} exited {code} with no commit"
+            else:
+                reason = "run.jsonl names no builder session"
+            self.log("resume-failed", reason=reason, **{"for": n["step"]})
+            print(f"Resume failed: {reason}. Starting a fresh session on the builder's model.", flush=True)
+            prompt += TAKEOVER
+        seat = self.jflow_json("seat", n["step"])
+        while True:
+            cli = self.config["clis"].get(seat["vendor"])
+            if not cli:
+                raise Stop(1, f"conductor config maps no CLI to vendor {seat['vendor']}")
+            code, text = self.attempt(n, cli, seat, prompt)
+            if code == 0:
+                return
+            if code is not None and not REJECTED.search(text):
+                raise Stop(1, f"{n['step']} failed on {cli} {seat['model']}, exit {code}:\n{tail(text)}")
+            why = f"{cli} is not installed" if code is None else f"{cli} rejected {seat['model']}"
+            if seat["fallback"] is None:
+                raise Stop(1, f"the {n['step']} seat will not start, {why}, and its fallback is null")
+            nxt = seat["fallback"]
+            self.log("fallback", reason=why, **{"for": n["step"], "from": seat["model"], "to": nxt["model"]})
+            print(f"Fallback: {why}; {n['step']} moves to {nxt['model']} at {nxt['effort']}.", flush=True)
+            seat = nxt
+
+    def yes(self, point, words):
+        notes = self.run / "notes.md"
+        text = notes.read_text(encoding="utf-8") if notes.exists() else ""
+        words = " ".join(words.split())
+        line = f'Yes: {point} · "{words}" · {dt.date.today().isoformat()}'
+        notes.write_text(text + ("\n" if text and not text.endswith("\n") else "") + line + "\n", encoding="utf-8")
+        self.git(self.repo, "add", "--", str(notes))
+        self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: Yes: {point}", "--only", "--", str(notes))
+        self.log("answer", point=point)
+        print(f"Committed {line}", flush=True)
+
+    def drive(self):
+        before, first = None, True
+        while True:
+            n = self.jflow_json("next", self.slug, "--json")
+            point = WAIT.search(n["blocker"] or "")
+            if first and self.answer is not None and not point:
+                raise Stop(1, "--answer given, but nothing waits for a Yes: line")
+            if n["blocker"]:
+                words = self.answer if first else None
+                if words is None and point and sys.stdin.isatty():
+                    print(f"The human decides: {n['blocker']}.")
+                    words = input("Type your answer to say yes, or press Enter to stop: ")
+                if point and words and words.strip():
+                    self.yes(point.group(1), words)
+                    before, first = None, False
+                    continue
+                raise Stop(2, f"The human decides: {n['blocker']}.")
+            first = False
+            if n["step"] is None:
+                raise Stop(0, f"Nothing next: {n['why']}.")
+            if n["step"] == "spec":
+                raise Stop(2, f"Write the spec first: jflow spec {self.slug}. {n['why']}.")
+            if n == before:
+                raise Stop(1, f"no progress: {n['step']} ran and jflow next is unchanged")
+            before = n
+            self.step(n)
+
+    def close(self, stop):
+        self.log("stop", exit=stop.code, reason=stop.reason)
+        path = self.run / "run.jsonl"
+        if self.git(self.repo, "status", "--porcelain", "--", str(path)):
+            self.git(self.repo, "add", "--", str(path))
+            self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: log", "--only", "--", str(path))
+
+
+def tail(text, lines=20):
+    return "\n".join(text.strip().splitlines()[-lines:])
+
+
+def main(argv_=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("slug")
+    parser.add_argument("--repo", default=".")
+    parser.add_argument("--config", help="conductor config; default $CONDUCTOR_CONFIG, then the skill's config.json")
+    parser.add_argument("--jflow", help="path to jflow's scripts/jflow.py")
+    parser.add_argument("--answer", help="the human's words that clear the wait point jflow next stops at")
+    a = parser.parse_args(argv_)
+    try:
+        c = Conductor(a)
+    except Stop as stop:
+        print(stop.reason, file=sys.stderr)
+        return stop.code
+    try:
+        c.drive()
+    except Stop as stop:
+        result = stop
+    except KeyboardInterrupt:
+        result = Stop(130, "interrupted")
+    c.close(result)
+    print(result.reason, file=sys.stderr if result.code == 1 else sys.stdout)
+    return result.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

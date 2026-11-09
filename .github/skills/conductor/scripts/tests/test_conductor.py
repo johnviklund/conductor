@@ -1,0 +1,228 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import conductor  # noqa: E402
+
+try:
+    JFLOW = str(conductor.find_jflow(None))
+except conductor.Stop:
+    JFLOW = None
+
+SLUG = "demo"
+PROOF = "## Proof\n| # | Claim |\n|---|---|\n| 1 | one |\n| 2 | two |\n"
+ALL_PROVED = [["PROVED", "PROVED"]]
+
+
+@unittest.skipUnless(JFLOW, "jflow skill not installed")
+class ConductorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo, self.bin = self.tmp / "repo", self.tmp / "bin"
+        self.bin.mkdir()
+        for name in ("claude", "codex", "copilot"):
+            (self.bin / name).symlink_to(HERE / "fake_cli.py")
+        self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG")}
+        self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
+                        FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
+                              env=self.env).stdout.strip()
+
+    def fixture(self, status="ready", constraints="", extra="", **scenario):
+        (self.tmp / "scenario.json").write_text(json.dumps(scenario))
+        self.repo.mkdir()
+        self.git("init", "-q")
+        (self.repo / "README.md").write_text("demo\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "init")
+        run = self.repo / ".jflow" / SLUG
+        run.mkdir(parents=True)
+        (run / "spec.md").write_text(f"# {SLUG}\nStatus: {status}\nBase: {self.git('rev-parse', 'HEAD')}\n\n"
+                                     f"## Constraints\n{constraints}\n{PROOF}{extra}")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "spec")
+
+    def conduct(self, *args):
+        return subprocess.run([sys.executable, str(HERE.parent / "conductor.py"), SLUG, "--repo", str(self.repo), *args],
+                              capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
+
+    def calls(self):
+        path = self.tmp / "argv.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def lines(self, event=None):
+        text = (self.repo / ".jflow" / SLUG / "run.jsonl").read_text()
+        return [l for l in map(json.loads, text.splitlines())
+                if l.get("step") == "conductor" and (event is None or l["event"] == event)]
+
+    def next_step(self):
+        out = subprocess.run([sys.executable, JFLOW, "next", SLUG, "--json", "--repo", str(self.repo)],
+                             capture_output=True, text=True, check=True).stdout
+        return json.loads(out)
+
+    def summary(self):
+        return subprocess.run([sys.executable, JFLOW, "summary", SLUG, "--json", "--repo", str(self.repo)],
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_unattended_run_and_log(self):
+        self.fixture(checks=ALL_PROVED)
+        result = self.conduct()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        build, check, done = self.calls()
+        self.assertEqual(build[:2], ["claude", "-p"])
+        self.assertEqual(build[3:7], ["--model", "claude-opus-5.5", "--effort", "medium"])
+        self.assertEqual(check[:2], ["codex", "exec"])
+        self.assertIn("gpt-6.1-sol", check)
+        self.assertIn('model_reasoning_effort="high"', check)
+        self.assertEqual(done[done.index("--resume") + 1], build[build.index("--session-id") + 1])
+        self.assertIsNone(self.next_step()["step"])
+        self.assertEqual([l["for"] for l in self.lines("start")], ["build", "check", "done"])
+        self.assertEqual(self.lines("stop")[-1]["exit"], 0)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        # jflow's summary ignores conductor lines.
+        path = self.repo / ".jflow" / SLUG / "run.jsonl"
+        with_lines = self.summary()
+        path.write_text("".join(l + "\n" for l in path.read_text().splitlines() if '"conductor"' not in l))
+        self.assertEqual(self.summary(), with_lines)
+
+    def test_fix_resumes_builder(self):
+        for fail_resume in (False, True):
+            with self.subTest(fail_resume=fail_resume):
+                self.setUp()
+                self.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]], fail_resume=fail_resume)
+                result = self.conduct()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.calls()
+                build_id = calls[0][calls[0].index("--session-id") + 1]
+                fix = calls[2]
+                self.assertEqual(fix[fix.index("--resume") + 1], build_id)
+                if fail_resume:
+                    fresh = calls[3]
+                    self.assertEqual(fresh[:2], ["claude", "-p"])
+                    self.assertIn("could not be resumed", fresh[2])
+                    self.assertEqual(fresh[fresh.index("--model") + 1], "claude-opus-5.5")
+                    self.assertNotEqual(fresh[fresh.index("--session-id") + 1], build_id)
+                    # Every resume fails here, so done tries the new session, then starts fresh too.
+                    done = calls[-2]
+                    self.assertEqual(done[done.index("--resume") + 1], fresh[fresh.index("--session-id") + 1])
+                    self.assertEqual(len(self.lines("resume-failed")), 2)
+                else:
+                    self.assertEqual(self.lines("resume-failed"), [])
+
+    def test_human_stops(self):
+        gate = "- Gate: deploy to staging"
+        cases = [
+            ("spec not ready", dict(status="draft"), "Write the spec first", 0),
+            ("gate", dict(constraints=gate, checks=[["PROVED", "WAITING"]]), "Yes: gate", 2),
+            ("blocked row", dict(checks=[["PROVED", "BLOCKED"]]), "row 2 BLOCKED", 2),
+            ("check cap", dict(checks=[["BROKEN", "PROVED"]] * 3), "3 checks used of 3", 6),
+        ]
+        for name, fixture, message, cli_calls in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.fixture(**fixture)
+                for _ in range(2):  # a rerun at the stop starts no CLI either
+                    result = self.conduct()
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stdout)
+                    self.assertEqual(len(self.calls()), cli_calls)
+                self.assertEqual(self.lines("stop")[-1]["exit"], 2)
+
+    def test_answer_clears_only_its_point(self):
+        self.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- does it feel right\n",
+                     checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
+        self.assertEqual(self.conduct().returncode, 2)
+        result = self.conduct("--answer", "go ahead,\n ship it")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        sha = self.git("log", "--format=%H", "--grep", "Yes: gate")
+        self.assertEqual(self.git("show", "--format=", "--name-only", sha), f".jflow/{SLUG}/notes.md")
+        self.assertRegex(self.git("show", "--format=", sha),
+                         r'\n\+Yes: gate · "go ahead, ship it" · \d{4}-\d\d-\d\d$')
+        live, check = self.calls()[2:]
+        self.assertTrue(live[2].startswith("Run the live steps"))
+        self.assertEqual(check[-1], f"jflow check {SLUG}")
+        self.assertIn("Yes: done", result.stdout)
+        self.assertEqual([l["point"] for l in self.lines("answer")], ["gate"])
+
+    def test_answer_without_wait_point(self):
+        self.fixture(checks=ALL_PROVED)
+        result = self.conduct("--answer", "yes")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.calls(), [])
+
+    def test_fallback(self):
+        null = {"schema_version": 1, "seats": {"check": {"model": "gpt-6.1-sol", "vendor": "openai",
+                                                         "effort": "high", "fallback": None}}}
+        for config in (False, True):
+            with self.subTest(null_fallback=config):
+                self.setUp()
+                if config:
+                    (self.tmp / "jflow.json").write_text(json.dumps(null))
+                    self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                self.fixture(checks=ALL_PROVED, reject=["gpt-6.1-sol"])
+                result = self.conduct()
+                checks = [c for c in self.calls() if c[0] == "codex"]
+                if config:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("check seat will not start", result.stderr)
+                    self.assertEqual(len(checks), 1)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual([c[c.index("-m") + 1] for c in checks], ["gpt-6.1-sol", "gpt-6-astra"])
+                    (line,) = self.lines("fallback")
+                    self.assertEqual((line["from"], line["to"]), ("gpt-6.1-sol", "gpt-6-astra"))
+
+    def test_builder_on_other_vendor(self):
+        fallback = {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "medium", "fallback": None}
+        (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
+            "model": "claude-opus-5.5", "vendor": "anthropic", "effort": "medium", "fallback": fallback}},
+            "other_vendor": {"model": "claude-sonnet-5.5", "vendor": "anthropic", "effort": "high", "fallback": None}}))
+        self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+        self.fixture(checks=ALL_PROVED, reject=["claude-opus-5.5"])
+        result = self.conduct()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, build, check, done = self.calls()
+        self.assertEqual((build[:2], build[build.index("-m") + 1]), (["codex", "exec"], "gpt-6.1-sol"))
+        # The checker moves to other_vendor; done resumes the codex builder on its own model.
+        self.assertEqual((check[0], check[check.index("--model") + 1]), ("claude", "claude-sonnet-5.5"))
+        self.assertEqual(done[:3], ["codex", "exec", "resume"])
+        self.assertEqual(done[done.index("-m") + 1], "gpt-6.1-sol")
+
+    def test_failed_step_stops(self):
+        broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
+        cases = ((dict(fail=["build"]), "boom", 1), (dict(noop=["build"]), "no progress", 1),
+                 (dict(checks=broken, crash=["fix"]), "failed in the resumed builder session", 3))
+        for scenario, message, cli_calls in cases:
+            with self.subTest(message):
+                self.setUp()
+                self.fixture(**{"checks": ALL_PROVED, **scenario})
+                result = self.conduct()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(len(self.calls()), cli_calls)
+
+    def test_copilot_for_both_vendors(self):
+        (self.tmp / "conductor.json").write_text(json.dumps(
+            {"schema_version": 1, "clis": {"anthropic": "copilot", "openai": "copilot"}}))
+        self.env["CONDUCTOR_CONFIG"] = str(self.tmp / "conductor.json")
+        self.fixture(checks=ALL_PROVED)
+        result = self.conduct()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(c[:2], c[c.index("--model") + 1], c[c.index("--reasoning-effort") + 1]) for c in self.calls()],
+                         [(["copilot", "-p"], "claude-opus-5.5", "medium"), (["copilot", "-p"], "gpt-6.1-sol", "high"),
+                          (["copilot", "-p"], "claude-opus-5.5", "medium")])
+
+
+if __name__ == "__main__":
+    unittest.main()
