@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-10 · conductor-drives-jflow · conductor runs a jflow run headless from build to done in claude, codex or copilot · claude-opus-5-5
+- `conductor.py` replaces the T3 loop and `route.py`: it loops on `jflow next --json`, resumes the builder session, uses named fallbacks, stops at wait points, and approves one only on a plain yes.
+- Commits: ba4eb98 c4c98ea e521efc 3c9d68b 28844c3 7b65ee7 547224c 750728d 969c02a cefbe84 78e5c99 b61945c ced4aba 0915b3b 67c14f0 f6cd359 55c6eed 1cf5d4a 22bd039 dd4b611
+- jflow: 8 sessions · 5 fix rounds · 11 rows · 0 accepted · check 6 defects · net code +234 · tests +362 · docs -34
+
 ## 2026-10-31 · conductor-skill · the conductor skill drives one unattended j-skills run from plan to wrap · claude-sonnet-5-5
 - `conductor` skill: SKILL.md loop, `route.py` model-to-T3-target router with tests, human-stop and wake-up handling.
 - Live trial drove a fixture run to done with a review override; cycle 1 fixed one P1 and two P2.

@@ -1,5 +1,5 @@
 # conductor-drives-jflow
-Status: ready
+Status: done
 Base: c5c5bd8
 
 ## Problem
