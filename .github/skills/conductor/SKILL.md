@@ -63,6 +63,7 @@ human runs in their own session.
 - **Log.** Each start, end, fallback, failed resume, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a temp folder
   whose path the script prints.
-- **Permissions.** Claude runs with `--permission-mode auto`, Codex in the `workspace-write`
-  sandbox with network, Copilot with `--allow-all-tools`. Children keep jflow's locked rules: a child
+- **Permissions.** Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a
+  permission profile that extends `:workspace` with network, a writable `.git`, and `~/.ssh` and
+  `~/.config/gh` denied; an older Codex stops the run. Copilot with `--allow-all-tools`. Children keep jflow's locked rules: a child
   that reaches a public or paid action ends its step without it, and conductor stops on no progress.

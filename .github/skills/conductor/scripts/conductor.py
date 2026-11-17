@@ -28,6 +28,11 @@ REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model i
 # 2026-11-09). They print it before any session output, so a running session quoting it never comes first.
 NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/resume: .*no rollout found"
                         r"|Error: No session, task, or name matched")
+# Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps .git read-only and lets
+# commands read ~/.ssh and ~/.config/gh. Only 0.169 was measured, so conductor refuses older versions.
+CODEX_PROFILE = ('permissions.conductor={extends=":workspace", network={enabled=true}, filesystem={'
+                 '"~/.ssh"="deny", "~/.config/gh"="deny", ":workspace_roots"={".git"="write"}}}')
+CODEX_MIN = (0, 169)
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
             "and record your steps with --session fresh.")
@@ -74,9 +79,21 @@ def argv(cli, prompt, seat, session_id, resume):
     if cli == "copilot":
         return ["copilot", "-p", prompt, "--model", model, "--reasoning-effort", effort, "--allow-all-tools",
                 "--resume" if resume else "--session-id", session_id]
-    opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'sandbox_mode="workspace-write"',
-            "-c", "sandbox_workspace_write.network_access=true"]
+    opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
+            "-c", CODEX_PROFILE]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
+
+
+def check_codex():
+    """Stop before an old Codex runs a step without the key-folder deny rules; a missing one falls back."""
+    try:
+        out = subprocess.run(["codex", "--version"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return
+    found = re.search(r"(\d+)\.(\d+)\.\d+", out)
+    if not found or tuple(map(int, found.groups())) < CODEX_MIN:
+        raise Stop(1, f"codex {found.group(0) if found else 'of unknown version'} is too old: conductor needs "
+                      f"codex 0.169 or newer to keep ~/.ssh and ~/.config/gh out of reach. Update codex.")
 
 
 class Conductor:
@@ -124,6 +141,8 @@ class Conductor:
     def attempt(self, n, cli, seat, prompt, session_id=None):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output."""
         resume = session_id is not None
+        if cli == "codex":
+            check_codex()
         session_id = session_id or (None if cli == "codex" else str(uuid.uuid4()))
         fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
                   **{k: seat[k] for k in ("model", "vendor", "effort")}}

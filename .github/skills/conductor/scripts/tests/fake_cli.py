@@ -3,6 +3,7 @@
 
 FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
 fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume),
+codex_version (what codex --version reports, default 0.169.0),
 exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
 uncommitted edit, or alone, then exit 3).
 dirty (steps that leave app.py modified after their commit).
@@ -18,6 +19,9 @@ from pathlib import Path
 
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 scenario = json.loads(Path(os.environ["FAKE_SCENARIO"]).read_text())
+if args == ["--version"]:
+    print(f"codex-cli {scenario.get('codex_version', '0.169.0')}")
+    sys.exit(0)
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps([name] + args) + "\n")
 

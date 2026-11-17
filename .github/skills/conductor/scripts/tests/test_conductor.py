@@ -302,5 +302,33 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual((done[0], done[done.index("--model") + 1]), ("claude", CLAUDE))
         self.assertIn("--resume", done)
 
+    def test_codex_profile(self):
+        # Builder and checker both on Codex: a fresh build and checks, a resumed fix and done.
+        (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "different_vendors": False, "seats": {
+            "build": {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "medium", "fallback": None}}}))
+        self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+        self.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+        result = self.conduct()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertEqual([("resume" in c[:3], c[0]) for c in calls],
+                         [(False, "codex"), (False, "codex"), (True, "codex"), (False, "codex"), (True, "codex")])
+        for call in calls:
+            self.assertIn('default_permissions="conductor"', call)
+            profile = next(a for a in call if a.startswith("permissions.conductor="))
+            for rule in ('".git"="write"', '"~/.ssh"="deny"', '"~/.config/gh"="deny"', "enabled=true"):
+                self.assertIn(rule, profile)
+            self.assertFalse(any("sandbox_mode" in a for a in call))
+
+    def test_old_codex_stops(self):
+        self.fixture(checks=ALL_PROVED, codex_version="0.168.0")
+        result = self.conduct()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("0.169", result.stderr)
+        self.assertEqual([c[0] for c in self.calls()], ["claude"])
+        self.assertEqual([l["for"] for l in self.lines("start")], ["build"])
+        self.assertIn("0.169", self.lines("stop")[-1]["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()
