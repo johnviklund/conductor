@@ -20,7 +20,7 @@ from pathlib import Path
 SKILL = Path(__file__).resolve().parents[1]
 CLIS = ("claude", "codex", "copilot")
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-WAIT = re.compile(r"a yes is a Yes: (\w+) line")
+WAIT = re.compile(r"add `Yes: (\w+) · ")
 # What claude, codex and copilot print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
                       r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)

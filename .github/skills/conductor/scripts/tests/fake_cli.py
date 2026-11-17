@@ -76,7 +76,9 @@ elif step == "check":
     n = len(list(run.glob("receipts/check-*.md"))) + 1
     rows = "".join(f"| {i} | {v} | evidence |\n" for i, v in enumerate(scenario["checks"][n - 1], 1))
     (run / "receipts").mkdir(exist_ok=True)
-    (run / "receipts" / f"check-{n}.md").write_text(f"# check-{n} @ {git('rev-parse', 'HEAD')}\n\n{rows}")
+    (run / "receipts" / f"check-{n}.md").write_text(
+        f"# check-{n} @ {git('rev-parse', 'HEAD')} · {model} {effort}\n| # | Verdict | Evidence |\n|---|---|---|\n"
+        f"{rows}\n## Defects\n- None.\n\n## Maybes\n- None.\n")
 elif step == "live":
     notes = run / "notes.md"
     notes.write_text((notes.read_text() if notes.exists() else "") + f"Live done: {dt.date.today()}\n")

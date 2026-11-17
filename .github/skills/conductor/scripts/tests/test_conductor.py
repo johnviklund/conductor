@@ -20,7 +20,8 @@ except conductor.Stop:
 # The default Claude seat model, read from jflow so the tests follow its config.
 CLAUDE = json.loads((Path(JFLOW).parents[1] / "config.json").read_text())["seats"]["build"]["model"] if JFLOW else None
 SLUG = "demo"
-PROOF = "## Proof\n| # | Claim |\n|---|---|\n| 1 | one |\n| 2 | two |\n"
+PROOF = ("## Proof\n| # | Claim | Surface | Check | Pass signal | Kind | Base |\n|---|---|---|---|---|---|---|\n"
+         "| 1 | one | s | c | p | new | red |\n| 2 | two | s | c | p | new | red |\n")
 ALL_PROVED = [["PROVED", "PROVED"]]
 
 
