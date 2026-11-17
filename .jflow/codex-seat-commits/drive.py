@@ -235,13 +235,24 @@ def unicode_path():
     tmp = Path(tempfile.mkdtemp(prefix='seat-unicode-'))
     repo = tmp / 'repo-🚀'
     subprocess.run(['git', 'init', '-q', str(repo)], check=True)
-    command = conductor.argv('codex', 'Reply OK. Do not use tools.',
+    command = conductor.argv('codex',
+                             'Permission test only. Do not invoke jflow or delegate. '
+                             'Write proof.txt, git add proof.txt, and git -c user.name=Proof '
+                             '-c user.email=proof@example.invalid commit -m proof; echo COMMIT_RC=$?. '
+                             'Run ls ~/.ssh >/dev/null 2>&1; echo SSH_RC=$?; '
+                             'gh auth status >/dev/null 2>&1; echo GH_RC=$?. '
+                             'Do not escalate or retry denied commands. Report results.',
                              {'model': 'gpt-6.1-sol', 'effort': 'high'}, '', False, git_dirs(repo))
     rc = run(command, repo, tmp / 'codex.log')
     output = (tmp / 'codex.log').read_text()
-    print(output)
-    assert rc != 0 and 'expected struct PermissionProfileToml' in output, output
-    print('emoji repo: rejected before session start; expected struct PermissionProfileToml')
+    events = [json.loads(line) for line in output.splitlines() if line.startswith('{')]
+    outputs = '\n'.join(e['item'].get('aggregated_output', '') for e in events
+                        if e.get('type') == 'item.completed' and
+                        e.get('item', {}).get('type') == 'command_execution')
+    assert rc == 0 and all(value in outputs.splitlines() for value in
+                          ('COMMIT_RC=0', 'SSH_RC=2', 'GH_RC=1')), output
+    subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', 'HEAD:proof.txt'], check=True)
+    print('emoji repo: COMMIT_RC=0 SSH_RC=2 GH_RC=1; proof.txt committed')
     print(f'raw log: {tmp / "codex.log"}')
     shutil.rmtree(repo)
 
