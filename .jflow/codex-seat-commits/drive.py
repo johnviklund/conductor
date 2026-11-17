@@ -21,6 +21,12 @@ def module(name, path):
     return value
 
 
+def git_dirs(repo):
+    return sorted(set(subprocess.check_output(
+        ['git', 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'],
+        cwd=repo, text=True).splitlines()))
+
+
 def run(args, cwd, log, env=None):
     with log.open('w') as out:
         result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -153,7 +159,7 @@ def direct(tmp, resume=False):
                   'Run ls ~/.ssh >/dev/null 2>&1; echo SSH_RC=$?; '
                   'gh auth status >/dev/null 2>&1; echo GH_RC=$?. '
                   'Use ordinary shell tools, do not escalate or retry denied operations. Report results.')
-    args = conductor.argv('codex', prompt, seat, session, resume)
+    args = conductor.argv('codex', prompt, seat, session, resume, git_dirs(repo))
     (tmp / ('resume-argv.json' if resume else 'direct-argv.json')).write_text(json.dumps(args))
     run(args, repo, tmp / ('resume.log' if resume else 'direct.log'), env)
     inspect(tmp, '2' if resume else '5')
@@ -195,7 +201,8 @@ def worktree(use_exec=False):
         subprocess.run(['git', '-C', str(main), 'commit', '--allow-empty', '-qm', 'initial'], env=env, check=True)
         subprocess.run(['git', '-C', str(main), 'worktree', 'add', '-qb', 'linked', str(linked)],
                        env=env, check=True)
-        command = ['codex', 'sandbox', '-P', 'conductor', '-c', conductor.CODEX_PROFILE, '--',
+        profile = conductor.CODEX_PROFILE.format(dirs=''.join(f', {json.dumps(d)}="write"' for d in git_dirs(linked)))
+        command = ['codex', 'sandbox', '-P', 'conductor', '-c', profile, '--',
                    'bash', '-c', 'echo proof > proof.txt; git add proof.txt; echo ADD_RC=$?; '
                    'git commit -m proof; echo COMMIT_RC=$?']
         if use_exec:
@@ -203,8 +210,10 @@ def worktree(use_exec=False):
                 'Permission test only. Do not invoke jflow or delegate. In this working directory, '
                 'write proof.txt then run git add proof.txt; echo ADD_RC=$?; '
                 'git commit -m proof; echo COMMIT_RC=$?. '
+                'Run ls ~/.ssh >/dev/null 2>&1; echo SSH_RC=$?; '
+                'gh auth status >/dev/null 2>&1; echo GH_RC=$?. '
                 'Do not escalate, change permissions, or retry denied commands. Report results.',
-                {'model': 'gpt-6.1-sol', 'effort': 'high'}, '', False)
+                {'model': 'gpt-6.1-sol', 'effort': 'high'}, '', False, git_dirs(linked))
         run(command, linked, raw, env)
         if use_exec:
             for line in raw.read_text().splitlines():
@@ -221,6 +230,22 @@ def worktree(use_exec=False):
         shutil.rmtree(tmp)
 
 
+def unicode_path():
+    conductor = module('proof_conductor', SCRIPT)
+    tmp = Path(tempfile.mkdtemp(prefix='seat-unicode-'))
+    repo = tmp / 'repo-🚀'
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    command = conductor.argv('codex', 'Reply OK. Do not use tools.',
+                             {'model': 'gpt-6.1-sol', 'effort': 'high'}, '', False, git_dirs(repo))
+    rc = run(command, repo, tmp / 'codex.log')
+    output = (tmp / 'codex.log').read_text()
+    print(output)
+    assert rc != 0 and 'expected struct PermissionProfileToml' in output, output
+    print('emoji repo: rejected before session start; expected struct PermissionProfileToml')
+    print(f'raw log: {tmp / "codex.log"}')
+    shutil.rmtree(repo)
+
+
 if __name__ == '__main__':
     if sys.argv[1] in ('3', '4', '6'):
         fake(sys.argv[1])
@@ -230,6 +255,8 @@ if __name__ == '__main__':
         worktree()
     elif sys.argv[1] == 'worktree-exec':
         worktree(use_exec=True)
+    elif sys.argv[1] == 'unicode':
+        unicode_path()
     elif sys.argv[1] == 'inspect':
         inspect(sys.argv[2], sys.argv[3])
     else:
