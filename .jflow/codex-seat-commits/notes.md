@@ -30,3 +30,17 @@
 - Rows 2 and 5, 2026-11-17, real Codex 0.169 with `conductor.argv`: a fresh and a resumed session
   each committed (rc 0); `gh auth status` rc 1; `touch ~/x` rc 1; curl example.com 200; `/tmp` write rc 0.
 - Row 1 is left for the checker: a full conductor run with a real claude build.
+
+## Fix after check-1
+- Defect 1: in a linked worktree the profile's `.git` rule opened only the pointer file. Codex 0.169
+  also keeps the worktree's own folder, `<main>/.git/worktrees/<name>`, read-only. A write rule on the
+  main `.git` alone still failed there, measured with `codex sandbox`.
+- conductor now reads `git rev-parse --path-format=absolute --git-dir --git-common-dir` once and
+  opens each folder by absolute path. In a plain repo both are the same `.git`, so it keeps one,
+  because TOML rejects a duplicate key. The `:workspace_roots` `.git` rule is gone; the absolute
+  rule covers that case.
+- Rerun with real `codex exec` and conductor's new argv, in a linked worktree and a plain repo:
+  ADD_RC=0, COMMIT_RC=0, SSH_RC=2, GH_RC=1 in both.
+- `argv` now takes the git folders as a sixth argument, and `CODEX_PROFILE` is a template with
+  `{dirs}`. The checker's `drive.py` calls the old forms, so its `worktree` and `exec` modes need
+  updating before they run again.

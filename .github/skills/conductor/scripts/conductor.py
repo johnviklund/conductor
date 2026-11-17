@@ -28,10 +28,11 @@ REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model i
 # 2026-11-09). They print it before any session output, so a running session quoting it never comes first.
 NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/resume: .*no rollout found"
                         r"|Error: No session, task, or name matched")
-# Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps .git read-only and lets
-# commands read ~/.ssh and ~/.config/gh. Only 0.169 was measured, so conductor refuses older versions.
-CODEX_PROFILE = ('permissions.conductor={extends=":workspace", network={enabled=true}, filesystem={'
-                 '"~/.ssh"="deny", "~/.config/gh"="deny", ":workspace_roots"={".git"="write"}}}')
+# Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps the repo's git folders
+# read-only, a linked worktree's folder under the main .git included, and lets commands read ~/.ssh and ~/.config/gh.
+# dirs reopens the git folders by absolute path. Only 0.169 was measured, so conductor refuses older versions.
+CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", network={{enabled=true}}, filesystem={{'
+                 '"~/.ssh"="deny", "~/.config/gh"="deny"{dirs}}}}}')
 CODEX_MIN = (0, 169)
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
@@ -71,7 +72,7 @@ def load_config(explicit):
     return config
 
 
-def argv(cli, prompt, seat, session_id, resume):
+def argv(cli, prompt, seat, session_id, resume, git_dirs):
     model, effort = seat["model"], seat["effort"]
     if cli == "claude":
         return ["claude", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
@@ -80,7 +81,7 @@ def argv(cli, prompt, seat, session_id, resume):
         return ["copilot", "-p", prompt, "--model", model, "--reasoning-effort", effort, "--allow-all-tools",
                 "--resume" if resume else "--session-id", session_id]
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
-            "-c", CODEX_PROFILE]
+            "-c", CODEX_PROFILE.format(dirs="".join(f", {json.dumps(d)}=\"write\"" for d in git_dirs))]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
 
 
@@ -105,6 +106,9 @@ class Conductor:
         except subprocess.CalledProcessError:
             raise Stop(1, f"{a.repo} is not a git repository")
         self.slug, self.answer = a.slug, a.answer
+        # The git dir and the common dir, the same folder outside a linked worktree.
+        self.git_dirs = sorted(set(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir",
+                                            "--git-common-dir").splitlines()))
         self.run = self.repo / ".jflow" / a.slug
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{a.slug}-"))
@@ -153,8 +157,8 @@ class Conductor:
         out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
         try:
             with open(out, "w", encoding="utf-8") as f:
-                code = subprocess.run(argv(cli, prompt, seat, session_id or "", resume), cwd=self.repo,
-                                      stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT).returncode
+                code = subprocess.run(argv(cli, prompt, seat, session_id or "", resume, self.git_dirs),
+                                      cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT).returncode
         except FileNotFoundError:
             code = None
         text = out.read_text(encoding="utf-8", errors="replace") if out.exists() else ""
