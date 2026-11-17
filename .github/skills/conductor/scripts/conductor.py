@@ -72,6 +72,11 @@ def load_config(explicit):
     return config
 
 
+def toml_string(text):
+    """A TOML basic string; json.dumps would split a character above U+FFFF into surrogates TOML rejects."""
+    return '"' + "".join(f"\\u{ord(c):04x}" if c in '"\\' or ord(c) < 32 or ord(c) == 127 else c for c in text) + '"'
+
+
 def argv(cli, prompt, seat, session_id, resume, git_dirs):
     model, effort = seat["model"], seat["effort"]
     if cli == "claude":
@@ -81,7 +86,7 @@ def argv(cli, prompt, seat, session_id, resume, git_dirs):
         return ["copilot", "-p", prompt, "--model", model, "--reasoning-effort", effort, "--allow-all-tools",
                 "--resume" if resume else "--session-id", session_id]
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
-            "-c", CODEX_PROFILE.format(dirs="".join(f", {json.dumps(d)}=\"write\"" for d in git_dirs))]
+            "-c", CODEX_PROFILE.format(dirs="".join(f", {toml_string(d)}=\"write\"" for d in git_dirs))]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
 
 

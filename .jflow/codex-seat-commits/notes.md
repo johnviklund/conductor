@@ -44,3 +44,11 @@
 - `argv` now takes the git folders as a sixth argument, and `CODEX_PROFILE` is a template with
   `{dirs}`. The checker's `drive.py` calls the old forms, so its `worktree` and `exec` modes need
   updating before they run again.
+
+## Fix after check-2
+- Defect 1: `json.dumps` wrote a character above U+FFFF, such as 🚀 in a repo path, as a surrogate
+  pair, and TOML rejects those. `toml_string` now writes such characters as they are and escapes only
+  `"`, `\`, control characters and DEL, which TOML requires.
+- Rerun with real `codex exec` and conductor's argv in a repo named `repo-🚀`: ADD_RC=0, COMMIT_RC=0,
+  SSH_RC=2, GH_RC=1. `drive.py unicode` asserts the old rejection, so it now fails its own assertion:
+  Codex starts and answers.

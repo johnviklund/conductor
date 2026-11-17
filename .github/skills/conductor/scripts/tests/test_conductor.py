@@ -322,6 +322,8 @@ class ConductorTests(unittest.TestCase):
             self.assertFalse(any("sandbox_mode" in a for a in call))
 
     def test_codex_profile_in_linked_worktree(self):
+        # A character above U+FFFF in the path must reach Codex as itself, not as a surrogate pair TOML rejects.
+        self.repo = self.tmp / "repo-🚀"
         self.fixture(checks=ALL_PROVED)
         main = self.repo
         self.git("worktree", "add", "-qb", "linked", str(self.tmp / "linked"))
@@ -331,7 +333,7 @@ class ConductorTests(unittest.TestCase):
         (profile,) = [a for c in self.calls() for a in c if a.startswith("permissions.conductor=")]
         git = main.resolve() / ".git"
         for path in (git, git / "worktrees" / "linked"):
-            self.assertIn(f'{json.dumps(str(path))}="write"', profile)
+            self.assertIn(f'"{path}"="write"', profile)
 
     def test_old_codex_stops(self):
         self.fixture(checks=ALL_PROVED, codex_version="0.168.0")
