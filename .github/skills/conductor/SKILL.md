@@ -21,6 +21,11 @@ From the target repo, run this unchanged and wait for it to exit:
 python3 <this skill's folder>/scripts/conductor.py SLUG
 ```
 
+A run outlasts an agent's foreground command limit, 10 minutes in Claude Code, so an agent session
+starts it in the background with the longest timeout its harness allows and waits to be woken by
+its exit, without polling. If that timeout stops it first, start it again: the run's state is in
+git, so it carries on from the step it was on.
+
 Done when the script exits. Report its last line to the human as it stands:
 
 | Exit | Meaning | What to tell the human |
@@ -34,7 +39,7 @@ it and its child sessions write `run.jsonl`.
 
 ## Answer a wait point
 
-A stop that ends in "a yes is a Yes: POINT line" is a wait point: `approach`, `gate` or `done`. In a
+A stop that asks you to add a `Yes: POINT · …` line is a wait point: `approach`, `gate` or `done`. In a
 terminal the script asks for the answer itself. Otherwise, once the human has said yes to that stop,
 rerun it with:
 
