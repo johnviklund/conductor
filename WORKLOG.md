@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-18 · codex-seat-commits · Codex steps commit their own work and cannot read ~/.ssh or ~/.config/gh · claude-opus-5-5
+- conductor starts Codex in a permission profile that extends `:workspace`, opens the repo's git folders by absolute path, a linked worktree's included, and denies the key folders; Codex older than 0.169 stops the run. Also fixed the fixtures and `WAIT` pattern for jflow's new receipt and wait-point formats.
+- Commits: e5e05f1 bace455 0956c2d b4f2e8e
+- jflow: 5 sessions · 2 fix rounds · 6 rows · 0 accepted · check 2 defects · net code +28 · tests +50 · docs +2
+
 ## 2026-11-10 · conductor-drives-jflow · conductor runs a jflow run headless from build to done in claude, codex or copilot · claude-opus-5-5
 - `conductor.py` replaces the T3 loop and `route.py`: it loops on `jflow next --json`, resumes the builder session, uses named fallbacks, stops at wait points, and approves one only on a plain yes.
 - Commits: ba4eb98 c4c98ea e521efc 3c9d68b 28844c3 7b65ee7 547224c 750728d 969c02a cefbe84 78e5c99 b61945c ced4aba 0915b3b 67c14f0 f6cd359 55c6eed 1cf5d4a 22bd039 dd4b611

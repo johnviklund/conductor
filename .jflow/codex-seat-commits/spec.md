@@ -1,5 +1,5 @@
 # codex-seat-commits
-Status: ready
+Status: done
 Base: cb37fc5
 Serves: Any harness, any model (hq PRODUCT.md)
 
