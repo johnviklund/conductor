@@ -1,5 +1,5 @@
 # copilot-work-probe
-Status: ready
+Status: done
 Base: b0c8bbd
 Serves: Any harness, any model (hq PRODUCT.md)
 

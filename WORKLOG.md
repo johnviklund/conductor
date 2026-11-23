@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-24 · copilot-work-probe · conductor runs Copilot with dotted Anthropic model IDs and without effort on models that refuse it · claude-opus-5-5
+- On copilot, `claude-opus-5-5` becomes `claude-opus-5.5`, and a step whose model refuses `--reasoning-effort` runs again without it. A real Copilot CLI 1.0.114 run with `--model auto` went through build, check, fix, check and done in a linked worktree.
+- Commits: 58d2c8a 53259da 67068d4
+- jflow: 3 sessions · 0 fix rounds · 6 rows · 0 accepted · check clean · net code +15 · tests +27 · docs +0
+
 ## 2026-11-18 · codex-seat-commits · Codex steps commit their own work and cannot read ~/.ssh or ~/.config/gh · claude-opus-5-5
 - conductor starts Codex in a permission profile that extends `:workspace`, opens the repo's git folders by absolute path, a linked worktree's included, and denies the key folders; Codex older than 0.169 stops the run. Also fixed the fixtures and `WAIT` pattern for jflow's new receipt and wait-point formats.
 - Commits: e5e05f1 bace455 0956c2d b4f2e8e
