@@ -2,6 +2,7 @@
 """Stands in for claude, codex and copilot: logs argv, then does the jflow step the prompt names.
 
 FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
+no_effort (copilot models that refuse --reasoning-effort),
 fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume),
 codex_version (what codex --version reports, default 0.169.0),
 exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
@@ -43,6 +44,9 @@ else:
 if model in scenario.get("reject", []):
     print(f"The '{model}' model is not supported when using Codex with a ChatGPT account." if name == "codex"
           else f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.")
+    sys.exit(1)
+if name == "copilot" and effort and model in scenario.get("no_effort", []):
+    print(f'Error: Model "{model}" does not support reasoning effort configuration')
     sys.exit(1)
 if resume and scenario.get("fail_resume"):
     print({"claude": f"No conversation found with session ID: {session}",
@@ -91,7 +95,7 @@ elif step == "done":
     spec.write_text(spec.read_text().replace("Status: ready", "Status: done"))
 extra = ["--session", "fresh"] if "could not be resumed" in prompt and step != "check" else []
 subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], "record", slug, step, "--model", model,
-                "--effort", effort, *extra], check=True, capture_output=True)
+                "--effort", effort or "none", *extra], check=True, capture_output=True)
 git("add", "-A")
 git("commit", "-q", "-m", f"fake {step}")
 if exit_with:

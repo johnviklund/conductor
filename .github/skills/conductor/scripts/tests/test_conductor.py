@@ -276,19 +276,42 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(len(self.calls()), cli_calls)
 
     def test_copilot_for_both_vendors(self):
-        for fail_resume in (False, True):
-            with self.subTest(fail_resume=fail_resume):
+        opus, sonnet, haiku = ("claude-opus-5.5", "medium"), ("claude-sonnet-5.5", "medium"), ("claude-haiku-4.5", "medium")
+        sol, astra = ("gpt-6.1-sol", "high"), ("gpt-6-astra", "high")
+        # Build seat model, scenario, then each call's (model, effort, resumed).
+        cases = [
+            ("claude-opus-5-5", {}, [(*opus, False), (*sol, False), (*opus, True)]),
+            ("claude-sonnet-5.5", {}, [(*sonnet, False), (*sol, False), (*sonnet, True)]),
+            # Copilot refuses the flag for haiku, so build and done run again without it.
+            ("claude-haiku-4.5", {"no_effort": ["claude-haiku-4.5"]},
+             [(*haiku, False), (haiku[0], None, False), (*sol, False), (*haiku, True), (haiku[0], None, True)]),
+            # Unavailable-model fallback and failed-resume takeover.
+            ("claude-opus-5-5", {"reject": ["gpt-6.1-sol"], "fail_resume": True},
+             [(*opus, False), (*sol, False), (*astra, False), (*opus, True), (*opus, False)]),
+        ]
+        for build, scenario, expected in cases:
+            with self.subTest(build=build, scenario=scenario):
                 self.setUp()
                 (self.tmp / "conductor.json").write_text(json.dumps(
                     {"schema_version": 1, "clis": {"anthropic": "copilot", "openai": "copilot"}}))
                 self.env["CONDUCTOR_CONFIG"] = str(self.tmp / "conductor.json")
-                self.fixture(checks=ALL_PROVED, fail_resume=fail_resume)
+                (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {seat: {
+                    "model": build, "vendor": "anthropic", "effort": "medium", "fallback": None}
+                    for seat in ("build", "done")}}))
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                self.fixture(checks=ALL_PROVED, **scenario)
                 result = self.conduct()
                 self.assertEqual(result.returncode, 0, result.stderr)
-                builder = (["copilot", "-p"], CLAUDE, "medium")
-                self.assertEqual([(c[:2], c[c.index("--model") + 1], c[c.index("--reasoning-effort") + 1])
-                                  for c in self.calls()],
-                                 [builder, (["copilot", "-p"], "gpt-6.1-sol", "high")] + [builder] * (1 + fail_resume))
+                calls = self.calls()
+                self.assertEqual([c[:2] for c in calls], [["copilot", "-p"]] * len(expected))
+                self.assertEqual([(c[c.index("--model") + 1], c[c.index("--reasoning-effort") + 1]
+                                   if "--reasoning-effort" in c else None, "--resume" in c) for c in calls], expected)
+                build_id = calls[0][calls[0].index("--session-id") + 1]
+                for call, (*_, resumed) in zip(calls, expected):
+                    if resumed:
+                        self.assertEqual(call[call.index("--resume") + 1], build_id)
+                self.assertEqual([l["to"] for l in self.lines("fallback")], ["gpt-6-astra"] * ("reject" in scenario))
+                self.assertEqual(len(self.lines("resume-failed")), int("fail_resume" in scenario))
 
     def test_done_seat_on_other_vendor(self):
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"done": {

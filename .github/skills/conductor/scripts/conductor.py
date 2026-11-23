@@ -34,6 +34,10 @@ NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/re
 CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", network={{enabled=true}}, filesystem={{'
                  '"~/.ssh"="deny", "~/.config/gh"="deny"{dirs}}}}}')
 CODEX_MIN = (0, 169)
+# Copilot CLI names Anthropic models with a dot, claude-opus-5.5, where jflow's seats use claude-opus-5-5.
+COPILOT_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d+)$")
+# What Copilot CLI 1.0.114 prints first, exit 1, when --reasoning-effort reaches a model without it (auto included).
+NO_EFFORT = re.compile(r'Error: Model "[^"]*" does not support reasoning effort configuration')
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
             "and record your steps with --session fresh.")
@@ -83,7 +87,8 @@ def argv(cli, prompt, seat, session_id, resume, git_dirs):
         return ["claude", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
                 "--permission-mode", "auto", "--resume" if resume else "--session-id", session_id]
     if cli == "copilot":
-        return ["copilot", "-p", prompt, "--model", model, "--reasoning-effort", effort, "--allow-all-tools",
+        effort_flag = ["--reasoning-effort", effort] if effort else []
+        return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
                 "--resume" if resume else "--session-id", session_id]
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
             "-c", CODEX_PROFILE.format(dirs="".join(f", {toml_string(d)}=\"write\"" for d in git_dirs))]
@@ -160,13 +165,23 @@ class Conductor:
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
         out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
-        try:
-            with open(out, "w", encoding="utf-8") as f:
-                code = subprocess.run(argv(cli, prompt, seat, session_id or "", resume, self.git_dirs),
-                                      cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT).returncode
-        except FileNotFoundError:
-            code = None
-        text = out.read_text(encoding="utf-8", errors="replace") if out.exists() else ""
+        effort = seat["effort"]
+        while True:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    code = subprocess.run(argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume,
+                                               self.git_dirs), cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f,
+                                          stderr=subprocess.STDOUT).returncode
+            except FileNotFoundError:
+                code = None
+            text = out.read_text(encoding="utf-8", errors="replace") if out.exists() else ""
+            first = next((l for l in text.splitlines() if l.strip()), "")
+            if not (cli == "copilot" and code and effort and NO_EFFORT.match(first)):
+                break
+            # Copilot refuses before the session starts, so the same step runs again without the flag.
+            self.log("no-effort", model=seat["model"], **{"for": n["step"]})
+            print(f"{seat['model']} takes no reasoning effort; running {n['step']} again without it.", flush=True)
+            effort = None
         if cli == "codex" and not resume:
             found = re.search(r'"thread_id"\s*:\s*"([^"]+)"', text)
             session_id = found.group(1) if found else None
