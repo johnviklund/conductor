@@ -191,7 +191,7 @@ class ConductorTests(unittest.TestCase):
 
     def test_refusal_records_nothing(self):
         for point, setup in (("gate", self.gate_fixture), ("edits", self.edits_fixture)):
-            for answer in ("No, do not run", "go ahead", "yes please", "n", ""):
+            for answer in ("No, do not run", "go ahead", "yes please", "n", "", "\x04"):  # \x04: Ctrl-D
                 for terminal in (False, True):
                     with self.subTest(point=point, answer=answer, terminal=terminal):
                         self.setUp()

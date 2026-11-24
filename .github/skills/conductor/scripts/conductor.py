@@ -262,7 +262,10 @@ class Conductor:
                     f"\nTo approve, rerun with --answer yes; conductor then commits a Yes: {point} line." if point else "")
                 if words is None and point and sys.stdin.isatty():
                     print(ask)
-                    words = input("Type yes to approve; any other answer stops: ")
+                    try:
+                        words = input("Type yes to approve; any other answer stops: ")
+                    except EOFError:  # Ctrl-D gives no approval, so it refuses.
+                        words = ""
                 if point and words is not None:
                     # Only a plain yes is consent: "No, do not run it" or "go ahead" must not become a Yes: line.
                     if words.strip().lower() not in ("yes", "y"):
