@@ -89,7 +89,7 @@ def row3():
 def row4():
     with case() as c:
         c.test_refusal_records_nothing()
-    print('PROVED row 4: 20 refusal cases exit 2; no new CLI calls, Yes lines or answer events')
+    print('PROVED row 4: 24 refusal cases exit 2; no new CLI calls, Yes lines or answer events')
 
 
 def row5():
@@ -123,17 +123,34 @@ def row8():
 
 
 def eof():
-    with case() as c:
-        c.edits_fixture()
-        calls = c.calls()
-        stops = c.lines('stop')
-        result = c.conduct(typed='\x04')
-        c.assertEqual(result.returncode, 1)
-        c.assertIn('EOFError: EOF when reading a line', result.stderr)
-        c.assertEqual(c.calls(), calls)
-        c.assertEqual(c.lines('stop'), stops)
-        c.assertNotIn('Yes: edits', c.notes())
-    print('REPRODUCED: Ctrl-D at edits exits 1 with EOFError and writes no new stop event; expected exit 2')
+    for point in ('approach', 'gate', 'done', 'edits'):
+        with case() as c:
+            if point == 'approach':
+                c.fixture(constraints='- Ask first: schema', checks=t.ALL_PROVED)
+                (c.repo / '.jflow/demo/notes.md').write_text('## Approach\nAdd a column.\n')
+                c.git('add', '-A')
+                c.git('commit', '-q', '-m', 'approach')
+                c.assertEqual(c.conduct().returncode, 2)
+            elif point == 'edits':
+                c.edits_fixture()
+            else:
+                c.gate_fixture()
+                if point == 'done':
+                    c.assertEqual(c.conduct('--answer', 'yes').returncode, 2)
+            c.assertEqual(c.next_step()['wait_point'], point)
+            head, calls, notes = c.git('rev-parse', 'HEAD'), c.calls(), c.notes()
+            answers, stops = c.lines('answer'), c.lines('stop')
+            result = c.conduct(typed='\x04')
+            c.assertEqual(result.returncode, 2, result.stderr)
+            c.assertIn('Not approved', result.stdout)
+            c.assertEqual(result.stderr, '')
+            c.assertEqual(c.calls(), calls)
+            c.assertEqual(c.notes(), notes)
+            c.assertEqual(c.lines('answer'), answers)
+            c.assertEqual(len(c.lines('stop')), len(stops) + 1)
+            c.assertEqual(c.lines('stop')[-1]['exit'], 2)
+            c.assertEqual(c.git('diff', '--name-only', head, 'HEAD'), '.jflow/demo/run.jsonl')
+    print('PROVED EOF: Ctrl-D at all four wait points exits 2, logs refusal, and preserves notes and CLI calls')
 
 
 if __name__ == '__main__':
