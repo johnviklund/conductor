@@ -7,7 +7,8 @@ fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resum
 codex_version (what codex --version reports, default 0.169.0),
 exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
 uncommitted edit, or alone, then exit 3).
-dirty (steps that leave app.py modified after their commit).
+dirty (steps that leave app.py modified after their commit),
+propose (an unattended done with no Yes: edits line commits only ## Proposed edits to notes.md).
 """
 import datetime as dt
 import json
@@ -90,6 +91,14 @@ elif step == "check":
 elif step == "live":
     notes = run / "notes.md"
     notes.write_text((notes.read_text() if notes.exists() else "") + f"Live done: {dt.date.today()}\n")
+elif step == "done" and scenario.get("propose") and "unattended" in prompt and "Yes: edits" not in (
+        (run / "notes.md").read_text() if (run / "notes.md").exists() else ""):
+    notes = run / "notes.md"
+    notes.write_text((notes.read_text() if notes.exists() else "") + "## Proposed edits\n- DESIGN.md: add a line\n")
+    git("add", str(notes))
+    git("commit", "-q", "-m", "fake done: proposed edits")
+    print(json.dumps({"session_id": session, "result": "done proposed edits"}))
+    sys.exit(0)
 elif step == "done":
     spec = run / "spec.md"
     spec.write_text(spec.read_text().replace("Status: ready", "Status: done"))

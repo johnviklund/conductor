@@ -100,6 +100,10 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("gpt-6.1-sol", check)
         self.assertIn('model_reasoning_effort="high"', check)
         self.assertEqual(done[done.index("--resume") + 1], build[build.index("--session-id") + 1])
+        # Only done is told it runs unattended.
+        self.assertTrue(done[2].startswith(f"jflow done {SLUG}\n"))
+        self.assertIn("unattended", done[2])
+        self.assertEqual([c for c in (build[2], check[-1]) if "unattended" in c], [])
         self.assertIsNone(self.next_step()["step"])
         self.assertEqual([l["for"] for l in self.lines("start")], ["build", "check", "done"])
         self.assertEqual(self.lines("stop")[-1]["exit"], 0)
@@ -139,7 +143,7 @@ class ConductorTests(unittest.TestCase):
         cases = [
             ("spec not ready", dict(status="draft"), "Write the spec first", 0),
             ("gate", dict(constraints=gate, checks=[["PROVED", "WAITING"]]), "Yes: gate", 2),
-            ("blocked row", dict(checks=[["PROVED", "BLOCKED"]]), "row 2 BLOCKED", 2),
+            ("blocked row", dict(checks=[["PROVED", "BLOCKED"]]), "Row 2, BLOCKED", 2),
             ("check cap", dict(checks=[["BROKEN", "PROVED"]] * 3), "3 checks used of 3", 6),
         ]
         for name, fixture, message, cli_calls in cases:
@@ -177,27 +181,74 @@ class ConductorTests(unittest.TestCase):
                 self.assertIn("Yes: done", result.stdout)
                 self.assertEqual([l["point"] for l in self.lines("answer")], ["gate"])
 
+    def edits_fixture(self):
+        self.fixture(checks=ALL_PROVED, propose=True)
+        self.assertEqual(self.conduct().returncode, 2)
+
+    def notes(self):
+        path = self.repo / ".jflow" / SLUG / "notes.md"
+        return path.read_text() if path.exists() else ""
+
     def test_refusal_records_nothing(self):
-        for answer in ("No, do not run the live steps", "go ahead", "yes please", "n", ""):
-            for terminal in (False, True):
-                with self.subTest(answer=answer, terminal=terminal):
-                    self.setUp()
-                    self.gate_fixture()
-                    head, calls = self.git("rev-parse", "HEAD"), self.calls()
-                    result = self.conduct(typed=answer) if terminal else self.conduct("--answer", answer)
-                    self.assertEqual(result.returncode, 2, result.stderr)
-                    self.assertIn("Not approved", result.stdout)
-                    self.assertEqual(self.calls(), calls)
-                    # Only conductor's own log commit follows; no Yes: line anywhere.
-                    self.assertEqual(self.git("diff", "--name-only", head, "HEAD"), f".jflow/{SLUG}/run.jsonl")
-                    self.assertFalse((self.repo / ".jflow" / SLUG / "notes.md").exists())
-                    self.assertEqual(self.lines("answer"), [])
+        for point, setup in (("gate", self.gate_fixture), ("edits", self.edits_fixture)):
+            for answer in ("No, do not run", "go ahead", "yes please", "n", ""):
+                for terminal in (False, True):
+                    with self.subTest(point=point, answer=answer, terminal=terminal):
+                        self.setUp()
+                        setup()
+                        head, calls = self.git("rev-parse", "HEAD"), self.calls()
+                        result = self.conduct(typed=answer) if terminal else self.conduct("--answer", answer)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn("Not approved", result.stdout)
+                        self.assertEqual(self.calls(), calls)
+                        # Only conductor's own log commit follows; no Yes: line anywhere.
+                        self.assertEqual(self.git("diff", "--name-only", head, "HEAD"), f".jflow/{SLUG}/run.jsonl")
+                        self.assertNotIn("Yes:", self.notes())
+                        self.assertEqual(self.lines("answer"), [])
+
+    def test_proposed_edits(self):
+        for args, typed in ((("--answer", "yes"), None), ((), "y")):
+            with self.subTest(typed=typed):
+                self.setUp()
+                self.edits_fixture()
+                self.assertIn("approve the proposed edits", self.lines("stop")[-1]["reason"].lower())
+                self.assertIn("Status: ready", (self.repo / ".jflow" / SLUG / "spec.md").read_text())
+                result = self.conduct(*args, typed=typed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                sha = self.git("log", "--format=%H", "--grep", "Yes: edits")
+                self.assertEqual(self.git("show", "--format=", "--name-only", sha), f".jflow/{SLUG}/notes.md")
+                self.assertRegex(self.git("show", "--format=", sha), r'\n\+Yes: edits · "(yes|y)" · \d{4}-\d\d-\d\d$')
+                build, _, first_done, done = self.calls()
+                self.assertEqual(done[done.index("--resume") + 1], build[build.index("--session-id") + 1])
+                self.assertIn("Status: done", (self.repo / ".jflow" / SLUG / "spec.md").read_text())
+
+    def test_approach(self):
+        self.fixture(constraints="- Ask first: schema", checks=ALL_PROVED)
+        (self.repo / ".jflow" / SLUG / "notes.md").write_text("## Approach\nAdd a column.\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "approach")
+        result = self.conduct()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("approve the approach", result.stdout.lower())
+        result = self.conduct("--answer", "yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sha = self.git("log", "--format=%H", "--grep", "Yes: approach")
+        self.assertEqual(self.git("show", "--format=", "--name-only", sha), f".jflow/{SLUG}/notes.md")
+        self.assertEqual([c[2].split("\n")[0] for c in self.calls()][::2], [f"jflow build {SLUG}", f"jflow done {SLUG}"])
 
     def test_answer_without_wait_point(self):
-        self.fixture(checks=ALL_PROVED)
-        result = self.conduct("--answer", "yes")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.calls(), [])
+        for checks, stopped in ((ALL_PROVED, False), ([["PROVED", "BLOCKED"]], True)):
+            with self.subTest(stopped=stopped):
+                self.setUp()
+                self.fixture(checks=checks)
+                if stopped:
+                    self.assertEqual(self.conduct().returncode, 2)
+                calls = self.calls()
+                result = self.conduct("--answer", "yes")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("nothing waits for a Yes: line", result.stderr)
+                self.assertEqual(self.calls(), calls)
+                self.assertEqual(self.git("log", "--format=%H", "--", f".jflow/{SLUG}/notes.md"), "")
 
     def test_fallback(self):
         null = {"schema_version": 1, "seats": {"check": {"model": "gpt-6.1-sol", "vendor": "openai",

@@ -20,7 +20,6 @@ from pathlib import Path
 SKILL = Path(__file__).resolve().parents[1]
 CLIS = ("claude", "codex", "copilot")
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-WAIT = re.compile(r"add `Yes: (\w+) · ")
 # What claude, codex and copilot print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
                       r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
@@ -38,6 +37,8 @@ CODEX_MIN = (0, 169)
 COPILOT_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d+)$")
 # What Copilot CLI 1.0.114 prints first, exit 1, when --reasoning-effort reaches a model without it (auto included).
 NO_EFFORT = re.compile(r'Error: Model "[^"]*" does not support reasoning effort configuration')
+# jflow done's Unattended rule: with no human in the session, done proposes its doc edits in notes.md and stops.
+UNATTENDED = "\n\nYou are unattended: no human is in this session, so follow jflow done's Unattended rule."
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
             "and record your steps with --session fresh.")
@@ -190,7 +191,7 @@ class Conductor:
         return code, text
 
     def step(self, n):
-        prompt, before = n["command"], self.tree()
+        prompt, before = n["command"] + (UNATTENDED if n["step"] == "done" else ""), self.tree()
         seat = self.jflow_json("seat", n["step"])
         prev = self.builder() if n["session"] == "builder" else None
         if prev and (prev["vendor"] != seat["vendor"] or prev["model"] != self.jflow_json("seat", "build")["model"]):
@@ -252,23 +253,24 @@ class Conductor:
         before, first = None, True
         while True:
             n = self.jflow_json("next", self.slug, "--json")
-            point = WAIT.search(n["blocker"] or "")
+            point = n.get("wait_point")
             if first and self.answer is not None and not point:
                 raise Stop(1, "--answer given, but nothing waits for a Yes: line")
             if n["blocker"]:
                 words = self.answer if first else None
+                ask = f"The human decides: {n['blocker']}" + (
+                    f"\nTo approve, rerun with --answer yes; conductor then commits a Yes: {point} line." if point else "")
                 if words is None and point and sys.stdin.isatty():
-                    print(f"The human decides: {n['blocker']}.")
+                    print(ask)
                     words = input("Type yes to approve; any other answer stops: ")
                 if point and words is not None:
                     # Only a plain yes is consent: "No, do not run it" or "go ahead" must not become a Yes: line.
                     if words.strip().lower() not in ("yes", "y"):
-                        raise Stop(2, f"Not approved: the answer was not yes, so nothing was recorded. "
-                                      f"The human decides: {n['blocker']}.")
-                    self.yes(point.group(1), words.strip())
+                        raise Stop(2, f"Not approved: the answer was not yes, so nothing was recorded. {ask}")
+                    self.yes(point, words.strip())
                     before, first = None, False
                     continue
-                raise Stop(2, f"The human decides: {n['blocker']}.")
+                raise Stop(2, ask)
             first = False
             if n["step"] is None:
                 raise Stop(0, f"Nothing next: {n['why']}.")

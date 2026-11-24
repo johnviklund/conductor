@@ -39,7 +39,9 @@ it and its child sessions write `run.jsonl`.
 
 ## Answer a wait point
 
-A stop that asks you to add a `Yes: POINT · …` line is a wait point: `approach`, `gate` or `done`. In a
+A wait point is a stop that `jflow.py next --json` names in its `wait_point` field: `approach`, `gate`,
+`done` or `edits`. `edits` comes after an unattended done: conductor tells the done session that no
+human is present, so it writes its doc edits under `## Proposed edits` in `notes.md` and stops. In a
 terminal the script asks for the answer itself. Otherwise, once the human has said yes to that stop,
 rerun it with:
 
