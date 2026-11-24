@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-24 · headless-done-wait-point · conductor reads jflow's wait_point field and stops at the new edits point · claude-opus-5-5
+- `conductor.py` reads `wait_point` from `jflow next --json` instead of matching blocker prose, so `approach`, `gate`, `done` and `edits` stop again. Done prompts say the session is unattended, so done writes `## Proposed edits` and conductor stops at `edits`. Ctrl-D at a prompt refuses. `SKILL.md` names all four points.
+- Commits: cbdacf5 f3ad2bf
+- jflow: 4 sessions · 1 fix rounds · 8 rows · 0 accepted · check 1 defects · net code +5 · tests +60 · docs +2
+
 ## 2026-11-24 · copilot-work-probe · conductor runs Copilot with dotted Anthropic model IDs and without effort on models that refuse it · claude-opus-5-5
 - On copilot, `claude-opus-5-5` becomes `claude-opus-5.5`, and a step whose model refuses `--reasoning-effort` runs again without it. A real Copilot CLI 1.0.114 run with `--model auto` went through build, check, fix, check and done in a linked worktree.
 - Commits: 58d2c8a 53259da 67068d4

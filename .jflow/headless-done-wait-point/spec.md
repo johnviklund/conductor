@@ -1,5 +1,5 @@
 # headless-done-wait-point
-Status: ready
+Status: done
 Base: cfd1bbd
 Serves: none
 
