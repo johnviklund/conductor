@@ -1,0 +1,17 @@
+# conductor-github-mode notes
+
+- Mode detection copies jflow_gh.github_mode's rule in about ten lines rather than importing jflow_gh:
+  `#N` and issue URLs always, else `$JFLOW_CONFIG`'s `mode`, else `git config jflow.mode`. Importing
+  would tie conductor to a private helper and its SystemExit errors. jflow.py still reports a bad config.
+- `<git-dir>` is `git rev-parse --git-dir`, so in a linked worktree the log is under
+  `.git/worktrees/<name>/jflow/<id>/`, as jflow's `drive.py` is. The id is the issue number for `#N`
+  and URLs, the slug otherwise.
+- GitHub-mode approvals always pass `--confirmed`, private repo or public. The prompt says the yes posts
+  to GitHub, so the yes is the human's approval for that post; on a private repo the flag does nothing.
+  Conductor does not look up whether the repo is public.
+- The temp output folder is named from the run id, not the raw target: a URL target held slashes and
+  made mkdtemp fail. Found by the URL test.
+- Tests: `fake_gh.py` is a small stub of `gh api` covering only the endpoints jflow_gh.py calls on
+  these runs. The fake CLI's GitHub branch posts receipts, notes and records through the real jflow.py.
+  Four tests cover rows 1 to 6: gate and approval (rows 1, 3, 5, 6 exit 2 and 0), targets (row 2),
+  resume and takeover (row 4), failed step (row 6 exit 1).

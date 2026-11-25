@@ -9,6 +9,8 @@ exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after comm
 uncommitted edit, or alone, then exit 3).
 dirty (steps that leave app.py modified after their commit),
 propose (an unattended done with no Yes: edits line commits only ## Proposed edits to notes.md).
+target (GitHub mode's #N or slug: the step opens the pull request in GH_STATE once, commits only code, and
+posts its notes and records through jflow.py instead of writing .jflow/).
 """
 import datetime as dt
 import json
@@ -55,8 +57,9 @@ if resume and scenario.get("fail_resume"):
            "copilot": f"Error: No session, task, or name matched '{session}'."}[name])
     sys.exit(1)
 
-slug = re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/", prompt)
-slug = slug.group(1) or slug.group(2)
+gh = scenario.get("target")
+slug = gh or re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/", prompt)
+slug = gh or slug.group(1) or slug.group(2)
 step = next(s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"),
                           ("Run the live", "live"), ("jflow done", "done")) if prompt.startswith(p))
 if step in scenario.get("fail", []):
@@ -78,6 +81,43 @@ def git(*a):
     return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
 
 
+def jflow(*a):
+    subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], *a, "--confirmed"], check=True, capture_output=True)
+
+
+def post(text, *a):
+    path = Path(os.environ["FAKE_LOG"]).with_name("post.md")
+    path.write_text(text)
+    jflow(*a, "--file", str(path))
+
+
+extra = ["--session", "fresh"] if "could not be resumed" in prompt and step != "check" else []
+record = ["record", slug, step, "--model", model, "--effort", effort or "none", *extra]
+if gh:
+    state = json.loads(Path(os.environ["GH_STATE"]).read_text())
+    if not state["pulls"]:  # every GitHub-mode fixture runs issue 3
+        state["pulls"].append({"number": 7, "head": "jflow/3"})
+        Path(os.environ["GH_STATE"]).write_text(json.dumps(state))
+    if step in ("build", "fix"):
+        Path("app.py").write_text((Path("app.py").read_text() if Path("app.py").exists() else "") + f"# {step}\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", f"fake {step}")
+    notes = "".join(c["body"] for c in state["comments"].get("7", []) if "jflow:notes" in c["body"])
+    if step == "check":
+        n = sum("jflow:receipt" in c["body"] for c in state["comments"].get("7", [])) + 1
+        rows = "".join(f"| {i} | {v} | evidence |\n" for i, v in enumerate(scenario["checks"][n - 1], 1))
+        post(f"# check-{n} @ {git('rev-parse', 'HEAD')} · {model} {effort}\n| # | Verdict | Evidence |\n"
+             f"|---|---|---|\n{rows}\n## Defects\n- None.\n\n## Maybes\n- None.\n", *record)
+    elif step == "live":
+        post(f"Live done: {dt.date.today()}\n", "note", slug)
+    elif step == "done" and scenario.get("propose") and "Yes: edits" not in notes:
+        post("## Proposed edits\n- DESIGN.md: add a line\n", "note", slug)
+    else:
+        jflow(*record)
+    if name == "codex":
+        print(json.dumps({"type": "thread.started", "thread_id": session}))
+    print(json.dumps({"session_id": session, "result": f"{step} done"}))
+    sys.exit(0)
 if step in ("build", "fix"):
     app = Path("app.py")
     app.write_text((app.read_text() if app.exists() else "") + f"# {step}\n")
@@ -102,9 +142,7 @@ elif step == "done" and scenario.get("propose") and "unattended" in prompt and "
 elif step == "done":
     spec = run / "spec.md"
     spec.write_text(spec.read_text().replace("Status: ready", "Status: done"))
-extra = ["--session", "fresh"] if "could not be resumed" in prompt and step != "check" else []
-subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], "record", slug, step, "--model", model,
-                "--effort", effort or "none", *extra], check=True, capture_output=True)
+subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], *record], check=True, capture_output=True)
 git("add", "-A")
 git("commit", "-q", "-m", f"fake {step}")
 if exit_with:

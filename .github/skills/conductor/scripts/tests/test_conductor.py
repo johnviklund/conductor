@@ -34,9 +34,11 @@ class ConductorTests(unittest.TestCase):
         self.bin.mkdir()
         for name in ("claude", "codex", "copilot"):
             (self.bin / name).symlink_to(HERE / "fake_cli.py")
+        (self.bin / "gh").symlink_to(HERE / "fake_gh.py")
         self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG")}
         self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
                         FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
+                        GH_STATE=str(self.tmp / "gh.json"),
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 
     def git(self, *args):
@@ -57,9 +59,9 @@ class ConductorTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "spec")
 
-    def conduct(self, *args, typed=None):
+    def conduct(self, *args, typed=None, target=SLUG):
         """Run conductor; with typed, its stdin is a terminal that already holds that line."""
-        command = [sys.executable, str(HERE.parent / "conductor.py"), SLUG, "--repo", str(self.repo), *args]
+        command = [sys.executable, str(HERE.parent / "conductor.py"), target, "--repo", str(self.repo), *args]
         if typed is None:
             return subprocess.run(command, capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
         master, slave = pty.openpty()
@@ -75,8 +77,8 @@ class ConductorTests(unittest.TestCase):
         path = self.tmp / "argv.jsonl"
         return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
 
-    def lines(self, event=None):
-        text = (self.repo / ".jflow" / SLUG / "run.jsonl").read_text()
+    def lines(self, event=None, path=None):
+        text = (path or self.repo / ".jflow" / SLUG / "run.jsonl").read_text()
         return [l for l in map(json.loads, text.splitlines())
                 if l.get("step") == "conductor" and (event is None or l["event"] == event)]
 
@@ -417,6 +419,112 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual([c[0] for c in self.calls()], ["claude"])
         self.assertEqual([l["for"] for l in self.lines("start")], ["build"])
         self.assertIn("0.169", self.lines("stop")[-1]["reason"])
+
+    def gh_fixture(self, target="#3", private=True, constraints="", **scenario):
+        """A GitHub-mode run on issue 3: its spec is a comment, and nothing of the run is on the branch."""
+        (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, target=target)))
+        self.repo.mkdir()
+        self.git("init", "-q")
+        (self.repo / "README.md").write_text("demo\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "init")
+        base = self.git("rev-parse", "HEAD")
+        spec = f"# {SLUG}\nStatus: ready\nBase: {base}\n\n## Constraints\n{constraints}\n{PROOF}"
+        (self.tmp / "gh.json").write_text(json.dumps({
+            "nwo": "o/r", "private": private, "pulls": [], "issues": {"3": {"title": f"jflow: {SLUG}"}},
+            "comments": {"3": [{"id": 1, "created_at": "2026-01-01T00:00:00Z", "user": {"login": "me"},
+                                "body": f"<!-- jflow:spec v1 sha={base} -->\n{spec}"}]}}))
+
+    def notes_posted(self):
+        comments = json.loads((self.tmp / "gh.json").read_text())["comments"].get("7", [])
+        return [c["body"].split("\n", 1)[1] for c in comments if c["body"].startswith("<!-- jflow:notes")]
+
+    def assert_gh_clean(self, log):
+        """GitHub mode leaves no .jflow/, no log commit and a clean tree; returns conductor's log lines."""
+        self.assertFalse((self.repo / ".jflow").exists())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("log", "--format=%s", "--grep", "^conductor"), "")
+        return self.lines(path=log)
+
+    def test_github_gate_and_approval(self):
+        gate = dict(constraints="- Gate: deploy to staging", checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
+        for args, typed in ((("--answer", "yes"), None), ((), "y")):
+            with self.subTest(typed=typed):
+                self.setUp()
+                self.gh_fixture(private=False, **gate)
+                log = self.repo / ".git/jflow/3/conductor.jsonl"
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("posts a Yes: gate line to the pull request on GitHub", result.stdout)
+                # A refusal posts nothing, on the flag or at the terminal.
+                for refusal in ((("--answer", "no"), None), ((), "n")):
+                    result = self.conduct(*refusal[0], typed=refusal[1], target="#3")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("Not approved", result.stdout)
+                    self.assertFalse(any("Yes:" in n for n in self.notes_posted()))
+                result = self.conduct(*args, typed=typed, target="#3")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                yes = [n for n in self.notes_posted() if n.startswith("Yes:")]
+                self.assertEqual(len(yes), 1)
+                self.assertRegex(yes[0], r'^Yes: gate · "(yes|y)" · \d{4}-\d\d-\d\d\n$')
+                calls = self.calls()
+                self.assertEqual([c[0] for c in calls], ["claude", "codex", "claude", "codex", "claude"])
+                # Codex reads ~/.config/gh in GitHub mode and still cannot read ~/.ssh.
+                for call in (c for c in calls if c[0] == "codex"):
+                    profile = next(a for a in call if a.startswith("permissions.conductor="))
+                    self.assertIn('"~/.ssh"="deny"', profile)
+                    self.assertNotIn("~/.config/gh", profile)
+                lines = self.assert_gh_clean(log)
+                self.assertEqual([l["point"] for l in lines if l["event"] == "answer"], ["gate"])
+                self.assertEqual([l["exit"] for l in lines if l["event"] == "stop"], [2, 2, 2, 0])
+
+    def test_github_targets(self):
+        url = "https://github.com/o/r/issues/3"
+        for name in ("url in linked worktree", "git config", "JFLOW_CONFIG"):
+            with self.subTest(name):
+                self.setUp()
+                self.gh_fixture(target="#3" if name.startswith("url") else SLUG, checks=ALL_PROVED)
+                target, log = SLUG, self.repo / f".git/jflow/{SLUG}/conductor.jsonl"
+                if name.startswith("url"):
+                    self.git("worktree", "add", "-qb", "linked", str(self.tmp / "linked"))
+                    self.repo, target = self.tmp / "linked", url
+                    log = self.tmp / "repo/.git/worktrees/linked/jflow/3/conductor.jsonl"
+                elif name == "git config":
+                    self.git("config", "jflow.mode", "github")
+                else:
+                    (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "mode": "github"}))
+                    self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                result = self.conduct(target=target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([l["for"] for l in self.assert_gh_clean(log) if l["event"] == "start"],
+                                 ["build", "check", "done"])
+                self.assertEqual(list((self.tmp / "repo/.git").rglob("conductor.jsonl")), [log])
+
+    def test_github_resume_and_takeover(self):
+        for fail_resume in (False, True):
+            with self.subTest(fail_resume=fail_resume):
+                self.setUp()
+                self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]], fail_resume=fail_resume)
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                build, _, fix, *rest = self.calls()
+                self.assertEqual(fix[fix.index("--resume") + 1], build[build.index("--session-id") + 1])
+                if fail_resume:
+                    fresh = rest[0]
+                    self.assertIn("could not be resumed", fresh[2])
+                    self.assertNotIn("notes.md", fresh[2])
+                    self.assertNotIn("spec.md", fresh[2])
+                    self.assertEqual(fresh[fresh.index("--model") + 1], CLAUDE)
+                    self.assertNotEqual(fresh[fresh.index("--session-id") + 1], build[build.index("--session-id") + 1])
+                lines = self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")
+                self.assertEqual(len([l for l in lines if l["event"] == "resume-failed"]), 2 * fail_resume)
+
+    def test_github_failed_step(self):
+        self.gh_fixture(checks=ALL_PROVED, fail=["build"])
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("boom", result.stderr)
+        self.assertEqual(self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")[-1]["event"], "stop")
 
 
 if __name__ == "__main__":

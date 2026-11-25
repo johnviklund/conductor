@@ -3,7 +3,7 @@ name: conductor
 description: >
   Drives one jflow run from build through done without a human typing each step: runs every step
   headless in its seat's CLI, resumes the builder session, and stops for the human at jflow's wait points.
-  Run only on an explicit conductor SLUG message; never on casual mentions of conducting work.
+  Run only on an explicit conductor SLUG, conductor #N or conductor ISSUE-URL message; never on casual mentions of conducting work.
 ---
 
 # Conductor
@@ -36,6 +36,25 @@ Done when the script exits. Report its last line to the human as it stands:
 
 From a terminal, alias the script as `conductor`. Run one conductor per slug at a time, since both
 it and its child sessions write `run.jsonl`.
+
+## GitHub issue and pull request mode
+
+In jflow's issue and pull request mode the run lives in GitHub comments, and the branch holds no
+`.jflow/` files. Conductor runs in this mode when its target is `#N` or an issue URL such as
+`https://github.com/OWNER/REPO/issues/N`. A plain slug runs in it when `git config jflow.mode` is
+`github`, or when the `$JFLOW_CONFIG` file sets `"mode": "github"`. This mode differs in four ways:
+
+- **Log.** Conductor writes its log to `<git-dir>/jflow/<id>/conductor.jsonl`, beside jflow's
+  `drive.py`. `<id>` is the issue number for `#N` and issue URLs, and the slug for a plain slug.
+  In a linked worktree, `<git-dir>` is that worktree's own folder under the main `.git`. Git never
+  tracks the log, so conductor makes no `conductor SLUG: log` commit.
+- **Wait points.** A `yes` posts `Yes: POINT · "yes" · <date>` to the pull request with
+  `jflow.py note --confirmed`, and the prompt says so. On a public repo that yes is the human's
+  approval for the post. Any other answer posts nothing.
+- **Takeover.** A fresh session that takes over from the builder posts its note with
+  `jflow.py note`. It does not edit `spec.md` or `notes.md`.
+- **Codex.** The profile leaves `~/.config/gh` readable, because the steps post through `gh`.
+  It still denies `~/.ssh`.
 
 ## Answer a wait point
 
@@ -72,6 +91,7 @@ human runs in their own session.
   whose path the script prints.
 - **Permissions.** Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a
   permission profile that extends `:workspace` with network, writable git folders, a linked
-  worktree's included, and `~/.ssh` and `~/.config/gh` denied; an older Codex stops the run.
+  worktree's included, and `~/.ssh` and `~/.config/gh` denied, `~/.config/gh` only outside GitHub
+  mode; an older Codex stops the run.
   Copilot runs with `--allow-all-tools`. Children keep jflow's locked rules: a child
   that reaches a public or paid action ends its step without it, and conductor stops on no progress.

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """conductor: drive one jflow run from build to done, each step headless in its seat's CLI.
 
-  conductor.py <slug> [--repo DIR] [--config FILE] [--jflow FILE] [--answer yes]
+  conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer yes]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error.
-Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl.
+Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl, or in
+GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, which git never tracks.
 """
 import argparse
 import datetime as dt
@@ -20,6 +21,8 @@ from pathlib import Path
 SKILL = Path(__file__).resolve().parents[1]
 CLIS = ("claude", "codex", "copilot")
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# jflow's GitHub mode targets: #N, or an issue URL, as jflow_gh.py reads them.
+ISSUE = re.compile(r"#(\d+)|https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)/?")
 # What claude, codex and copilot print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
                       r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
@@ -30,8 +33,9 @@ NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/re
 # Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps the repo's git folders
 # read-only, a linked worktree's folder under the main .git included, and lets commands read ~/.ssh and ~/.config/gh.
 # dirs reopens the git folders by absolute path. Only 0.169 was measured, so conductor refuses older versions.
+# GitHub mode posts the run through gh, so there ~/.config/gh stays readable.
 CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", network={{enabled=true}}, filesystem={{'
-                 '"~/.ssh"="deny", "~/.config/gh"="deny"{dirs}}}}}')
+                 '"~/.ssh"="deny"{gh}{dirs}}}}}')
 CODEX_MIN = (0, 169)
 # Copilot CLI names Anthropic models with a dot, claude-opus-5.5, where jflow's seats use claude-opus-5-5.
 COPILOT_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d+)$")
@@ -42,6 +46,9 @@ UNATTENDED = "\n\nYou are unattended: no human is in this session, so follow jfl
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
             "Take the branch, spec.md, notes.md and the open receipt, say so in notes.md, "
             "and record your steps with --session fresh.")
+TAKEOVER_GH = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
+               "Take the branch, the spec on the issue, the jflow notes and the open receipt on the pull request, "
+               "say so in a note posted with jflow.py note, and record your steps with --session fresh.")
 
 
 class Stop(Exception):
@@ -82,7 +89,23 @@ def toml_string(text):
     return '"' + "".join(f"\\u{ord(c):04x}" if c in '"\\' or ord(c) < 32 or ord(c) == 127 else c for c in text) + '"'
 
 
-def argv(cli, prompt, seat, session_id, resume, git_dirs):
+def github_mode(target, repo):
+    """jflow's rule: #N and issue URLs always; a plain slug when $JFLOW_CONFIG's mode, else git config, says github."""
+    if ISSUE.fullmatch(target):
+        return True
+    mode, path = None, os.environ.get("JFLOW_CONFIG")
+    if path:
+        try:
+            mode = json.loads(Path(path).read_text(encoding="utf-8")).get("mode")
+        except (OSError, ValueError, AttributeError):
+            pass  # jflow.py reports a bad config file
+    if mode is None:
+        mode = subprocess.run(["git", "-C", str(repo), "config", "--get", "jflow.mode"],
+                              capture_output=True, text=True).stdout.strip()
+    return mode == "github"
+
+
+def argv(cli, prompt, seat, session_id, resume, git_dirs, gh=False):
     model, effort = seat["model"], seat["effort"]
     if cli == "claude":
         return ["claude", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
@@ -92,7 +115,8 @@ def argv(cli, prompt, seat, session_id, resume, git_dirs):
         return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
                 "--resume" if resume else "--session-id", session_id]
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
-            "-c", CODEX_PROFILE.format(dirs="".join(f", {toml_string(d)}=\"write\"" for d in git_dirs))]
+            "-c", CODEX_PROFILE.format(gh="" if gh else ', "~/.config/gh"="deny"',
+                                         dirs="".join(f", {toml_string(d)}=\"write\"" for d in git_dirs))]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
 
 
@@ -110,7 +134,8 @@ def check_codex():
 
 class Conductor:
     def __init__(self, a):
-        if not SLUG.match(a.slug):
+        issue = ISSUE.fullmatch(a.slug)
+        if not issue and not SLUG.match(a.slug):
             raise Stop(1, f"bad slug: {a.slug}")
         try:
             self.repo = Path(self.git(a.repo, "rev-parse", "--show-toplevel"))
@@ -118,11 +143,16 @@ class Conductor:
             raise Stop(1, f"{a.repo} is not a git repository")
         self.slug, self.answer = a.slug, a.answer
         # The git dir and the common dir, the same folder outside a linked worktree.
-        self.git_dirs = sorted(set(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir",
-                                            "--git-common-dir").splitlines()))
-        self.run = self.repo / ".jflow" / a.slug
+        git_dir, common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir",
+                                   "--git-common-dir").splitlines()
+        self.git_dirs = sorted({git_dir, common})
+        self.gh = github_mode(a.slug, self.repo)
+        # GitHub mode keeps no .jflow/ files on the branch: the log sits in the git dir, beside jflow's drive.py.
+        self.run = (Path(git_dir) / "jflow" / (issue[1] or issue[2] if issue else a.slug) if self.gh
+                    else self.repo / ".jflow" / a.slug)
+        self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
-        self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{a.slug}-"))
+        self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
         self.count = 0
 
     @staticmethod
@@ -133,12 +163,12 @@ class Conductor:
         line = {"v": 1, "step": "conductor", "event": event,
                 "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **fields}
         self.run.mkdir(parents=True, exist_ok=True)
-        with open(self.run / "run.jsonl", "a", encoding="utf-8") as f:
+        with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
 
     def builder(self):
         """The newest builder session that ended cleanly, from conductor's own lines."""
-        path = self.run / "run.jsonl"
+        path = self.log_path
         lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
         ends = [l for l in lines if l.get("step") == "conductor" and l.get("event") == "end"
                 and l.get("role") == "builder" and l.get("exit") == 0 and l.get("session_id")]
@@ -171,7 +201,7 @@ class Conductor:
             try:
                 with open(out, "w", encoding="utf-8") as f:
                     code = subprocess.run(argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume,
-                                               self.git_dirs), cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f,
+                                               self.git_dirs, self.gh), cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f,
                                           stderr=subprocess.STDOUT).returncode
             except FileNotFoundError:
                 code = None
@@ -211,10 +241,10 @@ class Conductor:
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
-                reason = "run.jsonl names no builder session"
+                reason = f"{self.log_path.name} names no builder session"
             self.log("resume-failed", reason=reason, **{"for": n["step"]})
             print(f"Resume failed: {reason}. Starting a fresh session on the builder's model.", flush=True)
-            prompt += TAKEOVER
+            prompt += TAKEOVER_GH if self.gh else TAKEOVER
         while True:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
@@ -234,15 +264,26 @@ class Conductor:
 
     def tree(self):
         """HEAD and the changed or untracked files, leaving out conductor's own log."""
-        log = f":(exclude).jflow/{self.slug}/run.jsonl"
+        log = [] if self.gh else [f":(exclude).jflow/{self.slug}/run.jsonl"]
         return (self.git(self.repo, "rev-parse", "HEAD"),
-                self.git(self.repo, "status", "--porcelain", "--untracked-files=all", "--", ".", log))
+                self.git(self.repo, "status", "--porcelain", "--untracked-files=all", "--", ".", *log))
 
     def yes(self, point, words):
-        notes = self.run / "notes.md"
-        text = notes.read_text(encoding="utf-8") if notes.exists() else ""
         words = " ".join(words.split())
         line = f'Yes: {point} · "{words}" · {dt.date.today().isoformat()}'
+        if self.gh:
+            # The human's yes at this prompt, which says it posts to GitHub, is the approval a public repo needs.
+            with tempfile.NamedTemporaryFile("w", suffix=".md", dir=self.logs, delete=False, encoding="utf-8") as f:
+                f.write(line + "\n")
+            result = subprocess.run([sys.executable, str(self.jflow), "note", self.slug, "--file", f.name,
+                                     "--repo", str(self.repo), "--confirmed"], capture_output=True, text=True)
+            if result.returncode:
+                raise Stop(1, f"jflow.py note failed: {result.stderr.strip() or result.stdout.strip()}")
+            self.log("answer", point=point)
+            print(f"Posted {line}", flush=True)
+            return
+        notes = self.run / "notes.md"
+        text = notes.read_text(encoding="utf-8") if notes.exists() else ""
         notes.write_text(text + ("\n" if text and not text.endswith("\n") else "") + line + "\n", encoding="utf-8")
         self.git(self.repo, "add", "--", str(notes))
         self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: Yes: {point}", "--only", "--", str(notes))
@@ -258,12 +299,14 @@ class Conductor:
                 raise Stop(1, "--answer given, but nothing waits for a Yes: line")
             if n["blocker"]:
                 words = self.answer if first else None
+                where = "posts a Yes: {} line to the pull request on GitHub" if self.gh else "commits a Yes: {} line"
                 ask = f"The human decides: {n['blocker']}" + (
-                    f"\nTo approve, rerun with --answer yes; conductor then commits a Yes: {point} line." if point else "")
+                    f"\nTo approve, rerun with --answer yes; conductor then {where.format(point)}." if point else "")
                 if words is None and point and sys.stdin.isatty():
                     print(ask)
                     try:
-                        words = input("Type yes to approve; any other answer stops: ")
+                        words = input("Type yes to approve" + (" and post it to GitHub" if self.gh else "")
+                                      + "; any other answer stops: ")
                     except EOFError:  # Ctrl-D gives no approval, so it refuses.
                         words = ""
                 if point and words is not None:
@@ -286,10 +329,10 @@ class Conductor:
 
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
-        path = self.run / "run.jsonl"
-        if self.git(self.repo, "status", "--porcelain", "--", str(path)):
-            self.git(self.repo, "add", "--", str(path))
-            self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: log", "--only", "--", str(path))
+        path = str(self.log_path)
+        if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
+            self.git(self.repo, "add", "--", path)
+            self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: log", "--only", "--", path)
 
 
 def tail(text, lines=20):
@@ -298,7 +341,7 @@ def tail(text, lines=20):
 
 def main(argv_=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("slug")
+    parser.add_argument("slug", help="a .jflow/ slug, or #N or an issue URL for GitHub issue and pull request mode")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--config", help="conductor config; default $CONDUCTOR_CONFIG, then the skill's config.json")
     parser.add_argument("--jflow", help="path to jflow's scripts/jflow.py")
