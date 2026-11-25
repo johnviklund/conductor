@@ -29,3 +29,4 @@
 - TODO.md: reword the trailing-log-commit item to start "In `.jflow/` mode, push or report the trailing `conductor <slug>: log` commit after `jflow done`:" and keep the rest, since GitHub mode makes no log commit since conductor-github-mode.
 - PRODUCT.md and DESIGN.md: none, the repo has neither file. The roadmap item `conductor-github-mode` lives in hq's ROADMAP.md, outside this repo, so done leaves it to the human to mark done there.
 - drive.py: no verb to keep; it drives only the fake CLIs and fake `gh`, never a real user path.
+Yes: edits · "yes" · 2026-11-25
