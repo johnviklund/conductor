@@ -213,7 +213,7 @@ def relative_config():
 
 
 def config_paths():
-    for name in ('spaces', 'parent', 'symlink-parent'):
+    for name in ('spaces', 'parent', 'symlink-parent', 'absolute-symlink-parent', 'shadowed-symlink-parent'):
         t = fixture(target='demo', checks=harness.ALL_PROVED)
         if name == 'spaces':
             folder = t.tmp / 'config folder'
@@ -230,6 +230,11 @@ def config_paths():
             (t.tmp / 'link').symlink_to(folder / 'nested', target_is_directory=True)
             config = folder / 'jflow.json'
             relative = 'link/../jflow.json'
+            if name == 'absolute-symlink-parent':
+                relative = str(t.tmp) + '/' + relative
+            if name == 'shadowed-symlink-parent':
+                # A lexical collapse would select this valid, but wrong, file.
+                (t.tmp / 'jflow.json').write_text(json.dumps({'schema_version': 1, 'mode': 'jflow'}))
         config.write_text(json.dumps({'schema_version': 1, 'mode': 'github'}))
         t.env['JFLOW_CONFIG'] = relative
         before = subprocess.run([sys.executable, harness.JFLOW, 'next', 'demo', '--json', '--repo', str(t.repo)],
@@ -239,17 +244,31 @@ def config_paths():
         result = t.conduct(target='demo', cwd=t.tmp)
         with (RAW / 'stdout.txt').open('a') as f:
             f.write(f'{name}: {before.stdout}{result.stdout}{result.stderr}')
-        if name == 'symlink-parent':
-            assert result.returncode == 1, (result.stdout, result.stderr)
-            assert 'cannot read valid config JSON' in result.stderr, result.stderr
-            assert not t.calls()
-            assert (t.repo / '.jflow/demo/run.jsonl').exists()
-            assert t.git('log', '-1', '--format=%s') == 'conductor demo: log'
-            print('config-paths BROKEN: link/../jflow.json works in jflow; conductor exits 1 and commits .jflow/demo/run.jsonl')
-        else:
-            assert result.returncode == 0, (result.stdout, result.stderr)
-            clean(t, 'demo')
-            print(f'config-paths {name}: exit 0; clean GitHub-mode run')
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        clean(t, 'demo')
+        print(f'config-paths {name}: exit 0; clean GitHub-mode run')
+
+
+def local_config_path():
+    t = harness.ConductorTests()
+    t.setUp()
+    CASES.append(t)
+    t.fixture(checks=harness.ALL_PROVED)
+    t.git('config', 'jflow.mode', 'github')
+    (t.tmp / 'actual/nested').mkdir(parents=True)
+    (t.tmp / 'link').symlink_to(t.tmp / 'actual/nested', target_is_directory=True)
+    (t.tmp / 'actual/jflow.json').write_text(json.dumps({
+        'schema_version': 1, 'mode': 'jflow', 'different_vendors': False, 'seats': {
+            'build': {'model': 'gpt-6.1-sol', 'vendor': 'openai', 'effort': 'medium', 'fallback': None}}}))
+    t.env['JFLOW_CONFIG'] = 'link/../jflow.json'
+    result = t.conduct(cwd=t.tmp)
+    (RAW / 'stdout.txt').write_text(result.stdout + result.stderr)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert [c[0] for c in t.calls()] == ['codex', 'codex', 'codex']
+    assert t.git('status', '--porcelain') == ''
+    assert not list((t.repo / '.git').rglob('conductor.jsonl'))
+    assert t.lines('stop')[-1]['exit'] == 0
+    print('local-config PROVED: symlink-parent config overrides git github mode and selects Codex; children retain config; clean tree')
 
 
 if __name__ == '__main__':
@@ -259,10 +278,13 @@ if __name__ == '__main__':
     select.add_argument('--attack', action='store_true')
     select.add_argument('--relative-config', action='store_true')
     select.add_argument('--config-paths', action='store_true')
+    select.add_argument('--local-config-path', action='store_true')
     args = parser.parse_args()
     print(f'Raw evidence: {RAW}')
     try:
-        if args.config_paths:
+        if args.local_config_path:
+            local_config_path()
+        elif args.config_paths:
             config_paths()
         elif args.relative_config:
             relative_config()
