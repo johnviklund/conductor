@@ -493,9 +493,12 @@ class ConductorTests(unittest.TestCase):
                 elif name == "git config":
                     self.git("config", "jflow.mode", "github")
                 else:
-                    (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "mode": "github"}))
-                    # Relative to conductor's folder, not the repo the steps run in.
-                    self.env["JFLOW_CONFIG"] = "jflow.json"
+                    # Relative to conductor's folder, not the repo the steps run in, and through a symlink whose
+                    # .. leaves the folder it points to: link/.. is actual/, not the folder holding link.
+                    (self.tmp / "actual/nested").mkdir(parents=True)
+                    (self.tmp / "actual/jflow.json").write_text(json.dumps({"schema_version": 1, "mode": "github"}))
+                    (self.tmp / "link").symlink_to(self.tmp / "actual/nested")
+                    self.env["JFLOW_CONFIG"] = "link/../jflow.json"
                 result = self.conduct(target=target, cwd=self.tmp)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([l["for"] for l in self.assert_gh_clean(log) if l["event"] == "start"],

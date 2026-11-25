@@ -19,3 +19,7 @@
   jflow.py and every step session, which run in the repo, read the same file and keep GitHub mode.
   The JFLOW_CONFIG case of test_github_targets now uses a relative path from another folder; it fails
   without the fix.
+- Fix for check-2 defect 1: conductor now prefixes the working folder with os.path.join instead of
+  os.path.abspath, which folded `link/..` before the symlink resolved and named another file. The
+  JFLOW_CONFIG case of test_github_targets now uses `link/../jflow.json` through such a symlink, which
+  covers the plain relative path too; it fails without the fix.
