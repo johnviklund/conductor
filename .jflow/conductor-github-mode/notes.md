@@ -23,3 +23,9 @@
   os.path.abspath, which folded `link/..` before the symlink resolved and named another file. The
   JFLOW_CONFIG case of test_github_targets now uses `link/../jflow.json` through such a symlink, which
   covers the plain relative path too; it fails without the fix.
+
+## Proposed edits
+- TODO.md: add "Run conductor once in GitHub mode against a real private repo with real `gh`, claude and codex: `conductor #N` through build, check and done, then confirm the `Yes:` note, the draft pull request and `<git-dir>/jflow/<N>/conductor.jsonl`. conductor-github-mode proved all 8 rows only against fake CLIs and a fake `gh api`; the blocked Software Factory Kanban test on `j-skills#3` is the natural first run."
+- TODO.md: reword the trailing-log-commit item to start "In `.jflow/` mode, push or report the trailing `conductor <slug>: log` commit after `jflow done`:" and keep the rest, since GitHub mode makes no log commit since conductor-github-mode.
+- PRODUCT.md and DESIGN.md: none, the repo has neither file. The roadmap item `conductor-github-mode` lives in hq's ROADMAP.md, outside this repo, so done leaves it to the human to mark done there.
+- drive.py: no verb to keep; it drives only the fake CLIs and fake `gh`, never a real user path.
