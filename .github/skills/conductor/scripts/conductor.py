@@ -25,8 +25,8 @@ SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # jflow's GitHub mode targets: #N, or an issue URL, as jflow_gh.py reads them.
 ISSUE = re.compile(r"#(\d+)|https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)/?")
 # What claude, codex, copilot and agy print when the model is unknown or not allowed for this account.
-REJECTED = re.compile(r"invalid model selection|unrecognized_model|issue with the selected model|model is not supported|model_not_found"
-                      r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
+REJECTED = re.compile(r"invalid model selection|unrecognized_model|issue with the selected model|model is not supported"
+                      r"|model_not_found|\bmodel\b[^\n]{0,80}\bnot available", re.I)
 # The first line claude, codex and copilot print when a resume names a session they do not have (measured
 # 2026-11-09). They print it before any session output, so a running session quoting it never comes first.
 NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/resume: .*no rollout found"
@@ -357,11 +357,15 @@ def run_agy_resume(args, repo, f):
     proc = subprocess.Popen(args, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
     with proc:
-        for line in proc.stdout:
-            f.write(line)
-            if NO_SESSION.match(line.strip()):
-                os.killpg(proc.pid, signal.SIGKILL)
-                break
+        try:
+            for line in proc.stdout:
+                f.write(line)
+                if NO_SESSION.match(line.strip()):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    break
+        except KeyboardInterrupt:  # its own session misses the terminal's Ctrl-C
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
         f.flush()
         proc.stdout.close()
         return proc.wait()
