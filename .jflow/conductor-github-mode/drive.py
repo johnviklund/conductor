@@ -207,9 +207,49 @@ def relative_config():
     result = subprocess.run([sys.executable, str(TESTS.parent / 'conductor.py'), 'demo', '--repo', str(t.repo)],
                             cwd=t.tmp, env=t.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     (RAW / 'stdout.txt').write_text(before.stdout + child.stderr + result.stdout + result.stderr)
-    assert result.returncode == 1
-    assert not (t.repo / '.jflow').exists()
-    print('relative-config BROKEN: parent next=build; child record looks for .jflow/demo/spec.md; conductor exits 1')
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    clean(t, 'demo')
+    print('relative-config PROVED: parent next=build; conductor exits 0; child steps retain GitHub mode; clean tree')
+
+
+def config_paths():
+    for name in ('spaces', 'parent', 'symlink-parent'):
+        t = fixture(target='demo', checks=harness.ALL_PROVED)
+        if name == 'spaces':
+            folder = t.tmp / 'config folder'
+            folder.mkdir()
+            config = folder / 'jflow.json'
+            relative = 'config folder/jflow.json'
+        elif name == 'parent':
+            (t.tmp / 'config').mkdir()
+            config = t.tmp / 'jflow.json'
+            relative = 'config/../jflow.json'
+        else:
+            folder = t.tmp / 'actual'
+            (folder / 'nested').mkdir(parents=True)
+            (t.tmp / 'link').symlink_to(folder / 'nested', target_is_directory=True)
+            config = folder / 'jflow.json'
+            relative = 'link/../jflow.json'
+        config.write_text(json.dumps({'schema_version': 1, 'mode': 'github'}))
+        t.env['JFLOW_CONFIG'] = relative
+        before = subprocess.run([sys.executable, harness.JFLOW, 'next', 'demo', '--json', '--repo', str(t.repo)],
+                                cwd=t.tmp, env=t.env, capture_output=True, text=True)
+        assert before.returncode == 0, before.stderr
+        assert json.loads(before.stdout)['step'] == 'build'
+        result = t.conduct(target='demo', cwd=t.tmp)
+        with (RAW / 'stdout.txt').open('a') as f:
+            f.write(f'{name}: {before.stdout}{result.stdout}{result.stderr}')
+        if name == 'symlink-parent':
+            assert result.returncode == 1, (result.stdout, result.stderr)
+            assert 'cannot read valid config JSON' in result.stderr, result.stderr
+            assert not t.calls()
+            assert (t.repo / '.jflow/demo/run.jsonl').exists()
+            assert t.git('log', '-1', '--format=%s') == 'conductor demo: log'
+            print('config-paths BROKEN: link/../jflow.json works in jflow; conductor exits 1 and commits .jflow/demo/run.jsonl')
+        else:
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            clean(t, 'demo')
+            print(f'config-paths {name}: exit 0; clean GitHub-mode run')
 
 
 if __name__ == '__main__':
@@ -218,10 +258,13 @@ if __name__ == '__main__':
     select.add_argument('--row', type=int, choices=range(1, 7))
     select.add_argument('--attack', action='store_true')
     select.add_argument('--relative-config', action='store_true')
+    select.add_argument('--config-paths', action='store_true')
     args = parser.parse_args()
     print(f'Raw evidence: {RAW}')
     try:
-        if args.relative_config:
+        if args.config_paths:
+            config_paths()
+        elif args.relative_config:
             relative_config()
         elif args.attack:
             attack()
