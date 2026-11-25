@@ -252,9 +252,11 @@ class Conductor:
                     return
                 # A failed resume is a missing CLI, or an unknown-session first line with the tree clean before
                 # and unchanged after. A dirty tree cannot show whether the session edited it, so it stops, as any
-                # other failure does: running the step again could repeat its work.
-                first = next((l for l in text.splitlines() if l.strip()), "")
-                if code is not None and (before[1] or self.tree() != before or not NO_SESSION.match(first)):
+                # other failure does: running the step again could repeat its work. agy may print other warnings
+                # first, in either order, so for it the line is the last: the one conductor killed it on.
+                lines = [l for l in text.splitlines() if l.strip()] or [""]
+                said = lines[-1] if prev["cli"] == "antigravity" else lines[0]
+                if code is not None and (before[1] or self.tree() != before or not NO_SESSION.match(said)):
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:

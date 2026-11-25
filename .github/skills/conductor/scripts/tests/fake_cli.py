@@ -60,7 +60,8 @@ if name == "copilot" and effort and model in scenario.get("no_effort", []):
     sys.exit(1)
 if resume and scenario.get("fail_resume") and name == "agy":
     # agy 1.5.17's measured behaviour: warn, then run the prompt in a new session and exit 0. The pause stands for
-    # the seconds before the real turn starts, so conductor has time to kill it.
+    # the seconds before the real turn starts, so conductor has time to kill it. The mode warning can come first.
+    print("warning: --mode auto is not available for this account; continuing in the default mode.", flush=True)
     print(f'warning: conversation "{session}" not found', flush=True)
     time.sleep(2)
     resume, session = False, str(uuid.uuid4())
