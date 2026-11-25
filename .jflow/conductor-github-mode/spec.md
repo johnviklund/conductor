@@ -1,5 +1,5 @@
 # conductor-github-mode
-Status: ready
+Status: done
 Base: e45b803
 Serves: A foreman per project
 

@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-25 · conductor-github-mode · conductor drives jflow's GitHub issue and pull request mode · claude-opus-5-5
+- `conductor.py` takes `#N`, issue URLs and `jflow.mode github` slugs, logs to `<git-dir>/jflow/<id>/conductor.jsonl` with no log commit, posts `Yes:` lines through `jflow.py note --confirmed`, and lets Codex read `~/.config/gh` in that mode only. A relative `$JFLOW_CONFIG` reaches step sessions as an absolute path. Proved on fake CLIs and a fake `gh api` only.
+- Commits: d56b95c c24f582 95d3d39
+- jflow: 5 sessions · 2 fix rounds · 8 rows · 0 accepted · check 2 defects · net code +47 · tests +188 · docs +20
+
 ## 2026-11-24 · headless-done-wait-point · conductor reads jflow's wait_point field and stops at the new edits point · claude-opus-5-5
 - `conductor.py` reads `wait_point` from `jflow next --json` instead of matching blocker prose, so `approach`, `gate`, `done` and `edits` stop again. Done prompts say the session is unattended, so done writes `## Proposed edits` and conductor stops at `edits`. Ctrl-D at a prompt refuses. `SKILL.md` names all four points.
 - Commits: cbdacf5 f3ad2bf
