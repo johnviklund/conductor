@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-25 · #1 antigravity-harness · conductor runs jflow seats on Antigravity's agy · claude-opus-5-5
+- A vendor mapped to `antigravity` runs `agy -p --model --effort --output-format json --mode auto`; conductor logs agy's `conversation_id`, resumes it with `--conversation`, kills a resumed agy on its "conversation not found" warning so the takeover runs instead, and falls back on a rejected model or a missing agy. Row 1 proved on real agy 1.5.17 outside the Codex sandbox.
+- Commits: 985bbe6 13b55b4 02ff0ee
+- jflow: 5 sessions · 1 fix rounds · 8 rows · 0 accepted · check 1 defects · net code +34 · tests +72 · docs +8
+
 ## 2026-11-25 · conductor-github-mode · conductor drives jflow's GitHub issue and pull request mode · claude-opus-5-5
 - `conductor.py` takes `#N`, issue URLs and `jflow.mode github` slugs, logs to `<git-dir>/jflow/<id>/conductor.jsonl` with no log commit, posts `Yes:` lines through `jflow.py note --confirmed`, and lets Codex read `~/.config/gh` in that mode only. A relative `$JFLOW_CONFIG` reaches step sessions as an absolute path. Proved on fake CLIs and a fake `gh api` only.
 - Commits: d56b95c c24f582 95d3d39
