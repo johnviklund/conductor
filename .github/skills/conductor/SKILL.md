@@ -78,14 +78,18 @@ human runs in their own session.
 
 - **Seat.** The step's model, effort and fallback come from `jflow.py seat`. A seat whose CLI is
   missing or rejects the model moves to its named fallback; a null fallback stops and names the seat.
-- **CLI.** `config.json` maps each vendor to `claude`, `codex` or `copilot`. Point `--config` or
-  `$CONDUCTOR_CONFIG` at a file such as `{"schema_version": 1, "clis": {"anthropic": "copilot",
-  "openai": "copilot"}}` to change it per machine.
+- **CLI.** `config.json` maps each vendor to `claude`, `codex`, `copilot` or `antigravity`. Point
+  `--config` or `$CONDUCTOR_CONFIG` at a file such as `{"schema_version": 1, "clis": {"anthropic":
+  "copilot", "openai": "copilot"}}` to change it per machine. `antigravity` runs the `agy` binary,
+  so `{"schema_version": 1, "clis": {"google": "antigravity"}}` sends every seat whose vendor is
+  `google` to `agy`.
 - **Session.** Steps whose `session` is `builder` resume the newest builder session conductor
   started, on the step's seat; a builder that fell back from build's seat, or whose vendor differs
   from the step's seat, keeps its own model. When the CLI's first line says it cannot find that
   session, and the tree was clean before and is unchanged after, a fresh session on that model takes
   over and is told to say so in `notes.md`. Any other failure in a resumed step stops the run.
+  `agy` warns that it cannot find a conversation and then runs the prompt in a new one, so conductor
+  kills it on that warning before the turn starts, and the takeover follows.
 - **Log.** Each start, end, fallback, failed resume, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a temp folder
   whose path the script prints.
@@ -93,5 +97,7 @@ human runs in their own session.
   permission profile that extends `:workspace` with network, writable git folders, a linked
   worktree's included, and `~/.ssh` and `~/.config/gh` denied, `~/.config/gh` only outside GitHub
   mode; an older Codex stops the run.
-  Copilot runs with `--allow-all-tools`. Children keep jflow's locked rules: a child
+  Copilot runs with `--allow-all-tools`. Antigravity runs with `--mode auto`; on an account
+  without auto mode, `agy` warns and uses its default mode, in which a headless step still edits
+  files and commits. Children keep jflow's locked rules: a child
   that reaches a public or paid action ends its step without it, and conductor stops on no progress.

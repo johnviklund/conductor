@@ -379,6 +379,61 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual((done[0], done[done.index("--model") + 1]), ("claude", CLAUDE))
         self.assertIn("--resume", done)
 
+    def test_antigravity(self):
+        flash = {"model": "gemini-3.8-flash", "vendor": "google", "effort": "low", "fallback": None}
+        broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
+        cases = (("resume", dict(checks=broken), flash), ("gone session", dict(checks=broken, fail_resume=True), flash),
+                 ("rejected model", dict(checks=ALL_PROVED, reject=["gemini-4-neon"]), flash),
+                 ("missing agy", dict(checks=ALL_PROVED),
+                  {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": None}))
+        for case, scenario, fallback in cases:
+            with self.subTest(case):
+                self.setUp()
+                (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
+                    "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": fallback}}}))
+                (self.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "clis": {"google": "antigravity"}}))
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                if case == "missing agy":
+                    # Leave out every PATH folder with an agy in it, the machine's real one included.
+                    self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
+                                                       if not (Path(d) / "agy").exists())
+                else:
+                    (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+                self.fixture(**scenario)
+                result = self.conduct("--config", str(self.tmp / "conductor.json"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls, ends = self.calls(), self.lines("end")
+                if case in ("resume", "gone session"):
+                    build, fix = calls[0], calls[2]
+                    self.assertEqual(build[:2] + build[3:], ["agy", "-p", "--model", "gemini-4-neon", "--effort", "high",
+                                                             "--output-format", "json", "--mode", "auto"])
+                    self.assertEqual((ends[0]["cli"], ends[0]["exit"]), ("antigravity", 0))
+                    self.assertEqual(fix[-2:], ["--conversation", ends[0]["session_id"]])
+                    fixes = self.git("log", "--format=%s").splitlines().count("fake fix")
+                    if case == "gone session":
+                        # Every resume fails here, so done takes over too.
+                        self.assertEqual([l["for"] for l in self.lines("resume-failed")], ["fix", "done"])
+                        takeover = calls[3]
+                        self.assertNotIn("--conversation", takeover)
+                        self.assertIn("could not be resumed", takeover[2])
+                        # The killed session made no commit: only the takeover's fix landed.
+                        self.assertEqual(fixes, 1)
+                    else:
+                        self.assertEqual(self.lines("resume-failed"), [])
+                else:
+                    (line,) = self.lines("fallback")
+                    why = "antigravity is not installed" if case == "missing agy" else "antigravity rejected gemini-4-neon"
+                    self.assertEqual((line["reason"], line["to"]), (why, fallback["model"]))
+                    self.assertEqual(ends[1]["model"], fallback["model"])
+                    self.assertEqual(ends[1]["exit"], 0)
+
+    def test_unknown_cli_refused(self):
+        self.fixture(checks=ALL_PROVED)
+        (self.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "clis": {"google": "gemini"}}))
+        result = self.conduct("--config", str(self.tmp / "conductor.json"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unknown CLI gemini; use one of claude, codex, copilot, antigravity", result.stderr)
+
     def test_codex_profile(self):
         # Builder and checker both on Codex: a fresh build and checks, a resumed fix and done.
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "different_vendors": False, "seats": {
