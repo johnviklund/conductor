@@ -142,6 +142,9 @@ class Conductor:
         except subprocess.CalledProcessError:
             raise Stop(1, f"{a.repo} is not a git repository")
         self.slug, self.answer = a.slug, a.answer
+        if os.environ.get("JFLOW_CONFIG"):
+            # Steps run in the repo, so a path relative to here must reach them absolute, or they lose its mode.
+            os.environ["JFLOW_CONFIG"] = os.path.abspath(os.environ["JFLOW_CONFIG"])
         # The git dir and the common dir, the same folder outside a linked worktree.
         git_dir, common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir",
                                    "--git-common-dir").splitlines()

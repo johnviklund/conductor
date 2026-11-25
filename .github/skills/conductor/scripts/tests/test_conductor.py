@@ -59,11 +59,12 @@ class ConductorTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "spec")
 
-    def conduct(self, *args, typed=None, target=SLUG):
+    def conduct(self, *args, typed=None, target=SLUG, cwd=None):
         """Run conductor; with typed, its stdin is a terminal that already holds that line."""
         command = [sys.executable, str(HERE.parent / "conductor.py"), target, "--repo", str(self.repo), *args]
         if typed is None:
-            return subprocess.run(command, capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
+            return subprocess.run(command, capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL,
+                                  cwd=cwd)
         master, slave = pty.openpty()
         try:
             os.write(master, (typed + "\n").encode())
@@ -493,8 +494,9 @@ class ConductorTests(unittest.TestCase):
                     self.git("config", "jflow.mode", "github")
                 else:
                     (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "mode": "github"}))
-                    self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
-                result = self.conduct(target=target)
+                    # Relative to conductor's folder, not the repo the steps run in.
+                    self.env["JFLOW_CONFIG"] = "jflow.json"
+                result = self.conduct(target=target, cwd=self.tmp)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([l["for"] for l in self.assert_gh_clean(log) if l["event"] == "start"],
                                  ["build", "check", "done"])

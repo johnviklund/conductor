@@ -15,3 +15,7 @@
   these runs. The fake CLI's GitHub branch posts receipts, notes and records through the real jflow.py.
   Four tests cover rows 1 to 6: gate and approval (rows 1, 3, 5, 6 exit 2 and 0), targets (row 2),
   resume and takeover (row 4), failed step (row 6 exit 1).
+- Fix for check-1 defect 1: conductor makes `$JFLOW_CONFIG` absolute in its own environment at start, so
+  jflow.py and every step session, which run in the repo, read the same file and keep GitHub mode.
+  The JFLOW_CONFIG case of test_github_targets now uses a relative path from another folder; it fails
+  without the fix.
