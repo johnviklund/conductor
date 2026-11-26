@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-26 · #5 conductor-jev · conductor lets Jev approve the approach, edits and done wait points · claude-opus-5-5
+- With `jev.enabled` and `TYPESAFE_API_KEY` set, conductor asks TypeSafe's Jev in both choice orders, `hq`'s request shape, and records `Yes: POINT · "jev (0.90)"` only when both approve at `act_above` or more; `gate`, `--answer`, bad replies and failed requests stay with the human, and each call logs a conductor `jev` event. Off by default. Proved against a local stub only: the live API is the PR's Human check.
+- Commits: 023c688 73cbaef
+- jflow: 4 sessions · 1 fix rounds · 9 rows · 0 accepted · check 4 defects · net code +70 · tests +190 · docs +33
+
 ## 2026-11-25 · #1 antigravity-harness · conductor runs jflow seats on Antigravity's agy · claude-opus-5-5
 - A vendor mapped to `antigravity` runs `agy -p --model --effort --output-format json --mode auto`; conductor logs agy's `conversation_id`, resumes it with `--conversation`, kills a resumed agy on its "conversation not found" warning so the takeover runs instead, and falls back on a rejected model or a missing agy. Row 1 proved on real agy 1.5.17 outside the Codex sandbox.
 - Commits: 985bbe6 13b55b4 02ff0ee
