@@ -18,8 +18,11 @@ CLIs the config maps the seats to.
 From the target repo, run this unchanged and wait for it to exit:
 
 ```bash
-python3 <this skill's folder>/scripts/conductor.py SLUG
+python3 <this skill's folder>/scripts/conductor.py SLUG < /dev/null
 ```
+
+Keep `< /dev/null`: an agent shell can allocate a PTY, which makes the script block on `input()` at
+a wait point instead of exiting.
 
 A run outlasts an agent's foreground command limit, 10 minutes in Claude Code, so an agent session
 starts it in the background with the longest timeout its harness allows and waits to be woken by
@@ -65,7 +68,7 @@ terminal the script asks for the answer itself. Otherwise, once the human has sa
 rerun it with:
 
 ```bash
-python3 <this skill's folder>/scripts/conductor.py SLUG --answer yes
+python3 <this skill's folder>/scripts/conductor.py SLUG --answer yes < /dev/null
 ```
 
 Only `yes` or `y`, trimmed and in any case, approves. The script then commits
