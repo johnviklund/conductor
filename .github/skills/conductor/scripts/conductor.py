@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,17 +20,19 @@ import uuid
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[1]
-CLIS = ("claude", "codex", "copilot")
+CLIS = ("claude", "codex", "copilot", "antigravity")
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # jflow's GitHub mode targets: #N, or an issue URL, as jflow_gh.py reads them.
 ISSUE = re.compile(r"#(\d+)|https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)/?")
-# What claude, codex and copilot print when the model is unknown or not allowed for this account.
-REJECTED = re.compile(r"unrecognized_model|issue with the selected model|model is not supported|model_not_found"
-                      r"|\bmodel\b[^\n]{0,80}\bnot available", re.I)
+# What claude, codex, copilot and agy print when the model is unknown or not allowed for this account.
+REJECTED = re.compile(r"invalid model selection|unrecognized_model|issue with the selected model|model is not supported"
+                      r"|model_not_found|\bmodel\b[^\n]{0,80}\bnot available", re.I)
 # The first line claude, codex and copilot print when a resume names a session they do not have (measured
 # 2026-11-09). They print it before any session output, so a running session quoting it never comes first.
 NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/resume: .*no rollout found"
-                        r"|Error: No session, task, or name matched")
+                        r"|Error: No session, task, or name matched|warning: conversation \"[^\"]*\" not found$")
+# agy 1.5.17 prints that warning on stderr, then runs the prompt in a new session and exits 0 (measured 2026-11-25:
+# the warning comes about 4 s before the turn starts). Conductor kills agy on that line, so no step runs untold.
 # Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps the repo's git folders
 # read-only, a linked worktree's folder under the main .git included, and lets commands read ~/.ssh and ~/.config/gh.
 # dirs reopens the git folders by absolute path. Only 0.169 was measured, so conductor refuses older versions.
@@ -110,6 +113,11 @@ def argv(cli, prompt, seat, session_id, resume, git_dirs, gh=False):
     if cli == "claude":
         return ["claude", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
                 "--permission-mode", "auto", "--resume" if resume else "--session-id", session_id]
+    if cli == "antigravity":
+        # --mode auto, the flag the spec agreed: an account without it gets agy's default mode, in which a
+        # headless step still edits and commits (measured 2026-11-25 on 1.5.17).
+        return ["agy", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
+                "--mode", "auto", *(["--conversation", session_id] if resume else [])]
     if cli == "copilot":
         effort_flag = ["--reasoning-effort", effort] if effort else []
         return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
@@ -192,7 +200,8 @@ class Conductor:
         resume = session_id is not None
         if cli == "codex":
             check_codex()
-        session_id = session_id or (None if cli == "codex" else str(uuid.uuid4()))
+        # codex and agy pick a fresh session's id themselves and print it.
+        session_id = session_id or (None if cli in ("codex", "antigravity") else str(uuid.uuid4()))
         fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
                   **{k: seat[k] for k in ("model", "vendor", "effort")}}
         self.log("start", session="resume" if resume else "fresh", **fields)
@@ -203,10 +212,13 @@ class Conductor:
         effort = seat["effort"]
         while True:
             try:
+                args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, self.git_dirs, self.gh)
                 with open(out, "w", encoding="utf-8") as f:
-                    code = subprocess.run(argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume,
-                                               self.git_dirs, self.gh), cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f,
-                                          stderr=subprocess.STDOUT).returncode
+                    if cli == "antigravity" and resume:
+                        code = run_agy_resume(args, self.repo, f)
+                    else:
+                        code = subprocess.run(args, cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f,
+                                              stderr=subprocess.STDOUT).returncode
             except FileNotFoundError:
                 code = None
             text = out.read_text(encoding="utf-8", errors="replace") if out.exists() else ""
@@ -217,8 +229,9 @@ class Conductor:
             self.log("no-effort", model=seat["model"], **{"for": n["step"]})
             print(f"{seat['model']} takes no reasoning effort; running {n['step']} again without it.", flush=True)
             effort = None
-        if cli == "codex" and not resume:
-            found = re.search(r'"thread_id"\s*:\s*"([^"]+)"', text)
+        if cli in ("codex", "antigravity") and not resume:
+            key = "thread_id" if cli == "codex" else "conversation_id"
+            found = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
             session_id = found.group(1) if found else None
         self.log("end", exit=code, session_id=session_id, **fields)
         print(f"End {n['step']}: exit {code if code is not None else f'{cli} not found'}. Output: {out}", flush=True)
@@ -239,9 +252,11 @@ class Conductor:
                     return
                 # A failed resume is a missing CLI, or an unknown-session first line with the tree clean before
                 # and unchanged after. A dirty tree cannot show whether the session edited it, so it stops, as any
-                # other failure does: running the step again could repeat its work.
-                first = next((l for l in text.splitlines() if l.strip()), "")
-                if code is not None and (before[1] or self.tree() != before or not NO_SESSION.match(first)):
+                # other failure does: running the step again could repeat its work. agy may print other warnings
+                # first, in either order, so for it the line is the last: the one conductor killed it on.
+                lines = [l for l in text.splitlines() if l.strip()] or [""]
+                said = lines[-1] if prev["cli"] == "antigravity" else lines[0]
+                if code is not None and (before[1] or self.tree() != before or not NO_SESSION.match(said)):
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
@@ -337,6 +352,25 @@ class Conductor:
         if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
             self.git(self.repo, "add", "--", path)
             self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: log", "--only", "--", path)
+
+
+def run_agy_resume(args, repo, f):
+    """Run a resumed agy, copying its output to f; kill it on the unknown-session warning, before its turn starts."""
+    proc = subprocess.Popen(args, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    with proc:
+        try:
+            for line in proc.stdout:
+                f.write(line)
+                if NO_SESSION.match(line.strip()):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    break
+        except KeyboardInterrupt:  # its own session misses the terminal's Ctrl-C
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
+        f.flush()
+        proc.stdout.close()
+        return proc.wait()
 
 
 def tail(text, lines=20):

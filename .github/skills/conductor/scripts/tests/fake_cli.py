@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Stands in for claude, codex and copilot: logs argv, then does the jflow step the prompt names.
+"""Stands in for claude, codex, copilot and agy: logs argv, then does the jflow step the prompt names.
 
 FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
 no_effort (copilot models that refuse --reasoning-effort),
-fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume),
+fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume; agy warns, then goes on in a new session),
 codex_version (what codex --version reports, default 0.169.0),
 exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
 uncommitted edit, or alone, then exit 3).
@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -34,7 +35,10 @@ def opt(flag):
     return args[args.index(flag) + 1] if flag in args else None
 
 
-if name == "codex":
+if name == "agy":
+    model, prompt, resume, effort = opt("--model"), args[1], "--conversation" in args, opt("--effort")
+    session = opt("--conversation") or str(uuid.uuid4())
+elif name == "codex":
     resume = args[1] == "resume"
     model, prompt = opt("-m"), args[-1]
     session = args[-2] if resume else str(uuid.uuid4())
@@ -44,6 +48,9 @@ else:
     session = opt("--resume") or opt("--session-id")
     effort = opt("--effort") or opt("--reasoning-effort")
 
+if model in scenario.get("reject", []) and name == "agy":
+    print(f'error: invalid model selection (--model "{model}" --effort "{effort}"): model not found')
+    sys.exit(1)
 if model in scenario.get("reject", []):
     print(f"The '{model}' model is not supported when using Codex with a ChatGPT account." if name == "codex"
           else f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.")
@@ -51,7 +58,14 @@ if model in scenario.get("reject", []):
 if name == "copilot" and effort and model in scenario.get("no_effort", []):
     print(f'Error: Model "{model}" does not support reasoning effort configuration')
     sys.exit(1)
-if resume and scenario.get("fail_resume"):
+if resume and scenario.get("fail_resume") and name == "agy":
+    # agy 1.5.17's measured behaviour: warn, then run the prompt in a new session and exit 0. The pause stands for
+    # the seconds before the real turn starts, so conductor has time to kill it. The mode warning can come first.
+    print("warning: --mode auto is not available for this account; continuing in the default mode.", flush=True)
+    print(f'warning: conversation "{session}" not found', flush=True)
+    time.sleep(2)
+    resume, session = False, str(uuid.uuid4())
+elif resume and scenario.get("fail_resume"):
     print({"claude": f"No conversation found with session ID: {session}",
            "codex": f"Error: thread/resume: thread/resume failed: no rollout found for thread id {session} (code -32600)",
            "copilot": f"Error: No session, task, or name matched '{session}'."}[name])
@@ -75,6 +89,13 @@ if exit_with and not exit_with["commit"]:
     sys.exit(3)
 
 run = Path(".jflow") / slug
+
+
+def result(text):
+    if name == "codex":
+        print(json.dumps({"type": "thread.started", "thread_id": session}))
+    print(json.dumps({"conversation_id": session, "status": "SUCCESS", "response": text} if name == "agy"
+                     else {"session_id": session, "result": text}))
 
 
 def git(*a):
@@ -114,9 +135,7 @@ if gh:
         post("## Proposed edits\n- DESIGN.md: add a line\n", "note", slug)
     else:
         jflow(*record)
-    if name == "codex":
-        print(json.dumps({"type": "thread.started", "thread_id": session}))
-    print(json.dumps({"session_id": session, "result": f"{step} done"}))
+    result(f"{step} done")
     sys.exit(0)
 if step in ("build", "fix"):
     app = Path("app.py")
@@ -137,7 +156,7 @@ elif step == "done" and scenario.get("propose") and "unattended" in prompt and "
     notes.write_text((notes.read_text() if notes.exists() else "") + "## Proposed edits\n- DESIGN.md: add a line\n")
     git("add", str(notes))
     git("commit", "-q", "-m", "fake done: proposed edits")
-    print(json.dumps({"session_id": session, "result": "done proposed edits"}))
+    result("done proposed edits")
     sys.exit(0)
 elif step == "done":
     spec = run / "spec.md"
@@ -150,6 +169,4 @@ if exit_with:
     sys.exit(3)
 if step in scenario.get("dirty", []):
     Path("app.py").write_text("# uncommitted\n")
-if name == "codex":
-    print(json.dumps({"type": "thread.started", "thread_id": session}))
-print(json.dumps({"session_id": session, "result": f"{step} done"}))
+result(f"{step} done")
