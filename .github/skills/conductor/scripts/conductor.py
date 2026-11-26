@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -44,6 +45,10 @@ CODEX_MIN = (0, 169)
 COPILOT_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d+)$")
 # What Copilot CLI 1.0.114 prints first, exit 1, when --reasoning-effort reaches a model without it (auto included).
 NO_EFFORT = re.compile(r'Error: Model "[^"]*" does not support reasoning effort configuration')
+# Jev, TypeSafe's decision model, as hq calls it. CONDUCTOR_JEV_URL points the tests at a local stub.
+JEV_URL = "https://api.typesafe.ai/v1/systemone"
+JEV_POINTS = ("approach", "edits", "done")  # gate stays with the human: it removes state a later check needs
+JEV_CHOICES = {"approve": "Approve the default and let the run continue", "human": "Stop and let the human decide"}
 # jflow done's Unattended rule: with no human in the session, done proposes its doc edits in notes.md and stops.
 UNATTENDED = "\n\nYou are unattended: no human is in this session, so follow jflow done's Unattended rule."
 TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
@@ -78,12 +83,20 @@ def load_config(explicit):
             data = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise Stop(1, f"{path}: cannot read valid config JSON")
-        if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("clis", {}), dict):
-            raise Stop(1, f"{path}: needs schema_version 1 and an object of clis")
+        if (not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("clis", {}), dict)
+                or not isinstance(data.get("jev", {}), dict)):
+            raise Stop(1, f"{path}: needs schema_version 1, an object of clis and, if given, an object jev")
         config["clis"].update(data.get("clis", {}))
+        config["jev"].update(data.get("jev", {}))
     bad = sorted(v for v in config["clis"].values() if v not in CLIS)
     if bad:
         raise Stop(1, f"unknown CLI {bad[0]}; use one of {', '.join(CLIS)}")
+    jev = config["jev"]
+    act = jev.get("act_above")
+    if (set(jev) != {"enabled", "model", "act_above"} or not isinstance(jev["enabled"], bool)
+            or not isinstance(jev["model"], str) or not jev["model"]
+            or isinstance(act, bool) or not isinstance(act, (int, float)) or not 0 <= act <= 1):
+        raise Stop(1, "jev config needs exactly enabled (true or false), model (a name) and act_above (0 to 1)")
     return config
 
 
@@ -165,7 +178,7 @@ class Conductor:
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
-        self.count = 0
+        self.count, self.jev_approved = 0, set()
 
     @staticmethod
     def git(repo, *args):
@@ -309,6 +322,49 @@ class Conductor:
         self.log("answer", point=point)
         print(f"Committed {line}", flush=True)
 
+    def context(self):
+        """The run as the checker reads it: spec.md and notes.md, or in GitHub mode what jflow.py show prints."""
+        if self.gh:
+            result = subprocess.run([sys.executable, str(self.jflow), "show", self.slug, "--repo", str(self.repo)],
+                                    capture_output=True, text=True)
+            return result.stdout
+        return "\n\n".join(p.read_text(encoding="utf-8") for p in (self.run / "spec.md", self.run / "notes.md")
+                           if p.exists())
+
+    def jev(self, point, blocker):
+        """Ask Jev, twice in opposite order, whether to approve this wait point; True only when both say approve
+        at act_above or more. No key, no config, or the gate: no request at all."""
+        jev, key = self.config["jev"], os.environ.get("TYPESAFE_API_KEY")
+        if not (jev["enabled"] and key and point in JEV_POINTS) or point in self.jev_approved:
+            return None
+        instructions = (f"A jflow run waits for a human yes at its '{point}' wait point. Approve only when the default "
+                        "is safe and the run context gives no reason for a person to look first.")
+        questions = {name: {"type": "choice", "instructions": instructions, "criteria": dict(order)}
+                     for name, order in (("forward", JEV_CHOICES.items()), ("reverse", reversed(JEV_CHOICES.items())))}
+        body = json.dumps({"model": jev["model"], "questions": questions,
+                           "state": {"wait_point": point, "blocker": blocker, "run": self.context()[:20000]}}).encode()
+        request = urllib.request.Request(os.environ.get("CONDUCTOR_JEV_URL", JEV_URL), data=body, method="POST",
+                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as r:
+                answers = json.load(r)["answers"]
+            f, b = answers["forward"], answers["reverse"]
+            confidence, agreed = min(float(f["confidence"]), float(b["confidence"])), f["choice"] == b["choice"]
+            decision = f["choice"] if agreed else None
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.log("jev", point=point, decision=None, agreed=False, confidence=None, who="human", error=str(e)[:200])
+            print(f"Jev failed ({e}); the human decides.", flush=True)
+            return None
+        approved = decision == "approve" and confidence >= jev["act_above"]
+        self.log("jev", point=point, decision=decision, agreed=agreed, confidence=round(confidence, 3),
+                 who="jev" if approved else "human", model=jev["model"])
+        if approved:
+            self.jev_approved.add(point)
+            return f"jev ({confidence:.2f})"
+        print(f"Jev did not approve {point} (decision {decision}, confidence {confidence:.2f}); the human decides.",
+              flush=True)
+        return None
+
     def drive(self):
         before, first = None, True
         while True:
@@ -318,6 +374,11 @@ class Conductor:
                 raise Stop(1, "--answer given, but nothing waits for a Yes: line")
             if n["blocker"]:
                 words = self.answer if first else None
+                approved = self.jev(point, n["blocker"]) if point and words is None else None
+                if approved:
+                    self.yes(point, approved)
+                    before, first = None, False
+                    continue
                 where = "posts a Yes: {} line to the pull request on GitHub" if self.gh else "commits a Yes: {} line"
                 ask = f"The human decides: {n['blocker']}" + (
                     f"\nTo approve, rerun with --answer yes; conductor then {where.format(point)}." if point else "")

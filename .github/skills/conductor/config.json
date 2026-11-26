@@ -1,4 +1,5 @@
 {
   "schema_version": 1,
-  "clis": {"anthropic": "claude", "openai": "codex"}
+  "clis": {"anthropic": "claude", "openai": "codex"},
+  "jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7}
 }

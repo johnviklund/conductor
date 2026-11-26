@@ -77,6 +77,36 @@ or `--answer`, stops with exit 2, records nothing and starts no step, so a "no" 
 "yes, but" stays with the human. A spec that is not ready stops with `jflow spec SLUG`, which the
 human runs in their own session.
 
+## Let Jev approve a wait point
+
+Jev is TypeSafe's decision model, the one `hq` uses. When it is on, conductor asks Jev before it
+stops at the `approach`, `edits` or `done` wait point. The `gate` wait point always stays with the
+human, and Jev is never asked at other stops, such as a BLOCKED row or the check cap.
+
+Jev is off by default. The skill's `config.json` ships this block:
+
+```json
+"jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7}
+```
+
+To turn it on, put `{"schema_version": 1, "jev": {"enabled": true}}` in the `--config` or
+`$CONDUCTOR_CONFIG` file and set `TYPESAFE_API_KEY`. `model` names the Jev model, and `act_above`,
+from 0 to 1, is the lowest confidence Jev may approve at. A `jev` block with a wrong type or an
+unknown key stops conductor with exit 1 before any step runs.
+
+Conductor sends Jev one request with the wait point, the stop's text and the run's context, capped
+at 20,000 characters. The context is `spec.md` and `notes.md`, or in GitHub mode what `jflow.py show`
+prints. The request asks the same question twice, with the two choices in opposite order, because
+Jev's answer can depend on the order. Conductor approves only when both answers choose approve and
+the lower confidence is at or above `act_above`. It then records `Yes: POINT · "jev (0.90)" · <date>`
+the same way as a human yes, and carries on.
+
+In every other case conductor sends nothing to Jev or records nothing, and the human decides as
+before. These cases are Jev turned off, no `TYPESAFE_API_KEY`, an `--answer` on the command line,
+the `gate` wait point, answers that disagree, a confidence below `act_above`, Jev choosing the
+human, and a failed request. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
+the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `jev` or `human`.
+
 ## How each step runs
 
 - **Seat.** The step's model, effort and fallback come from `jflow.py seat`. A seat whose CLI is
@@ -93,7 +123,7 @@ human runs in their own session.
   over and is told to say so in `notes.md`. Any other failure in a resumed step stops the run.
   `agy` warns that it cannot find a conversation and then runs the prompt in a new one, so conductor
   kills it on that warning before the turn starts, and the takeover follows.
-- **Log.** Each start, end, fallback, failed resume, answer and stop is a `"step": "conductor"`
+- **Log.** Each start, end, fallback, failed resume, Jev call, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a temp folder
   whose path the script prints.
 - **Permissions.** Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a

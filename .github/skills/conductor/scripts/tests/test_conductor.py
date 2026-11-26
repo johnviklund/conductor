@@ -1,11 +1,14 @@
+import http.server
 import json
 import os
 import pty
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +38,7 @@ class ConductorTests(unittest.TestCase):
         for name in ("claude", "codex", "copilot"):
             (self.bin / name).symlink_to(HERE / "fake_cli.py")
         (self.bin / "gh").symlink_to(HERE / "fake_gh.py")
-        self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG")}
+        self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG", "TYPESAFE_API_KEY", "CONDUCTOR_JEV_URL")}
         self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
                         FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
                         GH_STATE=str(self.tmp / "gh.json"),
@@ -225,11 +228,14 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(done[done.index("--resume") + 1], build[build.index("--session-id") + 1])
                 self.assertIn("Status: done", (self.repo / ".jflow" / SLUG / "spec.md").read_text())
 
-    def test_approach(self):
+    def approach_fixture(self):
         self.fixture(constraints="- Ask first: schema", checks=ALL_PROVED)
         (self.repo / ".jflow" / SLUG / "notes.md").write_text("## Approach\nAdd a column.\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "approach")
+
+    def test_approach(self):
+        self.approach_fixture()
         result = self.conduct()
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("approve the approach", result.stdout.lower())
@@ -252,6 +258,135 @@ class ConductorTests(unittest.TestCase):
                 self.assertIn("nothing waits for a Yes: line", result.stderr)
                 self.assertEqual(self.calls(), calls)
                 self.assertEqual(self.git("log", "--format=%H", "--", f".jflow/{SLUG}/notes.md"), "")
+
+    def jev_stub(self, *answers, status=200):
+        """A local Jev: replies with answers in turn, a (forward, reverse) pair of (choice, confidence) each.
+        Returns the request bodies it got; conductor runs with the key and an enabled jev config."""
+        got = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append(dict(json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                                auth=self.headers["Authorization"]))
+                (fc, fv), (rc, rv) = answers[min(len(got), len(answers)) - 1]
+                body = json.dumps({"answers": {"forward": {"choice": fc, "confidence": fv},
+                                               "reverse": {"choice": rc, "confidence": rv}}}).encode()
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        config = self.tmp / "jev.json"
+        config.write_text(json.dumps({"schema_version": 1, "jev": {"enabled": True}}))
+        self.env.update(TYPESAFE_API_KEY="sk-fixture", CONDUCTOR_JEV_URL=f"http://127.0.0.1:{server.server_port}/",
+                        CONDUCTOR_CONFIG=str(config))
+        return got
+
+    def test_jev_at_edits(self):
+        approve, human = ("approve", 0.9), ("human", 0.95)
+        cases = [  # name, stub answers, HTTP status, key set, exit, recorded words
+            ("approves", [(approve, approve)], 200, True, 0, "jev (0.90)"),
+            ("low confidence", [(("approve", 0.5), ("approve", 0.5))], 200, True, 2, None),
+            ("orders disagree", [(approve, human)], 200, True, 2, None),
+            ("chooses human", [(human, human)], 200, True, 2, None),
+            ("http 500", [(approve, approve)], 500, True, 2, None),
+            ("no key", [(approve, approve)], 200, False, 2, None),
+        ]
+        for name, answers, status, key, code, words in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.edits_fixture()
+                got = self.jev_stub(*answers, status=status)
+                if not key:
+                    del self.env["TYPESAFE_API_KEY"]
+                result = self.conduct()
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(len(got), 1 if key else 0)
+                jev = self.lines("jev")
+                if not key:
+                    self.assertEqual(jev, [])
+                    self.assertNotIn("Yes:", self.notes())
+                    continue
+                self.assertEqual(jev[0]["point"], "edits")
+                self.assertEqual(jev[0]["who"], "jev" if words else "human")
+                self.assertTrue({"decision", "agreed", "confidence"} <= set(jev[0]))
+                if status != 200:
+                    self.assertIn("500", jev[0]["error"])
+                # One request asks both orders, with the key, the point and the run's spec.
+                body = got[0]
+                self.assertEqual(body["auth"], "Bearer sk-fixture")
+                self.assertEqual(list(body["questions"]["forward"]["criteria"]), ["approve", "human"])
+                self.assertEqual(list(body["questions"]["reverse"]["criteria"]), ["human", "approve"])
+                self.assertEqual(body["state"]["wait_point"], "edits")
+                self.assertIn("## Proof", body["state"]["run"])
+                if words:
+                    self.assertRegex(self.notes(), rf'\nYes: edits · "{re.escape(words)}" · \d{{4}}-\d\d-\d\d\n$')
+                    self.assertIn("Status: done", (self.repo / ".jflow" / SLUG / "spec.md").read_text())
+                else:
+                    self.assertNotIn("Yes:", self.notes())
+
+    def test_jev_unreachable(self):
+        self.edits_fixture()
+        self.jev_stub()
+        self.env["CONDUCTOR_JEV_URL"] = "http://127.0.0.1:9/"  # discard port: nothing listens
+        result = self.conduct()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("Yes:", self.notes())
+        self.assertEqual(self.lines("jev")[0]["who"], "human")
+
+    def test_jev_off_and_bypassed(self):
+        # Default config: off, so a set key sends nothing.
+        self.approach_fixture()
+        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)))
+        del self.env["CONDUCTOR_CONFIG"]
+        self.assertEqual(self.conduct().returncode, 2)
+        self.assertEqual((got, self.lines("jev")), ([], []))
+        # --answer wins over an enabled Jev.
+        self.setUp()
+        self.edits_fixture()
+        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)))
+        self.assertEqual(self.conduct("--answer", "yes").returncode, 0)
+        self.assertRegex(self.notes(), r'Yes: edits · "yes" · ')
+        self.assertEqual((got, self.lines("jev")), ([], []))
+
+    def test_jev_points(self):
+        sure = [(("approve", 0.95), ("approve", 0.95))]
+        for point in ("approach", "done", "gate"):
+            with self.subTest(point):
+                self.setUp()
+                if point == "approach":
+                    self.approach_fixture()
+                elif point == "done":
+                    self.fixture(extra="\n## Human checks\n- does it feel right\n", checks=ALL_PROVED)
+                else:
+                    self.fixture(constraints="- Gate: deploy to staging", checks=[["PROVED", "WAITING"]])
+                got = self.jev_stub(*sure)
+                result = self.conduct()
+                if point == "gate":
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("Yes: gate", result.stdout)
+                    self.assertEqual((got, self.lines("jev")), ([], []))
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertRegex(self.notes(), rf'Yes: {point} · "jev \(0.95\)" · ')
+                    self.assertEqual([l["point"] for l in self.lines("jev")], [point])
+
+    def test_jev_config_refused(self):
+        for jev in ([], {"enabled": "yes"}, {"act_above": True}, {"act_above": 1.5}, {"model": ""}, {"url": "x"}):
+            with self.subTest(jev=jev):
+                self.setUp()
+                self.fixture(checks=ALL_PROVED)
+                (self.tmp / "bad.json").write_text(json.dumps({"schema_version": 1, "jev": jev}))
+                result = self.conduct("--config", str(self.tmp / "bad.json"))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("jev", result.stderr)
+                self.assertEqual(self.calls(), [])
 
     def test_fallback(self):
         null = {"schema_version": 1, "seats": {"check": {"model": "gpt-6.1-sol", "vendor": "openai",
@@ -578,6 +713,25 @@ class ConductorTests(unittest.TestCase):
                     self.assertNotEqual(fresh[fresh.index("--session-id") + 1], build[build.index("--session-id") + 1])
                 lines = self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")
                 self.assertEqual(len([l for l in lines if l["event"] == "resume-failed"]), 2 * fail_resume)
+
+    def test_github_jev_approach(self):
+        self.gh_fixture(constraints="- Ask first: schema", checks=ALL_PROVED)
+        state = json.loads((self.tmp / "gh.json").read_text())
+        state["pulls"].append({"number": 7, "head": "jflow/3"})
+        (self.tmp / "gh.json").write_text(json.dumps(state))
+        (self.tmp / "approach.md").write_text("## Approach\nAdd a column.\n")
+        subprocess.run([sys.executable, JFLOW, "note", "#3", "--file", str(self.tmp / "approach.md"), "--repo",
+                        str(self.repo), "--confirmed"], check=True, capture_output=True, env=self.env)
+        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)))
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(got), 1)
+        self.assertIn("Add a column.", got[0]["state"]["run"])
+        yes = [n for n in self.notes_posted() if n.startswith("Yes:")]
+        self.assertEqual(len(yes), 1)
+        self.assertRegex(yes[0], r'^Yes: approach · "jev \(0.90\)" · \d{4}-\d\d-\d\d\n$')
+        lines = self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")
+        self.assertEqual([(l["point"], l["who"]) for l in lines if l["event"] == "jev"], [("approach", "jev")])
 
     def test_github_failed_step(self):
         self.gh_fixture(checks=ALL_PROVED, fail=["build"])
