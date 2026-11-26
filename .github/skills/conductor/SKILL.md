@@ -103,8 +103,9 @@ the same way as a human yes, and carries on.
 
 In every other case conductor sends nothing to Jev or records nothing, and the human decides as
 before. These cases are Jev turned off, no `TYPESAFE_API_KEY`, an `--answer` on the command line,
-the `gate` wait point, answers that disagree, a confidence below `act_above`, Jev choosing the
-human, and a failed request. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
+which keeps Jev out of every stop in that run, the `gate` wait point, answers that disagree, a
+confidence below `act_above`, Jev choosing the human, a failed request, and a reply whose
+confidence is not a number from 0 to 1. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
 the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `jev` or `human`.
 
 ## How each step runs

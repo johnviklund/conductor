@@ -259,9 +259,10 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(self.calls(), calls)
                 self.assertEqual(self.git("log", "--format=%H", "--", f".jflow/{SLUG}/notes.md"), "")
 
-    def jev_stub(self, *answers, status=200):
-        """A local Jev: replies with answers in turn, a (forward, reverse) pair of (choice, confidence) each.
-        Returns the request bodies it got; conductor runs with the key and an enabled jev config."""
+    def jev_stub(self, *answers, status=200, cut=False):
+        """A local Jev: replies with answers in turn, a (forward, reverse) pair of (choice, confidence) each;
+        with cut, it promises 100 bytes and sends 2. Returns the request bodies it got; conductor runs with the
+        key and an enabled jev config."""
         got = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -272,6 +273,9 @@ class ConductorTests(unittest.TestCase):
                 body = json.dumps({"answers": {"forward": {"choice": fc, "confidence": fv},
                                                "reverse": {"choice": rc, "confidence": rv}}}).encode()
                 self.send_response(status)
+                if cut:
+                    self.send_header("Content-Length", "100")
+                    body = body[:2]
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -339,6 +343,38 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertNotIn("Yes:", self.notes())
         self.assertEqual(self.lines("jev")[0]["who"], "human")
+
+    def test_jev_bad_replies(self):
+        """Defects 2 to 4 of check-1: each bad reply logs a failure, records nothing and leaves the human to decide."""
+        sure = ("approve", 0.95)
+        for name, answers, cut, key in (("NaN confidence", (sure, ("approve", float("nan"))), False, "sk-fixture"),
+                                        ("string confidence", (sure, ("approve", "0.95")), False, "sk-fixture"),
+                                        ("cut-off reply", (sure, sure), True, "sk-fixture"),
+                                        ("key with a newline inside", (sure, sure), False, "sk-secret\nx")):
+            with self.subTest(name):
+                self.setUp()
+                self.edits_fixture()
+                self.jev_stub(answers, cut=cut)
+                self.env["TYPESAFE_API_KEY"] = key
+                result = self.conduct()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("Yes:", self.notes())
+                jev = self.lines("jev")
+                self.assertEqual([(l["who"], l["confidence"]) for l in jev], [("human", None)])
+                self.assertTrue(jev[0]["error"])
+                log = (self.repo / ".jflow" / SLUG / "run.jsonl").read_text()
+                for text in (log, result.stdout, result.stderr):
+                    self.assertNotIn("sk-secret", text)
+
+    def test_answer_keeps_jev_out_of_later_stops(self):
+        """Defect 1 of check-1: --answer yes at gate, then done waits for the human, not for Jev."""
+        self.gate_fixture()
+        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)))
+        result = self.conduct("--answer", "yes")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Yes: done", result.stdout)
+        self.assertEqual((got, self.lines("jev")), ([], []))
+        self.assertNotIn("Yes: done", self.notes())
 
     def test_jev_off_and_bypassed(self):
         # Default config: off, so a set key sends nothing.

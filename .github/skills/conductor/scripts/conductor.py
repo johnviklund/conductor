@@ -9,6 +9,7 @@ GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, whic
 """
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import re
@@ -334,7 +335,7 @@ class Conductor:
     def jev(self, point, blocker):
         """Ask Jev, twice in opposite order, whether to approve this wait point; True only when both say approve
         at act_above or more. No key, no config, or the gate: no request at all."""
-        jev, key = self.config["jev"], os.environ.get("TYPESAFE_API_KEY")
+        jev, key = self.config["jev"], os.environ.get("TYPESAFE_API_KEY", "").strip()
         if not (jev["enabled"] and key and point in JEV_POINTS) or point in self.jev_approved:
             return None
         instructions = (f"A jflow run waits for a human yes at its '{point}' wait point. Approve only when the default "
@@ -343,17 +344,24 @@ class Conductor:
                      for name, order in (("forward", JEV_CHOICES.items()), ("reverse", reversed(JEV_CHOICES.items())))}
         body = json.dumps({"model": jev["model"], "questions": questions,
                            "state": {"wait_point": point, "blocker": blocker, "run": self.context()[:20000]}}).encode()
-        request = urllib.request.Request(os.environ.get("CONDUCTOR_JEV_URL", JEV_URL), data=body, method="POST",
-                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
+            # http.client quotes a bad header value, key and all, in its error; refuse such a key before sending.
+            if not (key.isascii() and key.isprintable()):
+                raise ValueError("TYPESAFE_API_KEY holds a character an HTTP header cannot carry")
+            request = urllib.request.Request(os.environ.get("CONDUCTOR_JEV_URL", JEV_URL), data=body, method="POST",
+                                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
             with urllib.request.urlopen(request, timeout=30) as r:
                 answers = json.load(r)["answers"]
             f, b = answers["forward"], answers["reverse"]
-            confidence, agreed = min(float(f["confidence"]), float(b["confidence"])), f["choice"] == b["choice"]
+            # A confidence must be a number from 0 to 1: a bool, a string or NaN would slip through float() and min().
+            if not all(type(c) in (int, float) and 0 <= c <= 1 for c in (f["confidence"], b["confidence"])):
+                raise ValueError(f"confidence is not a number from 0 to 1: {f['confidence']!r}, {b['confidence']!r}")
+            confidence, agreed = min(f["confidence"], b["confidence"]), f["choice"] == b["choice"]
             decision = f["choice"] if agreed else None
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            self.log("jev", point=point, decision=None, agreed=False, confidence=None, who="human", error=str(e)[:200])
-            print(f"Jev failed ({e}); the human decides.", flush=True)
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as e:
+            error = str(e).replace(key, "<TYPESAFE_API_KEY>")[:200] or type(e).__name__
+            self.log("jev", point=point, decision=None, agreed=False, confidence=None, who="human", error=error)
+            print(f"Jev failed ({error}); the human decides.", flush=True)
             return None
         approved = decision == "approve" and confidence >= jev["act_above"]
         self.log("jev", point=point, decision=decision, agreed=agreed, confidence=round(confidence, 3),
@@ -374,7 +382,8 @@ class Conductor:
                 raise Stop(1, "--answer given, but nothing waits for a Yes: line")
             if n["blocker"]:
                 words = self.answer if first else None
-                approved = self.jev(point, n["blocker"]) if point and words is None else None
+                # --answer stands for the whole invocation: Jev stays out of every later stop too.
+                approved = self.jev(point, n["blocker"]) if point and self.answer is None else None
                 if approved:
                     self.yes(point, approved)
                     before, first = None, False
