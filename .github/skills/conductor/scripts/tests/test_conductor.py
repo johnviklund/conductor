@@ -33,15 +33,16 @@ class ConductorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.repo, self.bin = self.tmp / "repo", self.tmp / "bin"
+        self.repo, self.bin, self.temp = self.tmp / "repo", self.tmp / "bin", self.tmp / "temp"
         self.bin.mkdir()
+        self.temp.mkdir()
         for name in ("claude", "codex", "copilot"):
             (self.bin / name).symlink_to(HERE / "fake_cli.py")
         (self.bin / "gh").symlink_to(HERE / "fake_gh.py")
         self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG", "TYPESAFE_API_KEY", "CONDUCTOR_JEV_URL")}
         self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
                         FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
-                        GH_STATE=str(self.tmp / "gh.json"),
+                        GH_STATE=str(self.tmp / "gh.json"), TMPDIR=str(self.temp),
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 
     def git(self, *args):
@@ -162,6 +163,36 @@ class ConductorTests(unittest.TestCase):
                     self.assertIn(message, result.stdout)
                     self.assertEqual(len(self.calls()), cli_calls)
                 self.assertEqual(self.lines("stop")[-1]["exit"], 2)
+
+    def test_log_folders(self):
+        day = 86400
+        seeds = {"conductor-demo-old": 0, "conductor-demo-x-abcd1234": 0, "conductor-stale-1": 8 * day,
+                 "conductor-other-1": day, "unrelated-old": 8 * day}
+        kept = ["conductor-demo-x-abcd1234", "conductor-other-1", "unrelated-old"]
+        cases = (("clean finish", dict(checks=ALL_PROVED), 0, None),
+                 ("failed step", dict(fail=["build"]), 1, "stderr"),
+                 ("gate", dict(constraints="- Gate: deploy to staging", checks=[["PROVED", "WAITING"]]), 2, "stdout"),
+                 ("no step run", dict(status="draft"), 2, None))
+        for name, fixture, code, shown in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.fixture(**fixture)
+                for seed, age in seeds.items():
+                    (self.temp / seed).mkdir()
+                    os.utime(self.temp / seed, (os.path.getmtime(self.temp) - age,) * 2)
+                result = self.conduct()
+                self.assertEqual(result.returncode, code, result.stderr)
+                left = sorted(p.name for p in self.temp.iterdir())
+                logs = [n for n in left if n.startswith("conductor-demo-") and n not in seeds]
+                if code == 0:
+                    self.assertEqual(left, kept)
+                    continue
+                # A stop keeps the folder only when a step wrote to it, and names it at exit.
+                self.assertEqual(left, sorted(kept + ["conductor-demo-old"] + logs))
+                self.assertEqual(len(logs), 1 if shown else 0)
+                if shown:
+                    self.assertTrue(any((self.temp / logs[0]).iterdir()))
+                    self.assertIn(str(self.temp / logs[0]), getattr(result, shown))
 
     def gate_fixture(self):
         self.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- does it feel right\n",
