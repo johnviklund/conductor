@@ -9,6 +9,9 @@ exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after comm
 uncommitted edit, or alone, then exit 3).
 dirty (steps that leave app.py modified after their commit),
 propose (an unattended done with no Yes: edits line commits only ## Proposed edits to notes.md).
+edge (check numbers whose receipt holds one [edge] defect).
+An answer prompt, "jflow SLUG" and the human's reply, adds `Checks allowed: N + 1` at the check cap and otherwise
+accepts defect 1 under ## Accepted, then exits 0; noop ["answer"] answers nothing.
 target (GitHub mode's #N or slug: the step opens the pull request in GH_STATE once, commits only code, and
 posts its notes and records through jflow.py instead of writing .jflow/).
 """
@@ -72,10 +75,10 @@ elif resume and scenario.get("fail_resume"):
     sys.exit(1)
 
 gh = scenario.get("target")
-slug = gh or re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/", prompt)
-slug = gh or slug.group(1) or slug.group(2)
+slug = gh or re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/|^jflow (\S+)\n", prompt)
+slug = gh or slug.group(1) or slug.group(2) or slug.group(3)
 step = next(s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"),
-                          ("Run the live", "live"), ("jflow done", "done")) if prompt.startswith(p))
+                          ("Run the live", "live"), ("jflow done", "done"), ("jflow ", "answer")) if prompt.startswith(p))
 if step in scenario.get("fail", []):
     print("boom: the step failed")
     sys.exit(3)
@@ -89,6 +92,10 @@ if exit_with and not exit_with["commit"]:
     sys.exit(3)
 
 run = Path(".jflow") / slug
+
+
+def defects(n):
+    return "- 1. [edge] a corner case. Evidence: run x\n" if n in scenario.get("edge", []) else "- None.\n"
 
 
 def result(text):
@@ -114,6 +121,25 @@ def post(text, *a):
 
 extra = ["--session", "fresh"] if "could not be resumed" in prompt and step != "check" else []
 record = ["record", slug, step, "--model", model, "--effort", effort or "none", *extra]
+if step == "answer":
+    used, reply = re.search(r"(\d+) checks used of", prompt), re.search(r"The human's reply: (.*)", prompt)[1]
+    if used and gh:
+        post(f"Checks allowed: {int(used[1]) + 1}\n", "note", slug)
+    elif used:
+        notes = run / "notes.md"
+        notes.write_text((notes.read_text() if notes.exists() else "") + f"Checks allowed: {int(used[1]) + 1}\n")
+    else:
+        receipt = max(run.glob("receipts/check-*.md"), key=lambda p: int(p.stem[6:]))
+        sha = re.match(r"# check-\d+ @ (\S+)", receipt.read_text())[1]
+        spec = run / "spec.md"
+        spec.write_text(spec.read_text() + f'\n## Accepted\n- Defect 1 · a corner case · "{reply}" · {dt.date.today()} · {sha}\n')
+        record[2] = "accept"
+        subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], *record], check=True, capture_output=True)
+    if not gh:
+        git("add", "-A")
+        git("commit", "-q", "-m", f"fake answer {reply}")
+    result("answered")
+    sys.exit(0)
 if gh:
     state = json.loads(Path(os.environ["GH_STATE"]).read_text())
     if not state["pulls"]:  # every GitHub-mode fixture runs issue 3
@@ -146,7 +172,7 @@ elif step == "check":
     (run / "receipts").mkdir(exist_ok=True)
     (run / "receipts" / f"check-{n}.md").write_text(
         f"# check-{n} @ {git('rev-parse', 'HEAD')} · {model} {effort}\n| # | Verdict | Evidence |\n|---|---|---|\n"
-        f"{rows}\n## Defects\n- None.\n\n## Maybes\n- None.\n")
+        f"{rows}\n## Defects\n{defects(n)}\n## Maybes\n- None.\n")
 elif step == "live":
     notes = run / "notes.md"
     notes.write_text((notes.read_text() if notes.exists() else "") + f"Live done: {dt.date.today()}\n")

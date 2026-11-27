@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-27 · #7 conductor-answer-non-wait-point · conductor sends --answer to the builder at non-wait-point human stops · claude-opus-5-5
+- At a `role: human` stop with no `wait_point`, such as `[edge]`-only defects or the check cap, conductor exits 2 with a rerun-with-`--answer TEXT` hint; on rerun it logs an `answer` event and sends jflow's question and the reply to the builder session as an `accept` step, resumed or taken over, then carries on. The reply counts once, Jev stays out, and a blank or unneeded `--answer` exits 1 before any session.
+- Commits: 75a3111
+- jflow: 3 sessions · 0 fix rounds · 5 rows · 0 accepted · check clean · net code +15 · tests +91 · docs +19
+
 ## 2026-11-27 · #9 temp-cleanup · conductor deletes its step log folders from the temp dir · claude-opus-5-5
 - On exit 0 conductor deletes the run's `conductor-<id>-*` log folders; on exit 1, 2 or 130 it keeps a non-empty one and prints `Step logs: PATH`, and deletes an empty one; every run deletes `conductor-*` folders older than 7 days. Tests give conductor its own `TMPDIR`, so the suite leaves no folders behind. `AGENTS.md` states the one-`COPILOT_CACHE_HOME`-per-pass rule.
 - Commits: 5b4f646
