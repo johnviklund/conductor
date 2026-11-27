@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """conductor: drive one jflow run from build to done, each step headless in its seat's CLI.
 
-  conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer yes]
+  conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error.
 Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl, or in
@@ -62,6 +62,10 @@ TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh se
 TAKEOVER_GH = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
                "Take the branch, the spec on the issue, the jflow notes and the open receipt on the pull request, "
                "say so in a note posted with jflow.py note, and record your steps with --session fresh.")
+# A human stop with no wait point: the human's --answer goes to the builder, as if typed into its session.
+ANSWER = ("jflow {slug}\n\nThe run stopped for the human with this question:\n\n{blocker}\n\nThe human's reply: {words}"
+          "\n\nYou are the builder session. Act on the reply as jflow's builder does at a decision: write the line it "
+          "stands for, commit, do what it says, then print the next card.")
 
 
 class Stop(Exception):
@@ -383,8 +387,8 @@ class Conductor:
         while True:
             n = self.jflow_json("next", self.slug, "--json")
             point = n.get("wait_point")
-            if first and self.answer is not None and not point:
-                raise Stop(1, "--answer given, but nothing waits for a Yes: line")
+            if first and self.answer is not None and not n["blocker"]:
+                raise Stop(1, "--answer given, but jflow next is not stopped for the human")
             if n["blocker"]:
                 words = self.answer if first else None
                 # --answer stands for the whole invocation: Jev stays out of every later stop too.
@@ -394,8 +398,18 @@ class Conductor:
                     before, first = None, False
                     continue
                 where = "posts a Yes: {} line to the pull request on GitHub" if self.gh else "commits a Yes: {} line"
-                ask = f"The human decides: {n['blocker']}" + (
-                    f"\nTo approve, rerun with --answer yes; conductor then {where.format(point)}." if point else "")
+                ask = f"The human decides: {n['blocker']}\n" + (
+                    f"To approve, rerun with --answer yes; conductor then {where.format(point)}." if point else
+                    "To answer, rerun with --answer TEXT; conductor then sends it to the builder session.")
+                if not point and words is not None:
+                    if not words.strip():
+                        raise Stop(1, "--answer is blank; give the human's reply to the question")
+                    # Logged first, so a step that fails still shows what it was told.
+                    self.log("answer", point=None, words=words.strip())
+                    self.step({"step": "accept", "n": None, "role": "builder", "session": "builder",
+                               "command": ANSWER.format(slug=self.slug, blocker=n["blocker"], words=words.strip())})
+                    before, first = None, False
+                    continue
                 if words is None and point and sys.stdin.isatty():
                     print(ask)
                     try:
@@ -476,7 +490,8 @@ def main(argv_=None):
     parser.add_argument("--repo", default=".")
     parser.add_argument("--config", help="conductor config; default $CONDUCTOR_CONFIG, then the skill's config.json")
     parser.add_argument("--jflow", help="path to jflow's scripts/jflow.py")
-    parser.add_argument("--answer", help="yes or y clears the wait point jflow next stops at; any other answer stops")
+    parser.add_argument("--answer", help="at a wait point, yes or y clears it and any other answer stops; "
+                        "at any other human stop, the reply conductor sends to the builder session")
     a = parser.parse_args(argv_)
     try:
         c = Conductor(a)

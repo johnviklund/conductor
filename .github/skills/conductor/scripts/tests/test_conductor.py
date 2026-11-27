@@ -276,19 +276,58 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(self.git("show", "--format=", "--name-only", sha), f".jflow/{SLUG}/notes.md")
         self.assertEqual([c[2].split("\n")[0] for c in self.calls()][::2], [f"jflow build {SLUG}", f"jflow done {SLUG}"])
 
-    def test_answer_without_wait_point(self):
-        for checks, stopped in ((ALL_PROVED, False), ([["PROVED", "BLOCKED"]], True)):
-            with self.subTest(stopped=stopped):
+    def test_answer_refused(self):
+        """Row 4: --answer with nothing stopped for the human, or blank at a stop, starts no CLI and logs no answer."""
+        for answer, stopped in (("A", False), ("   ", True)):
+            with self.subTest(answer=answer):
                 self.setUp()
-                self.fixture(checks=checks)
+                self.fixture(checks=[["PROVED", "PROVED"]], edge=[1])
                 if stopped:
                     self.assertEqual(self.conduct().returncode, 2)
-                calls = self.calls()
-                result = self.conduct("--answer", "yes")
+                calls, starts = self.calls(), len(self.lines("start")) if stopped else 0
+                result = self.conduct("--answer", answer)
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("nothing waits for a Yes: line", result.stderr)
+                self.assertIn("blank" if stopped else "not stopped for the human", result.stderr)
                 self.assertEqual(self.calls(), calls)
-                self.assertEqual(self.git("log", "--format=%H", "--", f".jflow/{SLUG}/notes.md"), "")
+                self.assertEqual((len(self.lines("start")), self.lines("answer")), (starts, []))
+
+    def answered(self, call, words):
+        prompt = call[2]
+        self.assertTrue(prompt.startswith(f"jflow {self.target}\n"), prompt)
+        self.assertIn(f"The human's reply: {words}\n", prompt)
+        self.assertIn("Reply A or B.", prompt)
+
+    def test_answer_at_edge_stop(self):
+        """Row 1: an [edge]-only check stops with a rerun hint; --answer reaches the builder and the run ends."""
+        self.target = SLUG
+        self.fixture(checks=[["PROVED", "PROVED"]], edge=[1])
+        result = self.conduct()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("every open defect is [edge]", result.stdout)
+        self.assertIn("rerun with --answer TEXT", result.stdout)
+        result = self.conduct("--answer", "A")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        build, _, answer, done = self.calls()
+        self.assertEqual(answer[answer.index("--resume") + 1], build[build.index("--session-id") + 1])
+        self.answered(answer, "A")
+        self.assertEqual(done[2].split("\n")[0], f"jflow done {SLUG}")
+        self.assertEqual([(l["point"], l["words"]) for l in self.lines("answer")], [(None, "A")])
+        self.assertEqual([l["for"] for l in self.lines("start")], ["build", "check", "accept", "done"])
+        self.assertIsNone(self.next_step()["step"])
+
+    def test_answer_consumed_once(self):
+        """Row 3: a reply that leaves the stop as it was ends at the same stop, and Jev is never asked."""
+        self.target = SLUG
+        self.fixture(checks=[["PROVED", "PROVED"]], edge=[1], noop=["answer"])
+        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)))
+        self.assertEqual(self.conduct().returncode, 2)
+        result = self.conduct("--answer", "hold")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("every open defect is [edge]", result.stdout)
+        answers = self.calls()[2:]
+        self.assertEqual(len(answers), 1)
+        self.answered(answers[0], "hold")
+        self.assertEqual((got, self.lines("jev")), ([], []))
 
     def jev_stub(self, *answers, status=200, cut=False):
         """A local Jev: replies with answers in turn, a (forward, reverse) pair of (choice, confidence) each;
@@ -780,6 +819,32 @@ class ConductorTests(unittest.TestCase):
                     self.assertNotEqual(fresh[fresh.index("--session-id") + 1], build[build.index("--session-id") + 1])
                 lines = self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")
                 self.assertEqual(len([l for l in lines if l["event"] == "resume-failed"]), 2 * fail_resume)
+
+    def test_github_answer_at_check_cap(self):
+        """Row 2: GitHub mode, check cap: --answer reaches the builder, resumed or taken over, and the run ends."""
+        self.target = "#3"
+        for fail_resume in (False, True):
+            with self.subTest(fail_resume=fail_resume):
+                self.setUp()
+                self.gh_fixture(checks=[["BROKEN", "PROVED"]] * 3 + ALL_PROVED, fail_resume=fail_resume)
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("3 checks used of 3", result.stdout)
+                calls = len(self.calls())
+                result = self.conduct("--answer", "B", target="#3")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                answer = self.calls()[calls]
+                self.answered(answer, "B")
+                self.assertIn("--resume", answer)
+                if fail_resume:
+                    fresh = self.calls()[calls + 1]
+                    self.answered(fresh, "B")
+                    self.assertIn("could not be resumed", fresh[2])
+                    self.assertIn("--session-id", fresh)
+                self.assertIn("Checks allowed: 4\n", self.notes_posted())
+                lines = self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")
+                self.assertEqual([l["words"] for l in lines if l["event"] == "answer"], ["B"])
+                self.assertEqual([l["exit"] for l in lines if l["event"] == "stop"], [2, 0])
 
     def test_github_jev_approach(self):
         self.gh_fixture(constraints="- Ask first: schema", checks=ALL_PROVED)

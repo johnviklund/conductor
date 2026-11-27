@@ -77,6 +77,25 @@ or `--answer`, stops with exit 2, records nothing and starts no step, so a "no" 
 "yes, but" stays with the human. A spec that is not ready stops with `jflow spec SLUG`, which the
 human runs in their own session.
 
+## Answer any other human stop
+
+`--answer` also answers a human stop that has no `wait_point`, such as `[edge]`-only defects, a
+defect carried across two checks, rows no fix can prove, or the check cap. Such a stop exits 2 with
+jflow's question, which ends "Reply A or B.", and never prompts in a terminal. Once the human has
+replied, rerun with the reply:
+
+```bash
+python3 <this skill's folder>/scripts/conductor.py SLUG --answer "A" < /dev/null
+```
+
+Conductor sends the question and the reply to the builder session, as the human would type it
+there. The builder writes the line the reply stands for, such as a `## Accepted` line or
+`Checks allowed: N`, and commits it. A builder session that cannot be resumed is taken over as in
+*Session* below. Conductor logs an `"event": "answer"` line with the reply in `words`, then carries
+on. The reply counts once: if the stop is still there after the builder ends, conductor stops with
+exit 2 again. A blank `--answer`, or an `--answer` when `jflow.py next` is not stopped for the human,
+exits 1 and starts no session. Jev is never asked at these stops.
+
 ## Let Jev approve a wait point
 
 Jev is TypeSafe's decision model, the one `hq` uses. When it is on, conductor asks Jev before it
