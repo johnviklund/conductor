@@ -125,8 +125,12 @@ the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `je
   `agy` warns that it cannot find a conversation and then runs the prompt in a new one, so conductor
   kills it on that warning before the turn starts, and the takeover follows.
 - **Log.** Each start, end, fallback, failed resume, Jev call, answer and stop is a `"step": "conductor"`
-  line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a temp folder
-  whose path the script prints.
+  line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a
+  `conductor-<id>-*` folder in the system temp folder, and the script prints each log's path.
+- **Log folder cleanup.** On exit 0 conductor deletes its log folder and the older
+  `conductor-<id>-*` folders of the same run. On any other exit it keeps a folder that holds a file
+  and prints its path last as `Step logs: PATH`; an empty folder goes. Every run also deletes any
+  `conductor-*` folder older than 7 days, whichever run made it.
 - **Permissions.** Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a
   permission profile that extends `:workspace` with network, writable git folders, a linked
   worktree's included, and `~/.ssh` and `~/.config/gh` denied, `~/.config/gh` only outside GitHub

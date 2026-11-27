@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-27 · #9 temp-cleanup · conductor deletes its step log folders from the temp dir · claude-opus-5-5
+- On exit 0 conductor deletes the run's `conductor-<id>-*` log folders; on exit 1, 2 or 130 it keeps a non-empty one and prints `Step logs: PATH`, and deletes an empty one; every run deletes `conductor-*` folders older than 7 days. Tests give conductor its own `TMPDIR`, so the suite leaves no folders behind. `AGENTS.md` states the one-`COPILOT_CACHE_HOME`-per-pass rule.
+- Commits: 5b4f646
+- jflow: 3 sessions · 0 fix rounds · 7 rows · 0 accepted · check clean · net code +23 · tests +31 · docs +8
+
 ## 2026-11-26 · #5 conductor-jev · conductor lets Jev approve the approach, edits and done wait points · claude-opus-5-5
 - With `jev.enabled` and `TYPESAFE_API_KEY` set, conductor asks TypeSafe's Jev in both choice orders, `hq`'s request shape, and records `Yes: POINT · "jev (0.90)"` only when both approve at `act_above` or more; `gate`, `--answer`, bad replies and failed requests stay with the human, and each call logs a conductor `jev` event. Off by default. Proved against a local stub only: the live API is the PR's Human check.
 - Commits: 023c688 73cbaef

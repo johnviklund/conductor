@@ -13,16 +13,20 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import uuid
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[1]
 CLIS = ("claude", "codex", "copilot", "antigravity")
+# Step log folders older than this many days go on any run, whichever run made them.
+LOG_DAYS = 7
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # jflow's GitHub mode targets: #N, or an issue URL, as jflow_gh.py reads them.
 ISSUE = re.compile(r"#(\d+)|https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)/?")
@@ -178,6 +182,7 @@ class Conductor:
                     else self.repo / ".jflow" / a.slug)
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
+        prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
         self.count, self.jev_approved = 0, set()
 
@@ -418,6 +423,14 @@ class Conductor:
 
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
+        if stop.code == 0:
+            # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone.
+            prefix = f"conductor-{self.run.name}-"
+            prune_logs(lambda d: d.name.startswith(prefix) and "-" not in d.name[len(prefix):])
+        elif any(self.logs.iterdir()):
+            stop.reason += f"\nStep logs: {self.logs}"
+        else:
+            self.logs.rmdir()
         path = str(self.log_path)
         if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
             self.git(self.repo, "add", "--", path)
@@ -441,6 +454,16 @@ def run_agy_resume(args, repo, f):
         f.flush()
         proc.stdout.close()
         return proc.wait()
+
+
+def prune_logs(old):
+    """Delete the conductor-* folders in the temp dir that old() picks; one owned by another user stays."""
+    for d in Path(tempfile.gettempdir()).glob("conductor-*"):
+        try:
+            if d.is_dir() and not d.is_symlink() and old(d):
+                shutil.rmtree(d)
+        except OSError:
+            pass
 
 
 def tail(text, lines=20):
