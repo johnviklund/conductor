@@ -586,6 +586,9 @@ class ConductorTests(unittest.TestCase):
             # Copilot refuses the flag for haiku, so build and done run again without it.
             ("claude-haiku-4.5", {"no_effort": ["claude-haiku-4.5"]},
              [(*haiku, False), (haiku[0], None, False), (*sol, False), (*haiku, True), (haiku[0], None, True)]),
+            # Check-3 defect 1: the sandbox's MCP warning comes before Copilot's refusal.
+            ("claude-haiku-4.5", {"no_effort": ["claude-haiku-4.5"], "mcp_warning": True},
+             [(*haiku, False), (haiku[0], None, False), (*sol, False), (*haiku, True), (haiku[0], None, True)]),
             # Unavailable-model fallback and failed-resume takeover.
             ("claude-opus-5-5", {"reject": ["gpt-6.1-sol"], "fail_resume": True},
              [(*opus, False), (*sol, False), (*astra, False), (*opus, True), (*opus, False)]),

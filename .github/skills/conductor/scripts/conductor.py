@@ -59,8 +59,9 @@ LOCAL_APP = ("\n\nYou run in a sandbox where a local server answers only the com
 NO_PUSH = "\n\nDo not push the branch: conductor pushes it outside the sandbox once done has finished."
 # Copilot CLI names Anthropic models with a dot, claude-opus-5.5, where jflow's seats use claude-opus-5-5.
 COPILOT_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d+)$")
-# What Copilot CLI 1.0.114 prints first, exit 1, when --reasoning-effort reaches a model without it (auto included).
-NO_EFFORT = re.compile(r'Error: Model "[^"]*" does not support reasoning effort configuration')
+# What Copilot CLI 1.0.114 prints, exit 1, when --reasoning-effort reaches a model without it (auto included). In the
+# sandbox an MCP server's network warning can come first (measured 2026-11-29 on 1.0.117), so any line may hold it.
+NO_EFFORT = re.compile(r'^Error: Model "[^"]*" does not support reasoning effort configuration', re.M)
 # Jev, TypeSafe's decision model, as hq calls it. CONDUCTOR_JEV_URL points the tests at a local stub.
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
 JEV_POINTS = ("approach", "edits", "done")  # gate stays with the human: it removes state a later check needs
@@ -337,8 +338,7 @@ class Conductor:
             except FileNotFoundError:
                 code = None
             text = out.read_text(encoding="utf-8", errors="replace") if out.exists() else ""
-            first = next((l for l in text.splitlines() if l.strip()), "")
-            if not (cli == "copilot" and code and effort and NO_EFFORT.match(first)):
+            if not (cli == "copilot" and code and effort and NO_EFFORT.search(text)):
                 break
             # Copilot refuses before the session starts, so the same step runs again without the flag.
             self.log("no-effort", model=seat["model"], **{"for": n["step"]})

@@ -2,7 +2,7 @@
 """Stands in for claude, codex, copilot and agy: logs argv, then does the jflow step the prompt names.
 
 FAKE_SCENARIO names a JSON file: checks (verdict lists, one per check), reject (models to refuse),
-no_effort (copilot models that refuse --reasoning-effort),
+no_effort (copilot models that refuse --reasoning-effort), mcp_warning (copilot warns about MCP network first),
 fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resume; agy warns, then goes on in a new session),
 codex_version (what codex --version reports, default 0.169.0),
 exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
@@ -59,6 +59,8 @@ if model in scenario.get("reject", []):
           else f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.")
     sys.exit(1)
 if name == "copilot" and effort and model in scenario.get("no_effort", []):
+    if scenario.get("mcp_warning"):
+        print(' ! Failed to connect to MCP server "github-mcp-server": Sandbox policy denies outbound network')
     print(f'Error: Model "{model}" does not support reasoning effort configuration')
     sys.exit(1)
 if resume and scenario.get("fail_resume") and name == "agy":
