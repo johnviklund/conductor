@@ -6,4 +6,6 @@ To run a vendor's seats on Antigravity, map that vendor to `antigravity` in a co
 
 Conductor can let Jev, TypeSafe's decision model, approve the `approach`, `edits` and `done` wait points; `gate` always stays with the human. It is off by default: the skill's `config.json` holds `"jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7}`. Set `"enabled": true` in a conductor config and set `TYPESAFE_API_KEY` to turn it on. Conductor approves only when Jev chooses approve in both choice orders at a confidence of `act_above` or more; otherwise the human decides. The skill's `SKILL.md` has the details.
 
+Each step runs in its CLI's own sandbox: it writes only in the repo, cannot read `~/.ssh` or, outside GitHub mode, `~/.config/gh`, and reaches only the hosts a `sandbox` block in the conductor config lists. `agy` has no host allowlist, and Copilot needs `slirp4netns` on Linux to reach a listed host. Outside GitHub mode, conductor pushes the branch itself after done, from outside the sandbox, with a `gitleaks` scan first when the repo has no `pre-push` hook. The skill's `SKILL.md` has the details.
+
 Install beside jflow with `npx skills add johnviklund/conductor`. In a repo with a ready jflow spec, run the skill's `scripts/conductor.py SLUG`, or send `conductor SLUG` to an agent session. Standard-library Python 3.9 or later, no other dependencies.
