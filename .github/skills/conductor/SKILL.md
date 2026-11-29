@@ -206,7 +206,7 @@ Conductor tells sandboxed Claude steps to stage files by name. On Linux the sand
 files in the repo while a command runs, so `git add -A` exits 128.
 
 **Push.** Outside GitHub mode, conductor tells done not to push. Once done has run and the log
-commit is in, conductor pushes the branch from outside the sandbox to its upstream remote, else
-`origin`, else the first remote. Without a `pre-push` hook it first runs `gitleaks` on the commits
+commit is in, conductor pushes the branch from outside the sandbox to `origin`,
+or to the first remote when there is no `origin`. Without a `pre-push` hook it first runs `gitleaks` on the commits
 the remote lacks. A repo with no remote is not pushed. A missing `gitleaks`, a finding, or a failed
 push stops with exit 1.

@@ -888,12 +888,13 @@ class ConductorTests(unittest.TestCase):
         # Rows 2, 3 and 8 without the live CLIs: hosts, a per-repo write path and GitHub mode reach every CLI.
         seat = {"model": "m", "effort": "high"}
         config = conductor.load_config(str(self.sandbox_config(
-            allowed_hosts=["example.com"], repos={"repo": {"allow_write": ["/srv/out"], "deny_read": ["~/.aws"]},
+            allowed_hosts=["example.com", "github.com"], deny_read=["~/.ssh"],
+            repos={"repo": {"allow_write": ["/srv/out"], "deny_read": ["~/.aws"]},
                                                   "other": {"allow_write": ["/srv/no"]}})))
         for gh in (False, True):
             with self.subTest(gh=gh):
                 box = conductor.sandbox_policy(config, self.tmp / "repo", ["/r/.git"], gh)
-                hosts = ["example.com"] + ["github.com", "api.github.com"] * gh
+                hosts = ["example.com", "github.com"] + ["api.github.com"] * gh
                 self.assertEqual(box["hosts"], hosts)
                 self.assertEqual(box["write"], ["/r/.git", "/srv/out"])
                 claude = conductor.argv("claude", "p", seat, "s", False, box)

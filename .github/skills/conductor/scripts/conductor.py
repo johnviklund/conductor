@@ -112,7 +112,7 @@ def load_config(explicit):
     for name, entry in config["sandbox"]["repos"].items():
         if not isinstance(entry, dict) or "repos" in entry:
             raise Stop(1, f"sandbox.repos.{name} must be an object of the sandbox keys other than repos")
-        check_sandbox(entry, f"sandbox.repos.{name}", partial=True)
+        check_sandbox(entry, f"sandbox.repos.{name}")
     bad = sorted(v for v in config["clis"].values() if v not in CLIS)
     if bad:
         raise Stop(1, f"unknown CLI {bad[0]}; use one of {', '.join(CLIS)}")
@@ -125,12 +125,12 @@ def load_config(explicit):
     return config
 
 
-def check_sandbox(box, where, partial=False):
+def check_sandbox(box, where):
     """Stop on an unknown key or a bad type; paths must be absolute or start with ~/."""
     for key in set(box) - set(SANDBOX_LISTS) - {"enabled", "repos"}:
         raise Stop(1, f"{where}.{key} is not a sandbox key; use enabled, {', '.join(SANDBOX_LISTS)} or repos")
-    if not partial and set(box) != {"enabled", "repos", *SANDBOX_LISTS} or not isinstance(box.get("repos", {}), dict):
-        raise Stop(1, f"{where} needs enabled, {', '.join(SANDBOX_LISTS)} and an object repos")
+    if not isinstance(box.get("repos", {}), dict):
+        raise Stop(1, f"{where}.repos must be an object")
     if not isinstance(box.get("enabled", True), bool):
         raise Stop(1, f"{where}.enabled must be true or false")
     for key in SANDBOX_LISTS:
@@ -145,15 +145,16 @@ def sandbox_policy(config, repo, git_dirs, gh):
     """The run's sandbox: the global lists plus the repo's entry, keyed by its folder name or resolved path."""
     box, repo = config["sandbox"], Path(repo).resolve()
     entries = [box] + [e for k, e in box["repos"].items() if k == repo.name or Path(k).expanduser().resolve() == repo]
-    lists = {k: list(dict.fromkeys(i for e in entries for i in e.get(k, []))) for k in SANDBOX_LISTS}
+    lists = {k: [i for e in entries for i in e.get(k, [])] for k in SANDBOX_LISTS}
     deny = ["~/.ssh"] + ([] if gh else ["~/.config/gh"])
     locked = [i for i in lists["allow_write"] if any(Path(i).expanduser().is_relative_to(Path(d).expanduser())
                                                       for d in deny)]
     if locked:
         raise Stop(1, f"sandbox allow_write {locked[0]} reaches a folder conductor always denies")
+    once = lambda items: list(dict.fromkeys(items))  # a repeated key would make Codex refuse its profile
     return {"enabled": next((e["enabled"] for e in reversed(entries) if "enabled" in e)), "gh": gh,
-            "hosts": lists["allowed_hosts"] + ["github.com", "api.github.com"] * gh,
-            "write": git_dirs + lists["allow_write"], "deny": deny + lists["deny_read"],
+            "hosts": once(lists["allowed_hosts"] + ["github.com", "api.github.com"] * gh),
+            "write": once(git_dirs + lists["allow_write"]), "deny": once(deny + lists["deny_read"]),
             "sockets": lists["allow_unix_sockets"], "git_dirs": git_dirs}
 
 
@@ -543,7 +544,7 @@ class Conductor:
         if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
             self.git(self.repo, "add", "--", path)
             self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: log", "--only", "--", path)
-        if self.done and not self.gh and stop.code != 1:
+        if self.done and not self.gh and stop.code in (0, 2):
             try:
                 self.push()
             except Stop as failed:
@@ -557,12 +558,7 @@ class Conductor:
         if not remotes:
             print("No git remote, so nothing was pushed.", flush=True)
             return
-        branch = self.git(self.repo, "branch", "--show-current")
-        if not branch:
-            raise Stop(1, "push failed: HEAD is not on a branch")
-        remote = subprocess.run(["git", "-C", str(self.repo), "config", "--get", f"branch.{branch}.remote"],
-                                capture_output=True, text=True).stdout.strip()
-        remote = remote if remote in remotes else "origin" if "origin" in remotes else remotes[0]
+        branch, remote = self.git(self.repo, "branch", "--show-current"), "origin" if "origin" in remotes else remotes[0]
         hook = self.repo / self.git(self.repo, "rev-parse", "--git-path", "hooks/pre-push")
         if not os.access(hook, os.X_OK):
             try:
