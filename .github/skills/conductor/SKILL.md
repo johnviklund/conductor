@@ -56,8 +56,9 @@ In jflow's issue and pull request mode the run lives in GitHub comments, and the
   approval for the post. Any other answer posts nothing.
 - **Takeover.** A fresh session that takes over from the builder posts its note with
   `jflow.py note`. It does not edit `spec.md` or `notes.md`.
-- **Codex.** The profile leaves `~/.config/gh` readable, because the steps post through `gh`.
-  It still denies `~/.ssh`.
+- **Sandbox.** Every CLI's sandbox leaves `~/.config/gh` readable and adds `github.com` and
+  `api.github.com` to the allowed hosts, because the steps post through `gh` and push. `~/.ssh`
+  stays denied. Copilot needs `slirp4netns` on Linux to reach those hosts.
 
 ## Answer a wait point
 
@@ -150,11 +151,62 @@ the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `je
   `conductor-<id>-*` folders of the same run. On any other exit it keeps a folder that holds a file
   and prints its path last as `Step logs: PATH`; an empty folder goes. Every run also deletes any
   `conductor-*` folder older than 7 days, whichever run made it.
-- **Permissions.** Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a
-  permission profile that extends `:workspace` with network, writable git folders, a linked
-  worktree's included, and `~/.ssh` and `~/.config/gh` denied, `~/.config/gh` only outside GitHub
-  mode; an older Codex stops the run.
-  Copilot runs with `--allow-all-tools`. Antigravity runs with `--mode auto`; on an account
-  without auto mode, `agy` warns and uses its default mode, in which a headless step still edits
-  files and commits. Children keep jflow's locked rules: a child
-  that reaches a public or paid action ends its step without it, and conductor stops on no progress.
+- **Permissions.** Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a permission
+  profile that extends `:workspace`, Copilot with `--allow-all-tools`, and Antigravity with
+  `--mode auto`. On an account without auto mode, `agy` warns and uses its default mode, in which a
+  headless step still edits files and commits. An older Codex stops the run. Each step also runs in
+  its CLI's sandbox, as *Sandbox* below says. Children keep jflow's locked rules: a child that
+  reaches a public or paid action ends its step without it, and conductor stops on no progress.
+
+## Sandbox
+
+Each step runs in the sandbox its CLI ships, so an unattended step can write only in the repo and
+its git folders, cannot read `~/.ssh` or the GitHub login, and reaches only the hosts you list.
+Conductor builds no sandbox of its own.
+
+| CLI | How conductor sandboxes it |
+|---|---|
+| `claude` | per-session `--settings`: OS sandbox on, fail if it cannot start, no unsandboxed escape, strict host allowlist, local binding, git folders writable, key folders denied to Bash and to the Read tool |
+| `codex` | `features.network_proxy=true` and the `conductor` profile: a domain allowlist, local binding, writable git folders, denied key folders, and `/tmp` read-only with a private `TMPDIR` per step |
+| `copilot` | `--sandbox` and a run-scoped `COPILOT_HOME` in `~/.cache/conductor/copilot/`, holding only the policy: no bypass, the same folder rules, loopback, and no outbound network unless hosts are listed |
+| `agy` | `--sandbox` and `--settings` with `enableTerminalSandbox: true` and `allowNonWorkspaceAccess: false` |
+
+`agy` has no host allowlist, so an Antigravity step keeps its network. Copilot on Linux needs
+`slirp4netns` to reach a listed host; without it, a Copilot step with hosts listed stops with exit 1.
+Copilot's run-scoped home leaves `~/.copilot/settings.json` unchanged and makes no new
+`COPILOT_CACHE_HOME`.
+
+The skill's `config.json` holds the defaults. A `sandbox` block in the `--config` or
+`$CONDUCTOR_CONFIG` file changes them:
+
+```json
+{"schema_version": 1, "sandbox": {
+  "enabled": true,
+  "allowed_hosts": ["pypi.org", "files.pythonhosted.org"],
+  "allow_write": ["~/.cache/pip"],
+  "deny_read": ["~/.aws"],
+  "allow_unix_sockets": [],
+  "repos": {"my-app": {"allowed_hosts": ["registry.npmjs.org"]}, "/home/me/legacy": {"enabled": false}}
+}}
+```
+
+- `allowed_hosts` lists the hosts a step may reach. It is empty by default, which blocks every host
+  but loopback. A local app answers only the command that started it, so conductor tells check to
+  start and drive the app in one command.
+- `allow_write`, `deny_read` and `allow_unix_sockets` take absolute paths or paths under `~/`.
+- `repos` keys a repo by its folder name or its resolved path. A repo's lists add to the global
+  ones, and its `enabled` wins.
+- `enabled: false` drops the sandbox flags from Claude, Copilot and `agy`, and leaves Codex on its
+  baseline profile with an open network.
+- `~/.ssh` is always denied, and `~/.config/gh` too outside GitHub mode. An `allow_write` path
+  inside either one stops conductor with exit 1. So does an unknown key or a wrong type, before
+  any step runs.
+
+Conductor tells sandboxed Claude steps to stage files by name. On Linux the sandbox leaves mask
+files in the repo while a command runs, so `git add -A` exits 128.
+
+**Push.** Outside GitHub mode, conductor tells done not to push. Once done has run and the log
+commit is in, conductor pushes the branch from outside the sandbox to `origin`,
+or to the first remote when there is no `origin`. Without a `pre-push` hook it first runs `gitleaks` on the commits
+the remote lacks. A repo with no remote is not pushed. A missing `gitleaks`, a finding, or a failed
+push stops with exit 1.
