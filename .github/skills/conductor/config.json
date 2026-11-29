@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
   "clis": {"anthropic": "claude", "openai": "codex"},
-  "jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7}
+  "jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7},
+  "sandbox": {"enabled": true, "allowed_hosts": [], "allow_write": [], "deny_read": [], "allow_unix_sockets": [], "repos": {}}
 }

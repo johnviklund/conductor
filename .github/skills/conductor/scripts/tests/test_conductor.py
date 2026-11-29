@@ -26,6 +26,7 @@ SLUG = "demo"
 PROOF = ("## Proof\n| # | Claim | Surface | Check | Pass signal | Kind | Base |\n|---|---|---|---|---|---|---|\n"
          "| 1 | one | s | c | p | new | red |\n| 2 | two | s | c | p | new | red |\n")
 ALL_PROVED = [["PROVED", "PROVED"]]
+AGY_SETTINGS = '{"enableTerminalSandbox": true, "allowNonWorkspaceAccess": false}'
 
 
 @unittest.skipUnless(JFLOW, "jflow skill not installed")
@@ -42,7 +43,7 @@ class ConductorTests(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG", "TYPESAFE_API_KEY", "CONDUCTOR_JEV_URL")}
         self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
                         FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
-                        GH_STATE=str(self.tmp / "gh.json"), TMPDIR=str(self.temp),
+                        GH_STATE=str(self.tmp / "gh.json"), TMPDIR=str(self.temp), HOME=str(self.tmp / "home"),
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 
     def git(self, *args):
@@ -212,7 +213,7 @@ class ConductorTests(unittest.TestCase):
                                  rf'\n\+Yes: gate · "{recorded}" · \d{{4}}-\d\d-\d\d$')
                 live, check = self.calls()[2:]
                 self.assertTrue(live[2].startswith("Run the live steps"))
-                self.assertEqual(check[-1], f"jflow check {SLUG}")
+                self.assertEqual(check[-1], f"jflow check {SLUG}" + conductor.LOCAL_APP)
                 # The run stops at the next point: --answer clears one point only, and the terminal's second
                 # line is empty, which refuses.
                 self.assertIn("Yes: done", result.stdout)
@@ -295,7 +296,7 @@ class ConductorTests(unittest.TestCase):
         prompt = call[2]
         self.assertTrue(prompt.startswith(f"jflow {self.target}\n"), prompt)
         self.assertIn(f"The human's reply: {words}\n", prompt)
-        self.assertIn("Reply A or B.", prompt)
+        self.assertRegex(prompt, r"Reply A(, B)? or [BC]\.")
 
     def test_answer_at_edge_stop(self):
         """Row 1: an [edge]-only check stops with a rerun hint; --answer reaches the builder and the run ends."""
@@ -647,7 +648,8 @@ class ConductorTests(unittest.TestCase):
                 if case in ("resume", "gone session"):
                     build, fix = calls[0], calls[2]
                     self.assertEqual(build[:2] + build[3:], ["agy", "-p", "--model", "gemini-4-neon", "--effort", "high",
-                                                             "--output-format", "json", "--mode", "auto"])
+                                                             "--output-format", "json", "--mode", "auto", "--sandbox",
+                                                             "--settings", AGY_SETTINGS])
                     self.assertEqual((ends[0]["cli"], ends[0]["exit"]), ("antigravity", 0))
                     self.assertEqual(fix[-2:], ["--conversation", ends[0]["session_id"]])
                     fixes = self.git("log", "--format=%s").splitlines().count("fake fix")
@@ -871,6 +873,142 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("boom", result.stderr)
         self.assertEqual(self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")[-1]["event"], "stop")
+
+    def sandbox_config(self, **sandbox):
+        path = self.tmp / "conductor.json"
+        path.write_text(json.dumps({"schema_version": 1, "sandbox": sandbox}))
+        return path
+
+    def test_sandbox_argv(self):
+        # Rows 2, 3 and 8 without the live CLIs: hosts, a per-repo write path and GitHub mode reach every CLI.
+        seat = {"model": "m", "effort": "high"}
+        config = conductor.load_config(str(self.sandbox_config(
+            allowed_hosts=["example.com"], repos={"repo": {"allow_write": ["/srv/out"], "deny_read": ["~/.aws"]},
+                                                  "other": {"allow_write": ["/srv/no"]}})))
+        for gh in (False, True):
+            with self.subTest(gh=gh):
+                box = conductor.sandbox_policy(config, self.tmp / "repo", ["/r/.git"], gh)
+                hosts = ["example.com"] + ["github.com", "api.github.com"] * gh
+                self.assertEqual(box["hosts"], hosts)
+                self.assertEqual(box["write"], ["/r/.git", "/srv/out"])
+                claude = conductor.argv("claude", "p", seat, "s", False, box)
+                settings = json.loads(claude[claude.index("--settings") + 1])
+                self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], hosts)
+                self.assertTrue(settings["sandbox"]["network"]["strictAllowlist"])
+                self.assertFalse(settings["sandbox"]["allowUnsandboxedCommands"])
+                self.assertEqual(settings["sandbox"]["filesystem"]["allowWrite"], ["/r/.git", "/srv/out"])
+                denied = ["~/.ssh"] + ["~/.config/gh"] * (not gh) + ["~/.aws"]
+                self.assertEqual(settings["sandbox"]["filesystem"]["denyRead"], denied)
+                self.assertEqual(settings["permissions"]["deny"], [f"Read({d}/**)" for d in denied])
+                codex = conductor.argv("codex", "p", seat, "", False, box)
+                self.assertIn("features.network_proxy=true", codex)
+                profile = codex[-2]
+                for rule in ('"/srv/out"="write"', '"~/.aws"="deny"', '":slash_tmp"="read"', "allow_local_binding=true",
+                             *(f'"{h}"="allow"' for h in hosts)):
+                    self.assertIn(rule, profile)
+                self.assertEqual('"~/.config/gh"="deny"' in profile, not gh)
+                self.assertIn("--sandbox", conductor.argv("copilot", "p", seat, "s", False, box))
+        # Off: no sandbox flags, and Codex keeps its baseline profile.
+        box = conductor.sandbox_policy(conductor.load_config(str(self.sandbox_config(enabled=False))),
+                                       self.tmp / "repo", ["/r/.git"], False)
+        for cli in conductor.CLIS:
+            args = conductor.argv(cli, "p", seat, "s", False, box)
+            self.assertFalse([a for a in args if a in ("--sandbox", "--settings", "features.network_proxy=true")], cli)
+        self.assertNotIn("domains", conductor.argv("codex", "p", seat, "", False, box)[-2])
+
+    def test_antigravity_sandbox_off(self):
+        # Row 5: the default run gives agy --sandbox and its settings; sandbox.enabled false, set for this repo, drops both.
+        for sandbox, flags in (({}, ["--sandbox", "--settings", AGY_SETTINGS]), ({"repos": {"repo": {"enabled": False}}}, [])):
+            with self.subTest(sandbox=sandbox):
+                self.setUp()
+                (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
+                    "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}}}))
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+                self.fixture(checks=ALL_PROVED)
+                path = self.tmp / "conductor.json"
+                path.write_text(json.dumps({"schema_version": 1, "clis": {"google": "antigravity"}, "sandbox": sandbox}))
+                result = self.conduct("--config", str(path))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                build = self.calls()[0]
+                self.assertEqual(build[:2], ["agy", "-p"])
+                self.assertEqual(build[11:], flags)
+
+    def test_copilot_home(self):
+        # Copilot runs in a run-scoped COPILOT_HOME that holds only the policy; listed hosts need slirp4netns.
+        (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "different_vendors": False, "seats": {
+            seat: {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high", "fallback": None}
+            for seat in ("build", "check")}}))
+        self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+        self.fixture(checks=ALL_PROVED)
+        path = self.tmp / "conductor.json"
+        path.write_text(json.dumps({"schema_version": 1, "clis": {"openai": "copilot"}}))
+        result = self.conduct("--config", str(path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (home,) = (self.tmp / "home/.cache/conductor/copilot").iterdir()
+        policy = json.loads((home / "settings.json").read_text())["sandbox"]
+        self.assertFalse(policy["allowBypass"])
+        self.assertEqual(policy["userPolicy"]["network"], {"allowOutbound": False, "allowLocalNetwork": True})
+        self.assertIn("~/.ssh", policy["userPolicy"]["filesystem"]["deniedPaths"])
+        self.assertTrue(all("--sandbox" in c for c in self.calls()))
+        path.write_text(json.dumps({"schema_version": 1, "clis": {"openai": "copilot"},
+                                    "sandbox": {"allowed_hosts": ["example.com"]}}))
+        self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
+                                           if not (Path(d) / "slirp4netns").exists())
+        self.git("reset", "-q", "--hard", self.git("log", "--format=%H", "--grep", "^spec$"))
+        calls = len(self.calls())
+        result = self.conduct("--config", str(path))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("slirp4netns", result.stderr)
+        self.assertEqual(len(self.calls()), calls)
+
+    def test_sandbox_config_refused(self):
+        # Row 7: a bad sandbox block stops before any CLI starts.
+        self.fixture(checks=ALL_PROVED)
+        for sandbox, message in (({"nets": []}, "sandbox.nets is not a sandbox key"),
+                                 ({"enabled": "yes"}, "sandbox.enabled must be true or false"),
+                                 ({"allowed_hosts": "example.com"}, "sandbox.allowed_hosts must be a list"),
+                                 ({"allow_write": ["out"]}, "neither absolute nor under ~/"),
+                                 ({"repos": {"repo": []}}, "sandbox.repos.repo must be an object"),
+                                 ({"repos": {"repo": {"enabled": 1}}}, "sandbox.repos.repo.enabled must be"),
+                                 ({"allow_write": ["~/.ssh/x"]}, "reaches a folder conductor always denies")):
+            with self.subTest(sandbox=sandbox):
+                result = self.conduct("--config", str(self.sandbox_config(**sandbox)))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_push_after_done(self):
+        # Row 6: done is told not to push; conductor pushes after the log commit, scans with gitleaks first unless a
+        # pre-push hook exists, skips a repo with no remote, and exits 1 when the scan or the push fails.
+        for case in ("origin", "hook", "no remote", "leak", "push fails"):
+            with self.subTest(case):
+                self.setUp()
+                gitleaks = self.bin / "gitleaks"
+                gitleaks.write_text(f"#!/bin/sh\necho scanned >> {self.tmp}/gitleaks.log\nexit ${{FAKE_GITLEAKS:-0}}\n")
+                gitleaks.chmod(0o755)
+                self.fixture(checks=ALL_PROVED)
+                origin = self.tmp / "origin.git"
+                subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+                if case != "no remote":
+                    self.git("remote", "add", "origin", str(origin if case != "push fails" else self.tmp / "missing"))
+                if case == "hook":
+                    hook = self.repo / ".git/hooks/pre-push"
+                    hook.write_text("#!/bin/sh\nexit 0\n")
+                    hook.chmod(0o755)
+                if case == "leak":
+                    self.env["FAKE_GITLEAKS"] = "1"
+                result = self.conduct()
+                done = self.calls()[-1]
+                self.assertIn(conductor.NO_PUSH, done[2])
+                scanned = (self.tmp / "gitleaks.log").exists()
+                self.assertEqual(scanned, case in ("origin", "leak", "push fails"))
+                self.assertEqual(result.returncode, 1 if case in ("leak", "push fails") else 0, result.stderr)
+                self.assertEqual(self.git("log", "-1", "--format=%s"), f"conductor {SLUG}: log")
+                branch = self.git("branch", "--show-current")
+                pushed = subprocess.run(["git", "-C", str(origin), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
+                                        capture_output=True, text=True).stdout.strip()
+                self.assertEqual(pushed, self.git("rev-parse", "HEAD") if case in ("origin", "hook") else "")
 
 
 if __name__ == "__main__":

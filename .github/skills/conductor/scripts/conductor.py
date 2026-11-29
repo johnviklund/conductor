@@ -9,6 +9,7 @@ GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, whic
 """
 import argparse
 import datetime as dt
+import hashlib
 import http.client
 import json
 import os
@@ -46,6 +47,16 @@ NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/re
 CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", network={{enabled=true}}, filesystem={{'
                  '"~/.ssh"="deny"{gh}{dirs}}}}}')
 CODEX_MIN = (0, 169)
+# The sandbox, measured 2026-11-29 on claude 2.1.332, codex 0.172, copilot 1.0.117 and agy 1.5.20. Codex's
+# :workspace lets commands write anywhere in /tmp, so /tmp is read-only and each Codex step gets its own TMPDIR.
+# Codex enforces its domain list only with the network_proxy feature on; with no allow entry it blocks every host.
+SANDBOX_LISTS = ("allowed_hosts", "allow_write", "deny_read", "allow_unix_sockets")
+CODEX_NET = 'network={{enabled=true, allow_local_binding=true, domains={{{hosts}}}, unix_sockets={{{sockets}}}}}'
+# Linux bwrap leaves mask files in the repo while a sandboxed Claude command runs, so git add -A exits 128.
+CLAUDE_STAGE = "\n\nYou run in Claude Code's sandbox: stage files by name, never with git add -A or git add ."
+LOCAL_APP = ("\n\nYou run in a sandbox where a local server answers only the command that started it: start and "
+             "drive any local app in one command.")
+NO_PUSH = "\n\nDo not push the branch: conductor pushes it outside the sandbox once done has finished."
 # Copilot CLI names Anthropic models with a dot, claude-opus-5.5, where jflow's seats use claude-opus-5-5.
 COPILOT_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d+)$")
 # What Copilot CLI 1.0.114 prints first, exit 1, when --reasoning-effort reaches a model without it (auto included).
@@ -92,11 +103,16 @@ def load_config(explicit):
             data = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise Stop(1, f"{path}: cannot read valid config JSON")
-        if (not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("clis", {}), dict)
-                or not isinstance(data.get("jev", {}), dict)):
-            raise Stop(1, f"{path}: needs schema_version 1, an object of clis and, if given, an object jev")
-        config["clis"].update(data.get("clis", {}))
-        config["jev"].update(data.get("jev", {}))
+        if (not isinstance(data, dict) or data.get("schema_version") != 1
+                or not all(isinstance(data.get(k, {}), dict) for k in ("clis", "jev", "sandbox"))):
+            raise Stop(1, f"{path}: needs schema_version 1, an object of clis and, if given, objects jev and sandbox")
+        for key in ("clis", "jev", "sandbox"):
+            config[key].update(data.get(key, {}))
+    check_sandbox(config["sandbox"], "sandbox")
+    for name, entry in config["sandbox"]["repos"].items():
+        if not isinstance(entry, dict) or "repos" in entry:
+            raise Stop(1, f"sandbox.repos.{name} must be an object of the sandbox keys other than repos")
+        check_sandbox(entry, f"sandbox.repos.{name}", partial=True)
     bad = sorted(v for v in config["clis"].values() if v not in CLIS)
     if bad:
         raise Stop(1, f"unknown CLI {bad[0]}; use one of {', '.join(CLIS)}")
@@ -107,6 +123,38 @@ def load_config(explicit):
             or isinstance(act, bool) or not isinstance(act, (int, float)) or not 0 <= act <= 1):
         raise Stop(1, "jev config needs exactly enabled (true or false), model (a name) and act_above (0 to 1)")
     return config
+
+
+def check_sandbox(box, where, partial=False):
+    """Stop on an unknown key or a bad type; paths must be absolute or start with ~/."""
+    for key in set(box) - set(SANDBOX_LISTS) - {"enabled", "repos"}:
+        raise Stop(1, f"{where}.{key} is not a sandbox key; use enabled, {', '.join(SANDBOX_LISTS)} or repos")
+    if not partial and set(box) != {"enabled", "repos", *SANDBOX_LISTS} or not isinstance(box.get("repos", {}), dict):
+        raise Stop(1, f"{where} needs enabled, {', '.join(SANDBOX_LISTS)} and an object repos")
+    if not isinstance(box.get("enabled", True), bool):
+        raise Stop(1, f"{where}.enabled must be true or false")
+    for key in SANDBOX_LISTS:
+        items = box.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items):
+            raise Stop(1, f"{where}.{key} must be a list of non-empty strings")
+        if key != "allowed_hosts" and any(not i.startswith(("/", "~/")) for i in items):
+            raise Stop(1, f"{where}.{key} holds a path that is neither absolute nor under ~/")
+
+
+def sandbox_policy(config, repo, git_dirs, gh):
+    """The run's sandbox: the global lists plus the repo's entry, keyed by its folder name or resolved path."""
+    box, repo = config["sandbox"], Path(repo).resolve()
+    entries = [box] + [e for k, e in box["repos"].items() if k == repo.name or Path(k).expanduser().resolve() == repo]
+    lists = {k: list(dict.fromkeys(i for e in entries for i in e.get(k, []))) for k in SANDBOX_LISTS}
+    deny = ["~/.ssh"] + ([] if gh else ["~/.config/gh"])
+    locked = [i for i in lists["allow_write"] if any(Path(i).expanduser().is_relative_to(Path(d).expanduser())
+                                                      for d in deny)]
+    if locked:
+        raise Stop(1, f"sandbox allow_write {locked[0]} reaches a folder conductor always denies")
+    return {"enabled": next((e["enabled"] for e in reversed(entries) if "enabled" in e)), "gh": gh,
+            "hosts": lists["allowed_hosts"] + ["github.com", "api.github.com"] * gh,
+            "write": git_dirs + lists["allow_write"], "deny": deny + lists["deny_read"],
+            "sockets": lists["allow_unix_sockets"], "git_dirs": git_dirs}
 
 
 def toml_string(text):
@@ -130,24 +178,57 @@ def github_mode(target, repo):
     return mode == "github"
 
 
-def argv(cli, prompt, seat, session_id, resume, git_dirs, gh=False):
-    model, effort = seat["model"], seat["effort"]
+def argv(cli, prompt, seat, session_id, resume, box):
+    """The CLI's command line; box is sandbox_policy's result. With the sandbox on, a Codex step also needs its own
+    TMPDIR in box["write"], and a Copilot step copilot_home() as COPILOT_HOME."""
+    model, effort, on = seat["model"], seat["effort"], box["enabled"]
     if cli == "claude":
+        sandbox = {"sandbox": {
+            "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True,
+            "filesystem": {"allowWrite": box["write"], "denyRead": box["deny"]},
+            "network": {"allowedDomains": box["hosts"], "strictAllowlist": True, "allowLocalBinding": True,
+                        "allowUnixSockets": box["sockets"]}},
+            # The Read tool runs outside the OS sandbox, so the same folders are denied as permission rules too.
+            "permissions": {"deny": [f"Read({'//' + d[1:] if d.startswith('/') else d}/**)" for d in box["deny"]]}}
         return ["claude", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
-                "--permission-mode", "auto", "--resume" if resume else "--session-id", session_id]
+                "--permission-mode", "auto", *(["--settings", json.dumps(sandbox)] if on else []),
+                "--resume" if resume else "--session-id", session_id]
     if cli == "antigravity":
         # --mode auto, the flag the spec agreed: an account without it gets agy's default mode, in which a
-        # headless step still edits and commits (measured 2026-11-25 on 1.5.17).
+        # headless step still edits and commits (measured 2026-11-25 on 1.5.17). agy has no host allowlist.
+        sandbox = ["--sandbox", "--settings", json.dumps({"enableTerminalSandbox": True, "allowNonWorkspaceAccess": False})]
         return ["agy", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
-                "--mode", "auto", *(["--conversation", session_id] if resume else [])]
+                "--mode", "auto", *(sandbox if on else []), *(["--conversation", session_id] if resume else [])]
     if cli == "copilot":
         effort_flag = ["--reasoning-effort", effort] if effort else []
         return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
-                "--resume" if resume else "--session-id", session_id]
+                *(["--sandbox"] if on else []), "--resume" if resume else "--session-id", session_id]
+    dirs, rules = box["git_dirs"], ""
+    if on:
+        dirs = box["write"]
+        rules = "".join(f", {toml_string(d)}=\"deny\"" for d in box["deny"][1 + (not box["gh"]):])
+        rules += ', ":slash_tmp"="read", ' + CODEX_NET.format(
+            hosts=", ".join(f'{toml_string(h)}="allow"' for h in box["hosts"]),
+            sockets=", ".join(f'{toml_string(s)}="allow"' for s in box["sockets"]))
+    profile = CODEX_PROFILE.format(gh="" if box["gh"] else ', "~/.config/gh"="deny"',
+                                   dirs="".join(f", {toml_string(d)}=\"write\"" for d in dirs) + rules)
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
-            "-c", CODEX_PROFILE.format(gh="" if gh else ', "~/.config/gh"="deny"',
-                                         dirs="".join(f", {toml_string(d)}=\"write\"" for d in git_dirs))]
+            *(["-c", "features.network_proxy=true"] if on else []), "-c", profile]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
+
+
+def copilot_home(run, box):
+    """A run-scoped COPILOT_HOME, outside every folder a step may write, holding only the sandbox policy. Its
+    session state stays for the run's later resumes; the user's ~/.copilot is never read or changed."""
+    home = Path.home() / ".cache" / "conductor" / "copilot" / hashlib.sha256(str(run).encode()).hexdigest()[:16]
+    home.mkdir(parents=True, exist_ok=True)
+    net = {"allowOutbound": bool(box["hosts"]), "allowLocalNetwork": True, **({"allowedHosts": box["hosts"]}
+                                                                              if box["hosts"] else {})}
+    policy = {"enabled": True, "allowBypass": False, "addCurrentWorkingDirectory": True,
+              "userPolicy": {"filesystem": {"readwritePaths": box["write"], "deniedPaths": box["deny"]}, "network": net}}
+    # Written before every step, so a step that edited it cannot loosen the next one.
+    (home / "settings.json").write_text(json.dumps({"sandbox": policy}), encoding="utf-8")
+    return home
 
 
 def check_codex():
@@ -176,19 +257,19 @@ class Conductor:
             # Steps run in the repo, so a path relative to here must reach them absolute, or they lose its mode.
             # join, not abspath: abspath folds link/.. before the link resolves and can name another file.
             os.environ["JFLOW_CONFIG"] = os.path.join(os.getcwd(), os.environ["JFLOW_CONFIG"])
-        # The git dir and the common dir, the same folder outside a linked worktree.
         git_dir, common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir",
                                    "--git-common-dir").splitlines()
-        self.git_dirs = sorted({git_dir, common})
         self.gh = github_mode(a.slug, self.repo)
         # GitHub mode keeps no .jflow/ files on the branch: the log sits in the git dir, beside jflow's drive.py.
         self.run = (Path(git_dir) / "jflow" / (issue[1] or issue[2] if issue else a.slug) if self.gh
                     else self.repo / ".jflow" / a.slug)
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
+        # The git dir and the common dir are the same folder outside a linked worktree.
+        self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}), self.gh)
         prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
-        self.count, self.jev_approved = 0, set()
+        self.count, self.jev_approved, self.done = 0, set(), False
 
     @staticmethod
     def git(repo, *args):
@@ -232,15 +313,26 @@ class Conductor:
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
         out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
-        effort = seat["effort"]
+        effort, box, env = seat["effort"], self.box, dict(os.environ)
+        if box["enabled"] and cli == "claude":
+            prompt += CLAUDE_STAGE
+        if box["enabled"] and cli == "codex":
+            env["TMPDIR"] = str(self.logs / f"{self.count}-tmp")
+            os.mkdir(env["TMPDIR"])
+            box = dict(box, write=box["write"] + [env["TMPDIR"]])
+        if box["enabled"] and cli == "copilot":
+            if box["hosts"] and sys.platform.startswith("linux") and not shutil.which("slirp4netns"):
+                raise Stop(1, "copilot's sandbox needs slirp4netns on Linux to reach the allowed hosts "
+                              f"{', '.join(box['hosts'])}; install slirp4netns or run this seat on another CLI")
+            env["COPILOT_HOME"] = str(copilot_home(self.run, box))
         while True:
             try:
-                args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, self.git_dirs, self.gh)
+                args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, box)
                 with open(out, "w", encoding="utf-8") as f:
                     if cli == "antigravity" and resume:
                         code = run_agy_resume(args, self.repo, f)
                     else:
-                        code = subprocess.run(args, cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f,
+                        code = subprocess.run(args, cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f, env=env,
                                               stderr=subprocess.STDOUT).returncode
             except FileNotFoundError:
                 code = None
@@ -262,6 +354,8 @@ class Conductor:
 
     def step(self, n):
         prompt, before = n["command"] + (UNATTENDED if n["step"] == "done" else ""), self.tree()
+        prompt += (NO_PUSH if n["step"] == "done" and not self.gh else "") + (
+            LOCAL_APP if n["step"] == "check" and self.box["enabled"] else "")
         seat = self.jflow_json("seat", n["step"])
         prev = self.builder() if n["session"] == "builder" else None
         if prev and (prev["vendor"] != seat["vendor"] or prev["model"] != self.jflow_json("seat", "build")["model"]):
@@ -434,6 +528,7 @@ class Conductor:
                 raise Stop(1, f"no progress: {n['step']} ran and jflow next is unchanged")
             before = n
             self.step(n)
+            self.done = self.done or n["step"] == "done"
 
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
@@ -449,6 +544,40 @@ class Conductor:
         if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
             self.git(self.repo, "add", "--", path)
             self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: log", "--only", "--", path)
+        if self.done and not self.gh and stop.code != 1:
+            try:
+                self.push()
+            except Stop as failed:
+                return failed
+        return stop
+
+    def push(self):
+        """Push the branch from here, outside every sandbox, once done and the log commit are in; done itself has
+        no key in reach. gitleaks scans the unpushed commits first unless a pre-push hook does that job."""
+        remotes = self.git(self.repo, "remote").split()
+        if not remotes:
+            print("No git remote, so nothing was pushed.", flush=True)
+            return
+        branch = self.git(self.repo, "branch", "--show-current")
+        if not branch:
+            raise Stop(1, "push failed: HEAD is not on a branch")
+        remote = subprocess.run(["git", "-C", str(self.repo), "config", "--get", f"branch.{branch}.remote"],
+                                capture_output=True, text=True).stdout.strip()
+        remote = remote if remote in remotes else "origin" if "origin" in remotes else remotes[0]
+        hook = self.repo / self.git(self.repo, "rev-parse", "--git-path", "hooks/pre-push")
+        if not os.access(hook, os.X_OK):
+            try:
+                scan = subprocess.run(["gitleaks", "git", "--no-banner", "--redact", "--log-opts",
+                                       f"HEAD --not --remotes={remote}", str(self.repo)], capture_output=True, text=True)
+            except FileNotFoundError:
+                raise Stop(1, "push stopped: gitleaks is not installed and the repo has no pre-push hook")
+            if scan.returncode:
+                raise Stop(1, f"push stopped: gitleaks exit {scan.returncode}:\n{tail(scan.stdout + scan.stderr)}")
+        result = subprocess.run(["git", "-C", str(self.repo), "push", "-q", remote, f"HEAD:refs/heads/{branch}"],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise Stop(1, f"git push {remote} {branch} failed, exit {result.returncode}:\n{tail(result.stderr)}")
+        print(f"Pushed {branch} to {remote}.", flush=True)
 
 
 def run_agy_resume(args, repo, f):
@@ -504,7 +633,7 @@ def main(argv_=None):
         result = stop
     except KeyboardInterrupt:
         result = Stop(130, "interrupted")
-    c.close(result)
+    result = c.close(result)
     print(result.reason, file=sys.stderr if result.code == 1 else sys.stdout)
     return result.code
 
