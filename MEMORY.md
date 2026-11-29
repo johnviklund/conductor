@@ -1,1 +1,2 @@
 - [masked-guards-survive-mutation](memory/masked-guards-survive-mutation.md) — a broad `except` and a guard mask each other; mutate each by name · occurrences 1 · 2026-10-31
+- [absolutize-relative-path-env-before-child-cwd](memory/absolutize-relative-path-env-before-child-cwd.md) — Prefix relative config paths with the caller's working directory and preserve path components for filesystem resolution. · occurrences 1 · 2026-11-29
