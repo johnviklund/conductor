@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-29 · #4 sandboxed-runs · every conductor step runs in its CLI's own sandbox, and conductor pushes after done · claude-opus-5-5
+- By default, Claude, Codex, Copilot and agy steps run in their CLI's own sandbox: writes stay in the repo and git folders, `~/.ssh` is hidden (and `~/.config/gh` outside GitHub mode), and only hosts in the new `sandbox` config block are reachable. Outside GitHub mode, conductor pushes after done from outside the sandbox, with a `gitleaks` scan first when there is no pre-push hook.
+- Commits: 012e393, f2367e6, 8a8e839, eb1df47, 53fc6ba, bfec988
+- jflow: 6 sessions · 2 fix rounds · 8 rows · 0 accepted · check 3 defects · net code +126 · tests +163 · docs +54
+
 ## 2026-11-27 · #7 conductor-answer-non-wait-point · conductor sends --answer to the builder at non-wait-point human stops · claude-opus-5-5
 - At a `role: human` stop with no `wait_point`, such as `[edge]`-only defects or the check cap, conductor exits 2 with a rerun-with-`--answer TEXT` hint; on rerun it logs an `answer` event and sends jflow's question and the reply to the builder session as an `accept` step, resumed or taken over, then carries on. The reply counts once, Jev stays out, and a blank or unneeded `--answer` exits 1 before any session.
 - Commits: 75a3111
