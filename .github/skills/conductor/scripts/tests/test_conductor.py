@@ -11,6 +11,11 @@ import tempfile
 import threading
 import unittest
 
+try:
+    import tomllib
+except ImportError:  # Python before 3.11
+    tomllib = None
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import conductor  # noqa: E402
@@ -903,6 +908,10 @@ class ConductorTests(unittest.TestCase):
                 codex = conductor.argv("codex", "p", seat, "", False, box)
                 self.assertIn("features.network_proxy=true", codex)
                 profile = codex[-2]
+                if tomllib:  # Codex refuses a network table inside filesystem, as the first build had it
+                    parsed = tomllib.loads(profile)["permissions"]["conductor"]
+                    self.assertEqual(set(parsed), {"extends", "network", "filesystem"})
+                    self.assertEqual(parsed["network"]["domains"], {h: "allow" for h in hosts})
                 for rule in ('"/srv/out"="write"', '"~/.aws"="deny"', '":slash_tmp"="read"', "allow_local_binding=true",
                              *(f'"{h}"="allow"' for h in hosts)):
                     self.assertIn(rule, profile)

@@ -44,7 +44,7 @@ NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/re
 # read-only, a linked worktree's folder under the main .git included, and lets commands read ~/.ssh and ~/.config/gh.
 # dirs reopens the git folders by absolute path. Only 0.169 was measured, so conductor refuses older versions.
 # GitHub mode posts the run through gh, so there ~/.config/gh stays readable.
-CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", network={{enabled=true}}, filesystem={{'
+CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", {net}, filesystem={{'
                  '"~/.ssh"="deny"{gh}{dirs}}}}}')
 CODEX_MIN = (0, 169)
 # The sandbox, measured 2026-11-29 on claude 2.1.332, codex 0.172, copilot 1.0.117 and agy 1.5.20. Codex's
@@ -203,14 +203,13 @@ def argv(cli, prompt, seat, session_id, resume, box):
         effort_flag = ["--reasoning-effort", effort] if effort else []
         return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
                 *(["--sandbox"] if on else []), "--resume" if resume else "--session-id", session_id]
-    dirs, rules = box["git_dirs"], ""
+    dirs, rules, net = box["git_dirs"], "", "network={enabled=true}"
     if on:
         dirs = box["write"]
-        rules = "".join(f", {toml_string(d)}=\"deny\"" for d in box["deny"][1 + (not box["gh"]):])
-        rules += ', ":slash_tmp"="read", ' + CODEX_NET.format(
-            hosts=", ".join(f'{toml_string(h)}="allow"' for h in box["hosts"]),
-            sockets=", ".join(f'{toml_string(s)}="allow"' for s in box["sockets"]))
-    profile = CODEX_PROFILE.format(gh="" if box["gh"] else ', "~/.config/gh"="deny"',
+        rules = "".join(f", {toml_string(d)}=\"deny\"" for d in box["deny"][1 + (not box["gh"]):]) + ', ":slash_tmp"="read"'
+        net = CODEX_NET.format(hosts=", ".join(f'{toml_string(h)}="allow"' for h in box["hosts"]),
+                               sockets=", ".join(f'{toml_string(s)}="allow"' for s in box["sockets"]))
+    profile = CODEX_PROFILE.format(net=net, gh="" if box["gh"] else ', "~/.config/gh"="deny"',
                                    dirs="".join(f", {toml_string(d)}=\"write\"" for d in dirs) + rules)
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
             *(["-c", "features.network_proxy=true"] if on else []), "-c", profile]
