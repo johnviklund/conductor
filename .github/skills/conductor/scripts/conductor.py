@@ -155,7 +155,7 @@ def sandbox_policy(config, repo, git_dirs, gh):
     return {"enabled": next((e["enabled"] for e in reversed(entries) if "enabled" in e)), "gh": gh,
             "hosts": once(lists["allowed_hosts"] + ["github.com", "api.github.com"] * gh),
             "write": once(git_dirs + lists["allow_write"]), "deny": once(deny + lists["deny_read"]),
-            "sockets": lists["allow_unix_sockets"], "git_dirs": git_dirs}
+            "sockets": once(lists["allow_unix_sockets"]), "git_dirs": git_dirs}
 
 
 def toml_string(text):
@@ -544,7 +544,9 @@ class Conductor:
         if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
             self.git(self.repo, "add", "--", path)
             self.git(self.repo, "commit", "-q", "-m", f"conductor {self.slug}: log", "--only", "--", path)
-        if self.done and not self.gh and stop.code in (0, 2):
+        # Exit 0 means the run is finished, so a push that failed last time is tried again; exit 2 pushes only
+        # when done ran in this invocation, as before its wait point.
+        if not self.gh and (stop.code == 0 or stop.code == 2 and self.done):
             try:
                 self.push()
             except Stop as failed:

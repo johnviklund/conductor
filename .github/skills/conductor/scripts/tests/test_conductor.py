@@ -888,8 +888,8 @@ class ConductorTests(unittest.TestCase):
         # Rows 2, 3 and 8 without the live CLIs: hosts, a per-repo write path and GitHub mode reach every CLI.
         seat = {"model": "m", "effort": "high"}
         config = conductor.load_config(str(self.sandbox_config(
-            allowed_hosts=["example.com", "github.com"], deny_read=["~/.ssh"],
-            repos={"repo": {"allow_write": ["/srv/out"], "deny_read": ["~/.aws"]},
+            allowed_hosts=["example.com", "github.com"], deny_read=["~/.ssh"], allow_unix_sockets=["/tmp/a.sock"],
+            repos={"repo": {"allow_write": ["/srv/out"], "deny_read": ["~/.aws"], "allow_unix_sockets": ["/tmp/a.sock"]},
                                                   "other": {"allow_write": ["/srv/no"]}})))
         for gh in (False, True):
             with self.subTest(gh=gh):
@@ -913,6 +913,7 @@ class ConductorTests(unittest.TestCase):
                     parsed = tomllib.loads(profile)["permissions"]["conductor"]
                     self.assertEqual(set(parsed), {"extends", "network", "filesystem"})
                     self.assertEqual(parsed["network"]["domains"], {h: "allow" for h in hosts})
+                    self.assertEqual(parsed["network"]["unix_sockets"], {"/tmp/a.sock": "allow"})  # check-1 defect 1
                 for rule in ('"/srv/out"="write"', '"~/.aws"="deny"', '":slash_tmp"="read"', "allow_local_binding=true",
                              *(f'"{h}"="allow"' for h in hosts)):
                     self.assertIn(rule, profile)
@@ -1019,6 +1020,15 @@ class ConductorTests(unittest.TestCase):
                 pushed = subprocess.run(["git", "-C", str(origin), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                         capture_output=True, text=True).stdout.strip()
                 self.assertEqual(pushed, self.git("rev-parse", "HEAD") if case in ("origin", "hook") else "")
+                if case == "push fails":
+                    # Check-1 defect 2: once the remote is fixed, a rerun of the finished run pushes it.
+                    self.git("remote", "set-url", "origin", str(origin))
+                    calls = len(self.calls())
+                    result = self.conduct()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(self.calls()), calls)
+                    self.assertEqual(self.git("-C", str(origin), "rev-parse", f"refs/heads/{branch}"),
+                                     self.git("rev-parse", "HEAD"))
 
 
 if __name__ == "__main__":
