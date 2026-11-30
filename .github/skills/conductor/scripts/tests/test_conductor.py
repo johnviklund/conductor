@@ -5,11 +5,14 @@ import pty
 import re
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import unittest.mock
 
 try:
     import tomllib
@@ -728,10 +731,18 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("0.169", self.lines("stop")[-1]["reason"])
 
     def gh_fixture(self, target="#3", private=True, constraints="", **scenario):
-        """A GitHub-mode run on issue 3: its spec is a comment, and nothing of the run is on the branch."""
+        """A GitHub-mode run on issue 3: its spec is a comment, and nothing of the run is on the branch. sync pushes to
+        a bare origin after a fake gitleaks, which exits $FAKE_GITLEAKS; GH_LOG records every gh call."""
         (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, target=target)))
+        gitleaks = self.bin / "gitleaks"
+        gitleaks.write_text("#!/bin/sh\nexit ${FAKE_GITLEAKS:-0}\n")
+        gitleaks.chmod(0o755)
+        self.env["GH_LOG"] = str(self.tmp / "gh.jsonl")
+        self.origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True)
         self.repo.mkdir()
         self.git("init", "-q")
+        self.git("remote", "add", "origin", str(self.origin))
         (self.repo / "README.md").write_text("demo\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "init")
@@ -746,11 +757,31 @@ class ConductorTests(unittest.TestCase):
         comments = json.loads((self.tmp / "gh.json").read_text())["comments"].get("7", [])
         return [c["body"].split("\n", 1)[1] for c in comments if c["body"].startswith("<!-- jflow:notes")]
 
+    def gh_calls(self):
+        path = self.tmp / "gh.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def steps_seen(self):
+        path = self.tmp / "env.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def pushed(self):
+        return subprocess.run(["git", "-C", str(self.origin), "rev-parse", "--verify", "-q", "refs/heads/jflow/3"],
+                              capture_output=True, text=True).stdout.strip()
+
     def assert_gh_clean(self, log):
-        """GitHub mode leaves no .jflow/, no log commit and a clean tree; returns conductor's log lines."""
+        """GitHub mode leaves no .jflow/, no log commit and a clean tree; every step ran local-only on a staged
+        snapshot and called gh zero times, and sync sent the whole outbox and pushed HEAD. Returns the log lines."""
         self.assertFalse((self.repo / ".jflow").exists())
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("log", "--format=%s", "--grep", "^conductor"), "")
+        seen = self.steps_seen()
+        self.assertTrue(seen)
+        self.assertEqual([(s["local"], s["snapshot"]) for s in seen], [("1", True)] * len(seen))
+        self.assertEqual([c for c in self.gh_calls() if c[1]], [])
+        outbox = log.parent / "outbox.jsonl"
+        self.assertEqual(outbox.read_text().strip() if outbox.exists() else "", "")
+        self.assertEqual(self.pushed(), self.git("rev-parse", "HEAD"))
         return self.lines(path=log)
 
     def test_github_gate_and_approval(self):
@@ -776,11 +807,10 @@ class ConductorTests(unittest.TestCase):
                 self.assertRegex(yes[0], r'^Yes: gate · "(yes|y)" · \d{4}-\d\d-\d\d\n$')
                 calls = self.calls()
                 self.assertEqual([c[0] for c in calls], ["claude", "codex", "claude", "codex", "claude"])
-                # Codex reads ~/.config/gh in GitHub mode and still cannot read ~/.ssh.
+                # GitHub mode denies Codex ~/.config/gh as well as ~/.ssh.
                 for call in (c for c in calls if c[0] == "codex"):
                     profile = next(a for a in call if a.startswith("permissions.conductor="))
-                    self.assertIn('"~/.ssh"="deny"', profile)
-                    self.assertNotIn("~/.config/gh", profile)
+                    self.assertIn('"~/.ssh"="deny", "~/.config/gh"="deny"', profile)
                 lines = self.assert_gh_clean(log)
                 self.assertEqual([l["point"] for l in lines if l["event"] == "answer"], ["gate"])
                 self.assertEqual([l["exit"] for l in lines if l["event"] == "stop"], [2, 2, 2, 0])
@@ -880,7 +910,108 @@ class ConductorTests(unittest.TestCase):
         result = self.conduct(target="#3")
         self.assertEqual(result.returncode, 1)
         self.assertIn("boom", result.stderr)
-        self.assertEqual(self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")[-1]["event"], "stop")
+        self.assertFalse((self.repo / ".jflow").exists())
+        self.assertEqual(self.pushed(), "")
+        self.assertEqual(self.lines(path=self.repo / ".git/jflow/3/conductor.jsonl")[-1]["event"], "stop")
+
+    def test_github_stage_and_sync(self):
+        """#16 row 3: every step, a resumed agy fix included, runs with JFLOW_GH_LOCAL=1 on a staged snapshot, sandbox on
+        or off; sync after each opens, edits and readies the PR, posts the comments and pushes jflow/3. A public repo
+        that asks before public writes stops at the first sync, because conductor never passes --confirmed."""
+        for case in ("sandbox on", "sandbox off", "confirm public writes"):
+            with self.subTest(case):
+                self.setUp()
+                (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
+                    "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}}}))
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+                self.gh_fixture(private=case != "confirm public writes",
+                                checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+                if case == "confirm public writes":
+                    self.git("config", "jflow.confirmPublicWrites", "true")
+                config = self.tmp / "conductor.json"
+                config.write_text(json.dumps({"schema_version": 1, "clis": {"google": "antigravity"},
+                                              "sandbox": {"enabled": case != "sandbox off"}}))
+                log = self.repo / ".git/jflow/3/conductor.jsonl"
+                result = self.conduct("--config", str(config), target="#3")
+                state = json.loads((self.tmp / "gh.json").read_text())
+                if case == "confirm public writes":
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("jflow.py sync failed: o/r is public", result.stderr)
+                    self.assertIn(f"2 queued writes remain in {log.parent / 'outbox.jsonl'}", result.stderr)
+                    self.assertFalse(any("--confirmed" in c for c in self.calls()))
+                    self.assertEqual((state["pulls"], self.pushed()), ([], ""))
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([(c[0], "--conversation" in c) for c in self.calls()],
+                                 [("agy", False), ("codex", False), ("agy", True), ("codex", False), ("agy", True)])
+                self.assertEqual([s["step"] for s in self.steps_seen()], ["build", "check", "fix", "check", "done"])
+                self.assertEqual(any("--sandbox" in c for c in self.calls()), case == "sandbox on")
+                self.assertEqual(state["pulls"], [{"title": "demo", "head": "jflow/3", "base": None, "draft": False,
+                                                   "body": "What changed\n", "number": 7}])
+                kinds = [re.match(r"<!-- jflow:(\w+)", c["body"])[1] for c in state["comments"]["7"]]
+                self.assertEqual(kinds.count("receipt"), 2)
+                self.assertIn("record", kinds)
+                lines = self.assert_gh_clean(log)
+                self.assertEqual([l["exit"] for l in lines if l["event"] == "end"], [0] * 5)
+
+    def test_github_sync_failure_recovers(self):
+        """#16 row 4: a failed sync after build exits 1 with the queued count and keeps the outbox; once the cause is
+        fixed, the rerun sends it before next and runs no second build."""
+        self.gh_fixture(checks=ALL_PROVED)
+        self.env["FAKE_GITLEAKS"] = "1"
+        log = self.repo / ".git/jflow/3/conductor.jsonl"
+        outbox = log.parent / "outbox.jsonl"
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("jflow.py sync failed: gitleaks flagged unpushed commits", result.stderr)
+        self.assertIn(f"2 queued writes remain in {outbox}", result.stderr)
+        self.assertEqual(len(outbox.read_text().splitlines()), 2)
+        self.assertEqual(self.pushed(), "")
+        self.env["FAKE_GITLEAKS"] = "0"
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Syncing the 2 queued writes", result.stdout)
+        self.assertEqual([s["step"] for s in self.steps_seen()], ["build", "check", "done"])
+        self.assertEqual([l["exit"] for l in self.assert_gh_clean(log) if l["event"] == "stop"], [1, 0])
+
+    def test_github_failed_step_keeps_outbox(self):
+        """#16 row 5: a step that queues a write and exits 3 is never synced: exit 1 naming the outbox, now and on a
+        rerun, with no GitHub write and no push."""
+        self.gh_fixture(checks=ALL_PROVED, queue_fail=["build"])
+        outbox = self.repo / ".git/jflow/3/outbox.jsonl"
+        for run in ("first", "rerun"):
+            with self.subTest(run):
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(str(outbox), result.stderr)
+                self.assertEqual(len(outbox.read_text().splitlines()), 2)
+                self.assertEqual(len(self.calls()), 1)
+                self.assertEqual([c for c, _ in self.gh_calls() if "-X" in c or c[0] == "pr"], [])
+                self.assertEqual(self.pushed(), "")
+
+    def test_github_interrupted_step_keeps_outbox(self):
+        """Check-1 defect 1: Ctrl-C in a check that queued a note leaves its start with no end. The build before it
+        exited 0, yet the rerun must not send the check's writes."""
+        self.gh_fixture(checks=ALL_PROVED, queue_hang=["check"])
+        outbox = self.repo / ".git/jflow/3/outbox.jsonl"
+        command = [sys.executable, str(HERE.parent / "conductor.py"), "#3", "--repo", str(self.repo)]
+        proc = subprocess.Popen(command, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        for _ in range(600):
+            if len(self.steps_seen()) == 2 and outbox.read_text().strip():  # check has queued its note
+                break
+            time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 130)
+        notes = len(self.notes_posted())
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"a failed step left queued GitHub writes in {outbox}", result.stderr)
+        self.assertTrue(outbox.read_text().strip())
+        self.assertEqual(len(self.notes_posted()), notes)
+        self.assertEqual([s["step"] for s in self.steps_seen()], ["build", "check"])
 
     def sandbox_config(self, **sandbox):
         path = self.tmp / "conductor.json"
@@ -888,47 +1019,75 @@ class ConductorTests(unittest.TestCase):
         return path
 
     def test_sandbox_argv(self):
-        # Rows 2, 3 and 8 without the live CLIs: hosts, a per-repo write path and GitHub mode reach every CLI.
+        # Hosts, a per-repo write path and the locked deny list reach every CLI, the same in both modes.
         seat = {"model": "m", "effort": "high"}
         config = conductor.load_config(str(self.sandbox_config(
             allowed_hosts=["example.com", "github.com"], deny_read=["~/.ssh"], allow_unix_sockets=["/tmp/a.sock"],
             repos={"repo": {"allow_write": ["/srv/out"], "deny_read": ["~/.aws"], "allow_unix_sockets": ["/tmp/a.sock"]},
                                                   "other": {"allow_write": ["/srv/no"]}})))
-        for gh in (False, True):
-            with self.subTest(gh=gh):
-                box = conductor.sandbox_policy(config, self.tmp / "repo", ["/r/.git"], gh)
-                hosts = ["example.com", "github.com"] + ["api.github.com"] * gh
-                self.assertEqual(box["hosts"], hosts)
-                self.assertEqual(box["write"], ["/r/.git", "/srv/out"])
-                claude = conductor.argv("claude", "p", seat, "s", False, box)
-                settings = json.loads(claude[claude.index("--settings") + 1])
-                self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], hosts)
-                self.assertTrue(settings["sandbox"]["network"]["strictAllowlist"])
-                self.assertFalse(settings["sandbox"]["allowUnsandboxedCommands"])
-                self.assertEqual(settings["sandbox"]["filesystem"]["allowWrite"], ["/r/.git", "/srv/out"])
-                denied = ["~/.ssh"] + ["~/.config/gh"] * (not gh) + ["~/.aws"]
-                self.assertEqual(settings["sandbox"]["filesystem"]["denyRead"], denied)
-                self.assertEqual(settings["permissions"]["deny"], [f"Read({d}/**)" for d in denied])
-                codex = conductor.argv("codex", "p", seat, "", False, box)
-                self.assertIn("features.network_proxy=true", codex)
-                profile = codex[-2]
-                if tomllib:  # Codex refuses a network table inside filesystem, as the first build had it
-                    parsed = tomllib.loads(profile)["permissions"]["conductor"]
-                    self.assertEqual(set(parsed), {"extends", "network", "filesystem"})
-                    self.assertEqual(parsed["network"]["domains"], {h: "allow" for h in hosts})
-                    self.assertEqual(parsed["network"]["unix_sockets"], {"/tmp/a.sock": "allow"})  # check-1 defect 1
-                for rule in ('"/srv/out"="write"', '"~/.aws"="deny"', '":slash_tmp"="read"', "allow_local_binding=true",
-                             *(f'"{h}"="allow"' for h in hosts)):
-                    self.assertIn(rule, profile)
-                self.assertEqual('"~/.config/gh"="deny"' in profile, not gh)
-                self.assertIn("--sandbox", conductor.argv("copilot", "p", seat, "s", False, box))
-        # Off: no sandbox flags, and Codex keeps its baseline profile.
-        box = conductor.sandbox_policy(conductor.load_config(str(self.sandbox_config(enabled=False))),
-                                       self.tmp / "repo", ["/r/.git"], False)
-        for cli in conductor.CLIS:
-            args = conductor.argv(cli, "p", seat, "s", False, box)
-            self.assertFalse([a for a in args if a in ("--sandbox", "--settings", "features.network_proxy=true")], cli)
-        self.assertNotIn("domains", conductor.argv("codex", "p", seat, "", False, box)[-2])
+        box = conductor.sandbox_policy(config, self.tmp / "repo", ["/r/.git"])
+        hosts = ["example.com", "github.com"]  # github.com only because the config lists it
+        self.assertEqual(box["hosts"], hosts)
+        self.assertEqual(box["write"], ["/r/.git", "/srv/out"])
+        claude = conductor.argv("claude", "p", seat, "s", False, box)
+        settings = json.loads(claude[claude.index("--settings") + 1])
+        self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], hosts)
+        self.assertTrue(settings["sandbox"]["network"]["strictAllowlist"])
+        self.assertFalse(settings["sandbox"]["allowUnsandboxedCommands"])
+        self.assertEqual(settings["sandbox"]["filesystem"]["allowWrite"], ["/r/.git", "/srv/out"])
+        denied = ["~/.ssh", "~/.config/gh", "~/.aws"]
+        self.assertEqual(settings["sandbox"]["filesystem"]["denyRead"], denied)
+        self.assertEqual(settings["permissions"]["deny"], [f"Read({d}/**)" for d in denied])
+        codex = conductor.argv("codex", "p", seat, "", False, box)
+        self.assertIn("features.network_proxy=true", codex)
+        profile = codex[-2]
+        if tomllib:  # Codex refuses a network table inside filesystem, as the first build had it
+            parsed = tomllib.loads(profile)["permissions"]["conductor"]
+            self.assertEqual(set(parsed), {"extends", "network", "filesystem"})
+            self.assertEqual(parsed["network"]["domains"], {h: "allow" for h in hosts})
+            self.assertEqual(parsed["network"]["unix_sockets"], {"/tmp/a.sock": "allow"})  # check-1 defect 1
+            self.assertEqual([k for k, v in parsed["filesystem"].items() if v == "deny"], denied)
+        for rule in ('"/srv/out"="write"', '"~/.aws"="deny"', '":slash_tmp"="read"', "allow_local_binding=true",
+                     *(f'"{h}"="allow"' for h in hosts)):
+            self.assertIn(rule, profile)
+        self.assertIn("--sandbox", conductor.argv("copilot", "p", seat, "s", False, box))
+
+    def test_github_hosts_and_keys(self):
+        """#16 row 2: no GitHub host unless listed, ~/.ssh and ~/.config/gh denied on Claude, Codex on and off and
+        Copilot, and allow_write under ~/.config/gh refused."""
+        seat = {"model": "m", "effort": "high"}
+        home = self.tmp / "home"
+        for sandbox in ({}, {"allowed_hosts": ["example.com"]}, {"enabled": False}):
+            with self.subTest(sandbox=sandbox):
+                box = conductor.sandbox_policy(conductor.load_config(str(self.sandbox_config(**sandbox))),
+                                               self.tmp / "repo", ["/r/.git"])
+                self.assertEqual(box["hosts"], sandbox.get("allowed_hosts", []))
+                self.assertEqual(box["deny"], ["~/.ssh", "~/.config/gh"])
+                profile = conductor.argv("codex", "p", seat, "", False, box)[-2]
+                self.assertIn('"~/.ssh"="deny", "~/.config/gh"="deny"', profile)
+                self.assertNotIn("github.com", profile)
+                if box["enabled"]:
+                    claude = conductor.argv("claude", "p", seat, "s", False, box)
+                    settings = json.loads(claude[claude.index("--settings") + 1])
+                    self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], box["hosts"])
+                    self.assertEqual(settings["sandbox"]["filesystem"]["denyRead"], box["deny"])
+                    self.assertEqual(settings["permissions"]["deny"], ["Read(~/.ssh/**)", "Read(~/.config/gh/**)"])
+                    with unittest.mock.patch.dict(os.environ, HOME=str(home)):
+                        policy = json.loads((conductor.copilot_home(self.tmp / str(len(sandbox)), box)
+                                             / "settings.json").read_text())["sandbox"]["userPolicy"]
+                    self.assertEqual(policy["filesystem"]["deniedPaths"], box["deny"])
+                    self.assertEqual(policy["network"]["allowOutbound"], bool(box["hosts"]))
+                    self.assertEqual(policy["network"].get("allowedHosts"), box["hosts"] or None)
+                else:  # Off: no sandbox flags, and Codex keeps its baseline profile with both folders denied.
+                    for cli in conductor.CLIS:
+                        args = conductor.argv(cli, "p", seat, "s", False, box)
+                        self.assertFalse([a for a in args if a in ("--sandbox", "--settings", "features.network_proxy=true")], cli)
+                    self.assertNotIn("domains", profile)
+        with self.assertRaises(conductor.Stop) as refused:
+            conductor.sandbox_policy(conductor.load_config(str(self.sandbox_config(allow_write=["~/.config/gh/x"]))),
+                                     self.tmp / "repo", ["/r/.git"])
+        self.assertEqual(refused.exception.code, 1)
+        self.assertIn("~/.config/gh/x reaches a folder conductor always denies", refused.exception.reason)
 
     def test_antigravity_sandbox_off(self):
         # Row 5: the default run gives agy --sandbox and its settings; sandbox.enabled false, set for this repo, drops both.

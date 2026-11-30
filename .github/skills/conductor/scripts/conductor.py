@@ -43,9 +43,10 @@ NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/re
 # Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps the repo's git folders
 # read-only, a linked worktree's folder under the main .git included, and lets commands read ~/.ssh and ~/.config/gh.
 # dirs reopens the git folders by absolute path. Only 0.169 was measured, so conductor refuses older versions.
-# GitHub mode posts the run through gh, so there ~/.config/gh stays readable.
 CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", {net}, filesystem={{'
-                 '"~/.ssh"="deny"{gh}{dirs}}}}}')
+                 '"~/.ssh"="deny", "~/.config/gh"="deny"{dirs}}}}}')
+# Every step is denied these, in both modes: GitHub mode's steps queue their GitHub writes and conductor sends them.
+LOCKED = ["~/.ssh", "~/.config/gh"]
 CODEX_MIN = (0, 169)
 # The sandbox, measured 2026-11-29 on claude 2.1.332, codex 0.172, copilot 1.0.117 and agy 1.5.20. Codex's
 # :workspace lets commands write anywhere in /tmp, so /tmp is read-only and each Codex step gets its own TMPDIR.
@@ -57,6 +58,10 @@ CLAUDE_STAGE = "\n\nYou run in Claude Code's sandbox: stage files by name, never
 LOCAL_APP = ("\n\nYou run in a sandbox where a local server answers only the command that started it: start and "
              "drive any local app in one command.")
 NO_PUSH = "\n\nDo not push the branch: conductor pushes it outside the sandbox once done has finished."
+# GitHub mode: jflow.py queues every GitHub write under JFLOW_GH_LOCAL=1, and conductor syncs them after the step.
+GH_LOCAL = ("\n\nYou have no GitHub access: use jflow.py for every GitHub write, never gh or git push. It queues them, "
+            "and conductor sends them once this step exits 0.")
+KEPT = "conductor never sends a failed step's writes. Read them, then delete the file or rerun that step by hand."
 # Copilot CLI names Anthropic models with a dot, claude-opus-5.5, where jflow's seats use claude-opus-5-5.
 COPILOT_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)-(\d+)$")
 # What Copilot CLI 1.0.114 prints, exit 1, when --reasoning-effort reaches a model without it (auto included). In the
@@ -142,20 +147,19 @@ def check_sandbox(box, where):
             raise Stop(1, f"{where}.{key} holds a path that is neither absolute nor under ~/")
 
 
-def sandbox_policy(config, repo, git_dirs, gh):
+def sandbox_policy(config, repo, git_dirs):
     """The run's sandbox: the global lists plus the repo's entry, keyed by its folder name or resolved path."""
     box, repo = config["sandbox"], Path(repo).resolve()
     entries = [box] + [e for k, e in box["repos"].items() if k == repo.name or Path(k).expanduser().resolve() == repo]
     lists = {k: [i for e in entries for i in e.get(k, [])] for k in SANDBOX_LISTS}
-    deny = ["~/.ssh"] + ([] if gh else ["~/.config/gh"])
     locked = [i for i in lists["allow_write"] if any(Path(i).expanduser().is_relative_to(Path(d).expanduser())
-                                                      for d in deny)]
+                                                      for d in LOCKED)]
     if locked:
         raise Stop(1, f"sandbox allow_write {locked[0]} reaches a folder conductor always denies")
     once = lambda items: list(dict.fromkeys(items))  # a repeated key would make Codex refuse its profile
-    return {"enabled": next((e["enabled"] for e in reversed(entries) if "enabled" in e)), "gh": gh,
-            "hosts": once(lists["allowed_hosts"] + ["github.com", "api.github.com"] * gh),
-            "write": once(git_dirs + lists["allow_write"]), "deny": once(deny + lists["deny_read"]),
+    return {"enabled": next((e["enabled"] for e in reversed(entries) if "enabled" in e)),
+            "hosts": once(lists["allowed_hosts"]),
+            "write": once(git_dirs + lists["allow_write"]), "deny": once(LOCKED + lists["deny_read"]),
             "sockets": once(lists["allow_unix_sockets"]), "git_dirs": git_dirs}
 
 
@@ -208,11 +212,10 @@ def argv(cli, prompt, seat, session_id, resume, box):
     dirs, rules, net = box["git_dirs"], "", "network={enabled=true}"
     if on:
         dirs = box["write"]
-        rules = "".join(f", {toml_string(d)}=\"deny\"" for d in box["deny"][1 + (not box["gh"]):]) + ', ":slash_tmp"="read"'
+        rules = "".join(f", {toml_string(d)}=\"deny\"" for d in box["deny"][len(LOCKED):]) + ', ":slash_tmp"="read"'
         net = CODEX_NET.format(hosts=", ".join(f'{toml_string(h)}="allow"' for h in box["hosts"]),
                                sockets=", ".join(f'{toml_string(s)}="allow"' for s in box["sockets"]))
-    profile = CODEX_PROFILE.format(net=net, gh="" if box["gh"] else ', "~/.config/gh"="deny"',
-                                   dirs="".join(f", {toml_string(d)}=\"write\"" for d in dirs) + rules)
+    profile = CODEX_PROFILE.format(net=net, dirs="".join(f", {toml_string(d)}=\"write\"" for d in dirs) + rules)
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
             *(["-c", "features.network_proxy=true"] if on else []), "-c", profile]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
@@ -267,7 +270,8 @@ class Conductor:
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
         # The git dir and the common dir are the same folder outside a linked worktree.
-        self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}), self.gh)
+        self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}))
+        self.outbox = self.run / "outbox.jsonl"  # jflow.py's queue of GitHub writes, beside its snapshot.json
         prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
         self.count, self.jev_approved, self.done = 0, set(), False
@@ -283,11 +287,14 @@ class Conductor:
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
 
-    def builder(self):
-        """The newest builder session that ended cleanly, from conductor's own lines."""
+    def lines(self):
         path = self.log_path
         lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
-        ends = [l for l in lines if l.get("step") == "conductor" and l.get("event") == "end"
+        return [l for l in lines if l.get("step") == "conductor"]
+
+    def builder(self):
+        """The newest builder session that ended cleanly, from conductor's own lines."""
+        ends = [l for l in self.lines() if l.get("event") == "end"
                 and l.get("role") == "builder" and l.get("exit") == 0 and l.get("session_id")]
         return ends[-1] if ends else None
 
@@ -300,6 +307,29 @@ class Conductor:
             raise Stop(1, f"jflow.py {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
         return json.loads(result.stdout)
 
+    def jflow_live(self, command):
+        """jflow.py stage or sync, run here with this process's GitHub access; Stop on a failure."""
+        result = subprocess.run([sys.executable, str(self.jflow), command, self.slug, "--repo", str(self.repo)],
+                                capture_output=True, text=True)
+        if result.returncode:
+            error = result.stderr.strip() or result.stdout.strip()
+            left = f"\n{len(self.queued())} queued writes remain in {self.outbox}" if command == "sync" else ""
+            raise Stop(1, f"jflow.py {command} failed: {error}{left}")
+
+    def queued(self):
+        return [l for l in self.outbox.read_text(encoding="utf-8").splitlines() if l.strip()] if self.outbox.exists() else []
+
+    def unsynced(self):
+        """A rerun's first look at the outbox: a step that exited 0 left it for a sync that failed, so sync it now;
+        a failed step's writes are never sent. So are an interrupted one's: its start has no end after it."""
+        if not self.queued():
+            return
+        steps = [l for l in self.lines() if l.get("event") in ("start", "end")]
+        if not steps or steps[-1]["event"] != "end" or steps[-1].get("exit") != 0:
+            raise Stop(1, f"a failed step left queued GitHub writes in {self.outbox}; {KEPT}")
+        print(f"Syncing the {len(self.queued())} queued writes a failed sync left.", flush=True)
+        self.jflow_live("sync")
+
     def attempt(self, n, cli, seat, prompt, session_id=None):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output."""
         resume = session_id is not None
@@ -309,12 +339,16 @@ class Conductor:
         session_id = session_id or (None if cli in ("codex", "antigravity") else str(uuid.uuid4()))
         fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
                   **{k: seat[k] for k in ("model", "vendor", "effort")}}
+        if self.gh:
+            self.jflow_live("stage")  # before every step, so its snapshot is fresh
         self.log("start", session="resume" if resume else "fresh", **fields)
         print(f"Start {n['step']}: {cli}, {seat['model']} at {seat['effort']}, "
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
         out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
         effort, box, env = seat["effort"], self.box, dict(os.environ)
+        if self.gh:
+            env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
         if box["enabled"] and cli == "claude":
             prompt += CLAUDE_STAGE
         if box["enabled"] and cli == "codex":
@@ -331,7 +365,7 @@ class Conductor:
                 args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, box)
                 with open(out, "w", encoding="utf-8") as f:
                     if cli == "antigravity" and resume:
-                        code = run_agy_resume(args, self.repo, f)
+                        code = run_agy_resume(args, self.repo, f, env)
                     else:
                         code = subprocess.run(args, cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f, env=env,
                                               stderr=subprocess.STDOUT).returncode
@@ -350,11 +384,15 @@ class Conductor:
             session_id = found.group(1) if found else None
         self.log("end", exit=code, session_id=session_id, **fields)
         print(f"End {n['step']}: exit {code if code is not None else f'{cli} not found'}. Output: {out}", flush=True)
+        if self.gh and code == 0:
+            self.jflow_live("sync")
+        elif self.gh and self.queued():
+            raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
         return code, text
 
     def step(self, n):
         prompt, before = n["command"] + (UNATTENDED if n["step"] == "done" else ""), self.tree()
-        prompt += (NO_PUSH if n["step"] == "done" and not self.gh else "") + (
+        prompt += (GH_LOCAL if self.gh else NO_PUSH if n["step"] == "done" else "") + (
             LOCAL_APP if n["step"] == "check" and self.box["enabled"] else "")
         seat = self.jflow_json("seat", n["step"])
         prev = self.builder() if n["session"] == "builder" else None
@@ -478,6 +516,8 @@ class Conductor:
 
     def drive(self):
         before, first = None, True
+        if self.gh:
+            self.unsynced()
         while True:
             n = self.jflow_json("next", self.slug, "--json")
             point = n.get("wait_point")
@@ -577,9 +617,9 @@ class Conductor:
         print(f"Pushed {branch} to {remote}.", flush=True)
 
 
-def run_agy_resume(args, repo, f):
+def run_agy_resume(args, repo, f, env):
     """Run a resumed agy, copying its output to f; kill it on the unknown-session warning, before its turn starts."""
-    proc = subprocess.Popen(args, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(args, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
     with proc:
         try:

@@ -12,8 +12,11 @@ propose (an unattended done with no Yes: edits line commits only ## Proposed edi
 edge (check numbers whose receipt holds one [edge] defect).
 An answer prompt, "jflow SLUG" and the human's reply, adds `Checks allowed: N + 1` at the check cap and otherwise
 accepts defect 1 under ## Accepted, then exits 0; noop ["answer"] answers nothing.
-target (GitHub mode's #N or slug: the step opens the pull request in GH_STATE once, commits only code, and
-posts its notes and records through jflow.py instead of writing .jflow/).
+target (GitHub mode's #N or slug: the step reads the snapshot conductor staged, queues a pull request once through
+jflow.py pr create, commits only code, and queues its notes and records through jflow.py instead of writing .jflow/;
+done also queues pr edit and pr ready. Each step appends {cli, step, local, snapshot} to env.jsonl beside FAKE_LOG).
+queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
+for the test to interrupt conductor).
 """
 import datetime as dt
 import json
@@ -81,6 +84,12 @@ slug = gh or re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/|^jflow
 slug = gh or slug.group(1) or slug.group(2) or slug.group(3)
 step = next(s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"),
                           ("Run the live", "live"), ("jflow done", "done"), ("jflow ", "answer")) if prompt.startswith(p))
+if gh:
+    box = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-dir"], capture_output=True,
+                              text=True).stdout.strip()) / "jflow" / gh.lstrip("#")
+    with open(Path(os.environ["FAKE_LOG"]).with_name("env.jsonl"), "a") as f:
+        f.write(json.dumps({"cli": name, "step": step, "local": os.environ.get("JFLOW_GH_LOCAL"),
+                            "snapshot": (box / "snapshot.json").exists()}) + "\n")
 if step in scenario.get("fail", []):
     print("boom: the step failed")
     sys.exit(3)
@@ -143,17 +152,22 @@ if step == "answer":
     result("answered")
     sys.exit(0)
 if gh:
-    state = json.loads(Path(os.environ["GH_STATE"]).read_text())
-    if not state["pulls"]:  # every GitHub-mode fixture runs issue 3
-        state["pulls"].append({"number": 7, "head": "jflow/3"})
-        Path(os.environ["GH_STATE"]).write_text(json.dumps(state))
+    snapshot = json.loads((box / "snapshot.json").read_text())
     if step in ("build", "fix"):
         Path("app.py").write_text((Path("app.py").read_text() if Path("app.py").exists() else "") + f"# {step}\n")
         git("add", "-A")
         git("commit", "-q", "-m", f"fake {step}")
-    notes = "".join(c["body"] for c in state["comments"].get("7", []) if "jflow:notes" in c["body"])
+    if not snapshot["pr"]:  # every GitHub-mode fixture runs issue 3, whose pull request becomes 7 at sync
+        jflow("pr", slug, "create", "--title", "demo")
+    if step in scenario.get("queue_fail", []) + scenario.get("queue_hang", []):
+        post("a note from a step that then fails\n", "note", slug)
+        if step in scenario.get("queue_hang", []):
+            time.sleep(60)
+        print("boom: the step failed after queuing")
+        sys.exit(3)
+    notes = "".join(c["body"] for c in snapshot["comments"] if "jflow:notes" in c["body"])
     if step == "check":
-        n = sum("jflow:receipt" in c["body"] for c in state["comments"].get("7", [])) + 1
+        n = sum("jflow:receipt" in c["body"] for c in snapshot["comments"]) + 1
         rows = "".join(f"| {i} | {v} | evidence |\n" for i, v in enumerate(scenario["checks"][n - 1], 1))
         post(f"# check-{n} @ {git('rev-parse', 'HEAD')} · {model} {effort}\n| # | Verdict | Evidence |\n"
              f"|---|---|---|\n{rows}\n## Defects\n- None.\n\n## Maybes\n- None.\n", *record)
@@ -162,6 +176,10 @@ if gh:
     elif step == "done" and scenario.get("propose") and "Yes: edits" not in notes:
         post("## Proposed edits\n- DESIGN.md: add a line\n", "note", slug)
     else:
+        if step == "done":
+            Path(os.environ["FAKE_LOG"]).with_name("body.md").write_text("What changed\n")
+            jflow("pr", slug, "edit", "--body-file", str(Path(os.environ["FAKE_LOG"]).with_name("body.md")))
+            jflow("pr", slug, "ready")
         jflow(*record)
     result(f"{step} done")
     sys.exit(0)
