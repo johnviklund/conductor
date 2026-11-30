@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-11-30 · #16 sandboxed-github-mode · GitHub-mode steps run without the GitHub login, through jflow stage and sync · claude-opus-5-5
+- Every step is denied `~/.ssh` and `~/.config/gh` in both modes, and conductor adds no GitHub host. In GitHub mode, conductor runs `jflow.py stage` before each step, runs the step with `JFLOW_GH_LOCAL=1`, and runs `jflow.py sync` after each step that exits 0. A failed sync keeps `outbox.jsonl` for the rerun. A failed or interrupted step's queued writes are never sent.
+- Commits: 046350c, 8a8b7c8
+- jflow: 5 sessions · 1 fix rounds · 7 rows · 0 accepted · check 1 defects · net code +40 · tests +195 · docs +13
+
 ## 2026-11-29 · #4 sandboxed-runs · every conductor step runs in its CLI's own sandbox, and conductor pushes after done · claude-opus-5-5
 - By default, Claude, Codex, Copilot and agy steps run in their CLI's own sandbox: writes stay in the repo and git folders, `~/.ssh` is hidden (and `~/.config/gh` outside GitHub mode), and only hosts in the new `sandbox` config block are reachable. Outside GitHub mode, conductor pushes after done from outside the sandbox, with a `gitleaks` scan first when there is no pre-push hook.
 - Commits: 012e393, f2367e6, 8a8e839, eb1df47, 53fc6ba, bfec988
