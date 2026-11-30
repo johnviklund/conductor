@@ -15,7 +15,8 @@ accepts defect 1 under ## Accepted, then exits 0; noop ["answer"] answers nothin
 target (GitHub mode's #N or slug: the step reads the snapshot conductor staged, queues a pull request once through
 jflow.py pr create, commits only code, and queues its notes and records through jflow.py instead of writing .jflow/;
 done also queues pr edit and pr ready. Each step appends {cli, step, local, snapshot} to env.jsonl beside FAKE_LOG).
-queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3).
+queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
+for the test to interrupt conductor).
 """
 import datetime as dt
 import json
@@ -158,8 +159,10 @@ if gh:
         git("commit", "-q", "-m", f"fake {step}")
     if not snapshot["pr"]:  # every GitHub-mode fixture runs issue 3, whose pull request becomes 7 at sync
         jflow("pr", slug, "create", "--title", "demo")
-    if step in scenario.get("queue_fail", []):
+    if step in scenario.get("queue_fail", []) + scenario.get("queue_hang", []):
         post("a note from a step that then fails\n", "note", slug)
+        if step in scenario.get("queue_hang", []):
+            time.sleep(60)
         print("boom: the step failed after queuing")
         sys.exit(3)
     notes = "".join(c["body"] for c in snapshot["comments"] if "jflow:notes" in c["body"])

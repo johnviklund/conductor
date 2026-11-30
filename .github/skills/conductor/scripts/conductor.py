@@ -321,11 +321,11 @@ class Conductor:
 
     def unsynced(self):
         """A rerun's first look at the outbox: a step that exited 0 left it for a sync that failed, so sync it now;
-        a failed step's writes are never sent."""
+        a failed step's writes are never sent. So are an interrupted one's: its start has no end after it."""
         if not self.queued():
             return
-        ends = [l for l in self.lines() if l.get("event") == "end"]
-        if not ends or ends[-1].get("exit") != 0:
+        steps = [l for l in self.lines() if l.get("event") in ("start", "end")]
+        if not steps or steps[-1]["event"] != "end" or steps[-1].get("exit") != 0:
             raise Stop(1, f"a failed step left queued GitHub writes in {self.outbox}; {KEPT}")
         print(f"Syncing the {len(self.queued())} queued writes a failed sync left.", flush=True)
         self.jflow_live("sync")

@@ -68,8 +68,8 @@ In jflow's issue and pull request mode the run lives in GitHub comments, and the
 - **Failures.** A failed `stage` stops with exit 1 before the step starts. A failed `sync` stops
   with exit 1, prints the error and how many writes remain queued, and keeps `outbox.jsonl`. Fix
   the cause and rerun: conductor sees the queued writes after a step that exited 0 and syncs them
-  before `jflow.py next`, so the step does not run again. A step that exits non-zero is never
-  synced. If it left queued writes, conductor stops with exit 1 and names `outbox.jsonl`, on that
+  before `jflow.py next`, so the step does not run again. A step that exits non-zero, or was
+  interrupted before it ended, is never synced. If it left queued writes, conductor stops with exit 1 and names `outbox.jsonl`, on that
   run and on every rerun, until you read the file and delete it or send it by hand.
 
 ## Answer a wait point

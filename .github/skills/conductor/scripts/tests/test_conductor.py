@@ -5,10 +5,12 @@ import pty
 import re
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -987,6 +989,29 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(len(self.calls()), 1)
                 self.assertEqual([c for c, _ in self.gh_calls() if "-X" in c or c[0] == "pr"], [])
                 self.assertEqual(self.pushed(), "")
+
+    def test_github_interrupted_step_keeps_outbox(self):
+        """Check-1 defect 1: Ctrl-C in a check that queued a note leaves its start with no end. The build before it
+        exited 0, yet the rerun must not send the check's writes."""
+        self.gh_fixture(checks=ALL_PROVED, queue_hang=["check"])
+        outbox = self.repo / ".git/jflow/3/outbox.jsonl"
+        command = [sys.executable, str(HERE.parent / "conductor.py"), "#3", "--repo", str(self.repo)]
+        proc = subprocess.Popen(command, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        for _ in range(600):
+            if len(self.steps_seen()) == 2 and outbox.read_text().strip():  # check has queued its note
+                break
+            time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 130)
+        notes = len(self.notes_posted())
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"a failed step left queued GitHub writes in {outbox}", result.stderr)
+        self.assertTrue(outbox.read_text().strip())
+        self.assertEqual(len(self.notes_posted()), notes)
+        self.assertEqual([s["step"] for s in self.steps_seen()], ["build", "check"])
 
     def sandbox_config(self, **sandbox):
         path = self.tmp / "conductor.json"
