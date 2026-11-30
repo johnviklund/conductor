@@ -45,7 +45,7 @@ it and its child sessions write `run.jsonl`.
 In jflow's issue and pull request mode the run lives in GitHub comments, and the branch holds no
 `.jflow/` files. Conductor runs in this mode when its target is `#N` or an issue URL such as
 `https://github.com/OWNER/REPO/issues/N`. A plain slug runs in it when `git config jflow.mode` is
-`github`, or when the `$JFLOW_CONFIG` file sets `"mode": "github"`. This mode differs in four ways:
+`github`, or when the `$JFLOW_CONFIG` file sets `"mode": "github"`. This mode differs in five ways:
 
 - **Log.** Conductor writes its log to `<git-dir>/jflow/<id>/conductor.jsonl`, beside jflow's
   `drive.py`. `<id>` is the issue number for `#N` and issue URLs, and the slug for a plain slug.
@@ -56,9 +56,21 @@ In jflow's issue and pull request mode the run lives in GitHub comments, and the
   approval for the post. Any other answer posts nothing.
 - **Takeover.** A fresh session that takes over from the builder posts its note with
   `jflow.py note`. It does not edit `spec.md` or `notes.md`.
-- **Sandbox.** Every CLI's sandbox leaves `~/.config/gh` readable and adds `github.com` and
-  `api.github.com` to the allowed hosts, because the steps post through `gh` and push. `~/.ssh`
-  stays denied. Copilot needs `slirp4netns` on Linux to reach those hosts.
+- **Stage and sync.** No step holds the GitHub login. Before each step, the answer step included,
+  conductor runs `jflow.py stage <slug>` with its own access, which saves the issue, the pull request
+  and the jflow comments to `<git-dir>/jflow/<id>/snapshot.json`. Every step then runs with
+  `JFLOW_GH_LOCAL=1`, even with `sandbox.enabled` false, and its prompt says to use `jflow.py` and
+  never `gh` or `git push`. `jflow.py` queues the step's comments, pull request actions and pushes
+  in `outbox.jsonl` beside the snapshot. After a step exits 0, conductor runs `jflow.py sync <slug>`
+  once, without `--confirmed`. Sync posts the comments, opens, edits or readies the pull request,
+  and pushes `jflow/<issue>` after a `gitleaks` scan. On a repo that sets `confirm_public_writes`,
+  sync stops on a public repo, and so does conductor.
+- **Failures.** A failed `stage` stops with exit 1 before the step starts. A failed `sync` stops
+  with exit 1, prints the error and how many writes remain queued, and keeps `outbox.jsonl`. Fix
+  the cause and rerun: conductor sees the queued writes after a step that exited 0 and syncs them
+  before `jflow.py next`, so the step does not run again. A step that exits non-zero is never
+  synced. If it left queued writes, conductor stops with exit 1 and names `outbox.jsonl`, on that
+  run and on every rerun, until you read the file and delete it or send it by hand.
 
 ## Answer a wait point
 
@@ -198,8 +210,9 @@ The skill's `config.json` holds the defaults. A `sandbox` block in the `--config
   ones, and its `enabled` wins.
 - `enabled: false` drops the sandbox flags from Claude, Copilot and `agy`, and leaves Codex on its
   baseline profile with an open network.
-- `~/.ssh` is always denied, and `~/.config/gh` too outside GitHub mode. An `allow_write` path
-  inside either one stops conductor with exit 1. So does an unknown key or a wrong type, before
+- `~/.ssh` and `~/.config/gh` are always denied, in both modes. An `allow_write` path inside
+  either one stops conductor with exit 1. Conductor adds no host of its own: `github.com` and
+  `api.github.com` are reachable only when `allowed_hosts` lists them. So does an unknown key or a wrong type, before
   any step runs.
 
 Conductor tells sandboxed Claude steps to stage files by name. On Linux the sandbox leaves mask
