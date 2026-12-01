@@ -6,7 +6,10 @@ fake_cli.py execs it as fake_acp.py NAME ARGS. Every message it receives, its ar
 go to acp.jsonl beside FAKE_LOG. Scenario keys, beside fake_cli.py's: fail_resume (session/load fails), reject (models
 session/set_config_option refuses; a model given at launch reaches fake_cli.py, which refuses it), permission (steps
 whose turn asks session/request_permission first), acp_hold (steps that wait for a file named release beside FAKE_LOG
-after the tool call starts), no_options (session/new offers no config options).
+after the tool call starts), no_options (session/new offers no config options), new_reject (models session/new
+refuses when given at launch), effort_start and effort_reset (the effort a new session reports, and the one a model
+change resets it to). codex-acp reports mode INITIAL_AGENT_MODE only when its CODEX_PATH script passes the conductor
+profile to codex, as the real one does, and agent otherwise or under ignore_profile.
 """
 import json
 import os
@@ -39,16 +42,21 @@ def update(sid, **fields):
     send({"method": "session/update", "params": {"sessionId": sid, "update": fields}})
 
 
-record(argv=args, env={k: os.environ.get(k) for k in ("CODEX_CONFIG", "INITIAL_AGENT_MODE", "TMPDIR",
-                                                      "JFLOW_GH_LOCAL")})
+wrapper = Path(os.environ.get("CODEX_PATH") or "/nonexistent")
+wrapper = wrapper.read_text() if wrapper.is_file() else ""
+record(argv=args, env={k: os.environ.get(k) for k in ("CODEX_CONFIG", "INITIAL_AGENT_MODE", "TMPDIR", "JFLOW_GH_LOCAL",
+                                                      "CODEX_PATH")}, wrapper=wrapper)
 config = json.loads(os.environ.get("CODEX_CONFIG") or "{}")
-session = {"model": config.get("model"), "effort": config.get("model_reasoning_effort")}
+session = {"model": config.get("model"), "effort": config.get("model_reasoning_effort") or scenario.get("effort_start")}
 
 
 def options():
     if scenario.get("no_options"):
         return []
-    return [{"id": "model", "category": "model", "type": "select", "currentValue": session["model"] or "default"},
+    profile = "permissions.conductor=" in wrapper and not scenario.get("ignore_profile")
+    mode = [{"id": "mode", "category": "mode", "type": "select",
+             "currentValue": os.environ["INITIAL_AGENT_MODE"] if profile else "agent"}] if cli == "codex" else []
+    return mode + [{"id": "model", "category": "model", "type": "select", "currentValue": session["model"] or "default"},
             {"id": "effort", "category": "thought_level", "type": "select",
              "currentValue": session["effort"] or "default"}]
 
@@ -110,6 +118,9 @@ for raw in sys.stdin:
     elif method == "session/new":
         options_ = (params.get("_meta") or {}).get("claudeCode", {}).get("options", {})
         session.update({k: options_[k] for k in ("model", "effort") if k in options_})
+        if session["model"] in scenario.get("new_reject", []):
+            send({"id": rid, "error": {"code": -32602, "message": "Invalid model: unavailable"}})
+            continue
         send({"id": rid, "result": {"sessionId": str(uuid.uuid4()), "configOptions": options()}})
     elif method == "session/load":
         if scenario.get("fail_resume"):
@@ -124,6 +135,8 @@ for raw in sys.stdin:
             send({"id": rid, "error": {"code": -32602, "message": f"model {params['value']} is not available"}})
         else:
             session["model" if params["configId"] == "model" else "effort"] = params["value"]
+            if params["configId"] == "model" and scenario.get("effort_reset"):
+                session["effort"] = scenario["effort_reset"]
             send({"id": rid, "result": {"configOptions": options()}})
     elif method == "session/prompt":
         threading.Thread(target=prompt_turn, args=(rid, params["sessionId"], params["prompt"][0]["text"],

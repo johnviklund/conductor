@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -60,6 +61,11 @@ TRANSPORTS = ("acp", "headless")
 # The ACP servers (measured 2026-12-01): npm's @agentclientprotocol/claude-agent-acp 0.113 and codex-acp 2.12, and
 # agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
 ACP_BIN = {"claude": "claude-agent-acp", "codex": "codex-acp", "antigravity": "agy"}
+# codex-acp 2.12.1 lists only the permission profiles its app-server was started with and passes CODEX_CONFIG to
+# sessions alone, so INITIAL_AGENT_MODE names a mode it does not have and it runs "agent" instead (measured
+# 2026-12-01). Conductor starts the app-server through a CODEX_PATH wrapper that adds the profile as -c overrides,
+# and stops the step when the session's mode is anything else.
+CODEX_MODE = "permission-profile:conductor"
 ACP_TIMEOUT = 120  # seconds for each request before the prompt: initialize, session/new or load, model and effort
 CANCEL_WAIT = 5  # seconds the agent gets to end its turn after session/cancel, before its process group is killed
 # Linux bwrap leaves mask files in the repo while a sandboxed Claude command runs, so git add -A exits 128.
@@ -324,9 +330,22 @@ def acp_launch(cli, seat, box):
     if cli == "codex":
         config = {"model": model, "model_reasoning_effort": effort, "default_permissions": "conductor",
                   "permissions": {"conductor": codex_profile(box)}, **({"features": {"network_proxy": True}} if on else {})}
-        return [ACP_BIN[cli]], None, {"CODEX_CONFIG": json.dumps(config),
-                                      "INITIAL_AGENT_MODE": "permission-profile:conductor"}
+        return [ACP_BIN[cli]], None, {"CODEX_CONFIG": json.dumps(config), "INITIAL_AGENT_MODE": CODEX_MODE}
     return ["agy", "acp", "--stdio", *(["--sandbox"] if on else [])], None, {}
+
+
+def codex_overrides(box):
+    """The -c flags that put Codex in conductor's permission profile."""
+    return ["-c", 'default_permissions="conductor"', *(["-c", "features.network_proxy=true"] if box["enabled"] else []),
+            "-c", "permissions.conductor=" + toml_inline(codex_profile(box))]
+
+
+def codex_wrapper(path, codex, box):
+    """A CODEX_PATH script for codex-acp: runs codex with its arguments and the profile's -c flags after them."""
+    path.write_text("#!/bin/sh\nexec " + " ".join(map(shlex.quote, [codex])) + ' "$@" '
+                    + " ".join(map(shlex.quote, codex_overrides(box))) + "\n", encoding="utf-8")
+    path.chmod(0o700)
+    return str(path)
 
 
 def argv(cli, prompt, seat, session_id, resume, box):
@@ -349,9 +368,7 @@ def argv(cli, prompt, seat, session_id, resume, box):
         effort_flag = ["--reasoning-effort", effort] if effort else []
         return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
                 *(["--sandbox"] if on else []), "--resume" if resume else "--session-id", session_id]
-    profile = "permissions.conductor=" + toml_inline(codex_profile(box))
-    opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
-            *(["-c", "features.network_proxy=true"] if on else []), "-c", profile]
+    opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', *codex_overrides(box)]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
 
 
@@ -433,6 +450,10 @@ class Conductor:
     def acp(self, cli):
         return cli != "copilot" and self.config["transport"] == "acp"
 
+    def binary(self, cli):
+        """What a step on this CLI needs on PATH."""
+        return ("codex-acp or codex" if cli == "codex" else ACP_BIN[cli]) if self.acp(cli) else cli
+
     def lines(self):
         path = self.log_path
         lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
@@ -479,8 +500,8 @@ class Conductor:
     def attempt(self, n, cli, seat, prompt, session_id=None):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output."""
         resume, acp = session_id is not None, self.acp(cli)
-        if cli == "codex" and not acp:
-            check_codex()  # codex-acp carries its own Codex
+        if cli == "codex":
+            check_codex()  # over ACP too: codex-acp runs the codex on PATH, as codex_wrapper() says
         # codex, agy and every ACP server pick a fresh session's id themselves.
         session_id = session_id or (None if acp or cli in ("codex", "antigravity") else str(uuid.uuid4()))
         fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
@@ -522,8 +543,8 @@ class Conductor:
             session_id = found.group(1) if found else None
         self.log("end", exit=code, session_id=session_id, **fields)
         self.emit("step_end", n, code=code, session_id=session_id)
-        missing = f"{ACP_BIN[cli] if acp else cli} not found"
-        print(f"End {n['step']}: exit {code if code is not None else missing}. Output: {out}", flush=True)
+        print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
+              flush=True)
         if self.gh and code == 0:
             self.jflow_live("sync")
         elif self.gh and self.queued():
@@ -558,6 +579,11 @@ class Conductor:
         calls. Return the code (0 for end_turn, None when the server is missing), the output and the session id."""
         args, meta, extra = acp_launch(cli, seat, box)
         env = dict(env, **extra)
+        if cli == "codex":
+            codex = shutil.which("codex", path=env.get("PATH"))
+            if not codex:
+                return None, "", session_id
+            env["CODEX_PATH"] = codex_wrapper(out.with_suffix(".codex.sh"), codex, box)
         live, titles, state = [False], {}, {"cancelling": False}
 
         def handle(method, params):
@@ -615,8 +641,18 @@ class Conductor:
                         f.write(f"ACP session/load failed for session {session_id}: {e}\n")
                         return 1, f"ACP session/load failed for session {session_id}: {e}", session_id
                 else:
-                    result = client.request("session/new", params)
+                    try:
+                        result = client.request("session/new", params)
+                    except AcpError as e:  # Claude and Codex take the model and effort here, so may refuse them here
+                        if re.search(r"\b(model|effort)\b", str(e), re.I):
+                            f.write(f"invalid model selection over ACP: {seat['model']} at {seat['effort']}: {e}\n")
+                        raise
                     session_id = self.session = result["sessionId"]
+                mode = next((o.get("currentValue") for o in result.get("configOptions") or []
+                             if isinstance(o, dict) and o.get("category") == "mode"), None)
+                if cli == "codex" and mode != CODEX_MODE:
+                    raise AcpError(f"codex-acp runs in mode {mode}, not {CODEX_MODE}, so the step would run outside "
+                                   "conductor's sandbox")
                 self.acp_choose(client, n, cli, seat, session_id, result, f)
                 live[0] = True
                 prompt_id = client.start("session/prompt", {"sessionId": session_id,
@@ -649,16 +685,22 @@ class Conductor:
     def acp_choose(self, client, n, cli, seat, session_id, result, f):
         """Set the seat's model and effort through the session's config options, or the older session/set_model.
         A refusal reads as a rejected model, so the seat falls back; agy offering no model choice is one too."""
-        options = {o.get("category"): o for o in result.get("configOptions") or [] if isinstance(o, dict)}
+        def by_category(reply):
+            return {o.get("category"): o for o in reply.get("configOptions") or [] if isinstance(o, dict)}
+
+        options = by_category(result)
         models = result.get("models") if isinstance(result.get("models"), dict) else None
         try:
+            if "model" not in options and models and models.get("currentModelId") != seat["model"]:
+                options = by_category(client.request("session/set_model",
+                                                     {"sessionId": session_id, "modelId": seat["model"]})) or options
             for category, want in (("model", seat["model"]), ("thought_level", seat["effort"])):
+                # A model change can reset the effort and rename options, so each set reads the options it returns.
                 found = options.get(category)
                 if found and found.get("currentValue") != want:
-                    client.request("session/set_config_option",
-                                   {"sessionId": session_id, "configId": found.get("id"), "value": want})
-            if "model" not in options and models and models.get("currentModelId") != seat["model"]:
-                client.request("session/set_model", {"sessionId": session_id, "modelId": seat["model"]})
+                    reply = client.request("session/set_config_option",
+                                           {"sessionId": session_id, "configId": found.get("id"), "value": want})
+                    options = by_category(reply) or options
         except AcpError as e:
             f.write(f"invalid model selection over ACP: {seat['model']} at {seat['effort']}: {e}\n")
             raise
@@ -711,8 +753,7 @@ class Conductor:
                 return
             if code is not None and not REJECTED.search(text):
                 raise Stop(1, f"{n['step']} failed on {cli} {seat['model']}, exit {code}:\n{tail(text)}")
-            why = (f"{ACP_BIN[cli] if self.acp(cli) else cli} is not installed" if code is None
-                   else f"{cli} rejected {seat['model']}")
+            why = f"{self.binary(cli)} is not installed" if code is None else f"{cli} rejected {seat['model']}"
             if seat["fallback"] is None:
                 raise Stop(1, f"the {n['step']} seat will not start, {why}, and its fallback is null")
             nxt = seat["fallback"]

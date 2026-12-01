@@ -147,8 +147,9 @@ the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `je
 Conductor runs `claude`, `codex` and `antigravity` steps over ACP, the Agent Client Protocol: JSON-RPC
 on the server's stdin and stdout. Claude Code and Codex have no ACP server of their own, so install
 their npm adapters, `@agentclientprotocol/claude-agent-acp` and `@agentclientprotocol/codex-acp`, so
-that `claude-agent-acp` and `codex-acp` are on `PATH`. Conductor never downloads them. Antigravity
-runs `agy acp --stdio`. `copilot` always runs `copilot -p`.
+that `claude-agent-acp` and `codex-acp` are on `PATH`. Conductor never downloads them. A Codex step
+also needs `codex` 0.169 or newer on `PATH`, because conductor points codex-acp's `CODEX_PATH` at a
+script that runs it. Antigravity runs `agy acp --stdio`. `copilot` always runs `copilot -p`.
 
 Each step sends `initialize`, then `session/new`, or `session/load` with the logged session id when
 it resumes the builder, then sets the seat's model and effort, then sends one `session/prompt`. The
@@ -231,9 +232,14 @@ Conductor builds no sandbox of its own.
 | CLI | How conductor sandboxes it |
 |---|---|
 | `claude` | `sandbox` and Read deny rules as `disallowedTools` in `session/new`'s `_meta.claudeCode.options`, or headless per-session `--settings`: OS sandbox on, fail if it cannot start, no unsandboxed escape, strict host allowlist, local binding, git folders writable, key folders denied to Bash and to the Read tool |
-| `codex` | in `CODEX_CONFIG` with `INITIAL_AGENT_MODE=permission-profile:conductor`, or headless as `-c` flags: `features.network_proxy` on and the `conductor` profile: a domain allowlist, local binding, writable git folders, denied key folders, and `/tmp` read-only with a private `TMPDIR` per step |
+| `codex` | over ACP, in `CODEX_CONFIG` with `INITIAL_AGENT_MODE=permission-profile:conductor`, and as `-c` flags in the `CODEX_PATH` script; headless, as `-c` flags: `features.network_proxy` on and the `conductor` profile: a domain allowlist, local binding, writable git folders, denied key folders, and `/tmp` read-only with a private `TMPDIR` per step |
 | `copilot` | `--sandbox` and a run-scoped `COPILOT_HOME` in `~/.cache/conductor/copilot/`, holding only the policy: no bypass, the same folder rules, loopback, and no outbound network unless hosts are listed |
 | `agy` | `agy acp --sandbox`, with no `--settings`, which `agy acp` rejects; headless, `--sandbox` and `--settings` with `enableTerminalSandbox: true` and `allowNonWorkspaceAccess: false` |
+
+codex-acp 2.12.1 lists only the permission profiles its Codex app-server starts with, and applies
+`CODEX_CONFIG` to sessions alone. Without the `CODEX_PATH` script, it cannot find the `conductor`
+mode and quietly runs in `agent` mode. So conductor checks the mode each Codex session reports. Any
+mode other than `permission-profile:conductor` stops the run with exit 1 before the prompt is sent.
 
 `agy` has no host allowlist, so an Antigravity step keeps its network. Over ACP it also loses the
 `allowNonWorkspaceAccess: false` setting, so only `--sandbox` limits its terminal. Copilot on Linux needs

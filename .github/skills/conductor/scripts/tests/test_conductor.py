@@ -1297,7 +1297,7 @@ class ConductorTests(unittest.TestCase):
                 self.assertIn(f"a failed step left queued GitHub writes in {outbox}", result.stderr)
                 self.assertEqual(outbox.read_text(), queued)
 
-    def acp_sandbox_run(self, sandbox, build=None):
+    def acp_sandbox_run(self, sandbox, build=None, **scenario):
         """One unattended run over ACP with this sandbox; build on agy when given, else the default seats."""
         self.setUp()
         if build:
@@ -1307,7 +1307,7 @@ class ConductorTests(unittest.TestCase):
             self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
             (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
         self.acp_config(clis={"google": "antigravity"}, sandbox=sandbox)
-        self.fixture(checks=ALL_PROVED)
+        self.fixture(checks=ALL_PROVED, **scenario)
         result = self.conduct()
         self.assertEqual(result.returncode, 0, result.stderr)
         return {l["bin"]: l for l in self.acp_calls() if "argv" in l}
@@ -1335,9 +1335,20 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual([k for k, v in profile["filesystem"].items() if v == "deny"], denied)
         self.assertEqual(profile["filesystem"][env["TMPDIR"]], "write")
         self.assertTrue(env["TMPDIR"].startswith(str(self.temp)))
+        # Check-1 follow-up: codex-acp lists only the profiles its app-server starts with, so CODEX_PATH adds them.
+        wrapper = starts["codex-acp"]["wrapper"]
+        self.assertTrue(wrapper.startswith(f"#!/bin/sh\nexec {self.bin / 'codex'} \"$@\" -c "), wrapper)
+        for flag in ("'default_permissions=\"conductor\"'", "features.network_proxy=true", "'permissions.conductor={"):
+            self.assertIn(flag, wrapper)
+        for path in denied:
+            self.assertIn(f'"{path}"="deny"', wrapper)
         starts = self.acp_sandbox_run(sandbox, build="gemini-4-neon")
         self.assertEqual(starts["agy"]["argv"], ["acp", "--stdio", "--sandbox"])
         # agy takes its model and effort through session/set_config_option.
+        sets = [l["params"] for l in self.acp_calls("session/set_config_option") if l["bin"] == "agy"]
+        self.assertEqual([(p["configId"], p["value"]) for p in sets[:2]], [("model", "gemini-4-neon"), ("effort", "high")])
+        # Check-1 defect 2: the effort already matches, but the model change resets it, so it is set again.
+        self.acp_sandbox_run(sandbox, build="gemini-4-neon", effort_start="high", effort_reset="low")
         sets = [l["params"] for l in self.acp_calls("session/set_config_option") if l["bin"] == "agy"]
         self.assertEqual([(p["configId"], p["value"]) for p in sets[:2]], [("model", "gemini-4-neon"), ("effort", "high")])
         # Sandbox off: agy acp gets no --sandbox, Codex keeps both locked folders denied, Claude gets no sandbox.
@@ -1345,14 +1356,25 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(starts["agy"]["argv"], ["acp", "--stdio"])
         config = json.loads(starts["codex-acp"]["env"]["CODEX_CONFIG"])
         self.assertNotIn("features", config)
+        self.assertNotIn("network_proxy", starts["codex-acp"]["wrapper"])
         self.assertEqual([k for k, v in config["permissions"]["conductor"]["filesystem"].items() if v == "deny"],
                          ["~/.ssh", "~/.config/gh"])
+
+    def test_acp_codex_outside_profile_stops(self):
+        """A codex-acp session in any mode but the conductor profile gets no prompt, and the run stops."""
+        self.acp_config()
+        self.fixture(checks=ALL_PROVED, ignore_profile=True)
+        result = self.conduct()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("codex-acp runs in mode agent, not permission-profile:conductor", result.stderr)
+        self.assertEqual([l["bin"] for l in self.acp_calls("session/prompt")], ["claude-agent-acp"])
+        self.assertEqual(self.lines("fallback"), [])
 
     def test_acp_resume_and_fallback(self):
         """#18 row 6: resume loads the logged ACP session, a failed load takes over fresh on the builder's model, and
         a missing adapter or a rejected model falls back, never to -p."""
         broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
-        for case in ("resume", "failed resume", "missing adapter", "rejected model"):
+        for case in ("resume", "failed resume", "missing adapter", "rejected model", "rejected at session/new"):
             with self.subTest(case):
                 self.setUp()
                 self.acp_config()
@@ -1368,7 +1390,8 @@ class ConductorTests(unittest.TestCase):
                     self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
                                                        if not (Path(d) / "claude-agent-acp").exists())
                 self.fixture(checks=broken if "resume" in case else ALL_PROVED, fail_resume=case == "failed resume",
-                             reject=["gpt-6.1-sol"] if case == "rejected model" else [])
+                             reject=["gpt-6.1-sol"] if case == "rejected model" else [],
+                             new_reject=["gpt-6.1-sol"] if case == "rejected at session/new" else [])
                 result = self.conduct()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(), [])  # no headless claude, codex or agy
