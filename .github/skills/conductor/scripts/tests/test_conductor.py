@@ -45,14 +45,18 @@ class ConductorTests(unittest.TestCase):
         self.repo, self.bin, self.temp = self.tmp / "repo", self.tmp / "bin", self.tmp / "temp"
         self.bin.mkdir()
         self.temp.mkdir()
-        for name in ("claude", "codex", "copilot"):
+        for name in ("claude", "codex", "copilot", "claude-agent-acp", "codex-acp"):
             (self.bin / name).symlink_to(HERE / "fake_cli.py")
         (self.bin / "gh").symlink_to(HERE / "fake_gh.py")
-        self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG", "TYPESAFE_API_KEY", "CONDUCTOR_JEV_URL")}
+        self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG", "TYPESAFE_API_KEY", "CONDUCTOR_JEV_URL",
+                                                                     "JFLOW_GH_LOCAL")}
         self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
                         FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
                         GH_STATE=str(self.tmp / "gh.json"), TMPDIR=str(self.temp), HOME=str(self.tmp / "home"),
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        # The tests written for headless steps run headless; ACP tests drop this or set transport themselves.
+        (self.tmp / "headless.json").write_text(json.dumps({"schema_version": 1, "transport": "headless"}))
+        self.env["CONDUCTOR_CONFIG"] = str(self.tmp / "headless.json")
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
@@ -366,7 +370,7 @@ class ConductorTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         config = self.tmp / "jev.json"
-        config.write_text(json.dumps({"schema_version": 1, "jev": {"enabled": True}}))
+        config.write_text(json.dumps({"schema_version": 1, "transport": "headless", "jev": {"enabled": True}}))
         self.env.update(TYPESAFE_API_KEY="sk-fixture", CONDUCTOR_JEV_URL=f"http://127.0.0.1:{server.server_port}/",
                         CONDUCTOR_CONFIG=str(config))
         return got
@@ -644,7 +648,7 @@ class ConductorTests(unittest.TestCase):
                 self.setUp()
                 (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
                     "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": fallback}}}))
-                (self.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "clis": {"google": "antigravity"}}))
+                (self.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": {"google": "antigravity"}}))
                 self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
                 if case == "missing agy":
                     # Leave out every PATH folder with an agy in it, the machine's real one included.
@@ -930,7 +934,7 @@ class ConductorTests(unittest.TestCase):
                 if case == "confirm public writes":
                     self.git("config", "jflow.confirmPublicWrites", "true")
                 config = self.tmp / "conductor.json"
-                config.write_text(json.dumps({"schema_version": 1, "clis": {"google": "antigravity"},
+                config.write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": {"google": "antigravity"},
                                               "sandbox": {"enabled": case != "sandbox off"}}))
                 log = self.repo / ".git/jflow/3/conductor.jsonl"
                 result = self.conduct("--config", str(config), target="#3")
@@ -1015,7 +1019,7 @@ class ConductorTests(unittest.TestCase):
 
     def sandbox_config(self, **sandbox):
         path = self.tmp / "conductor.json"
-        path.write_text(json.dumps({"schema_version": 1, "sandbox": sandbox}))
+        path.write_text(json.dumps({"schema_version": 1, "transport": "headless", "sandbox": sandbox}))
         return path
 
     def test_sandbox_argv(self):
@@ -1100,7 +1104,7 @@ class ConductorTests(unittest.TestCase):
                 (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
                 self.fixture(checks=ALL_PROVED)
                 path = self.tmp / "conductor.json"
-                path.write_text(json.dumps({"schema_version": 1, "clis": {"google": "antigravity"}, "sandbox": sandbox}))
+                path.write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": {"google": "antigravity"}, "sandbox": sandbox}))
                 result = self.conduct("--config", str(path))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 build = self.calls()[0]
@@ -1192,6 +1196,218 @@ class ConductorTests(unittest.TestCase):
                     self.assertEqual(self.git("-C", str(origin), "rev-parse", f"refs/heads/{branch}"),
                                      self.git("rev-parse", "HEAD"))
 
+
+    # ACP, the default transport: fake_acp.py plays claude-agent-acp, codex-acp and agy acp.
+    def acp_config(self, **config):
+        path = self.tmp / "acp.json"
+        path.write_text(json.dumps({"schema_version": 1, **config}))
+        self.env["CONDUCTOR_CONFIG"] = str(path)
+
+    def acp_calls(self, method=None):
+        path = self.tmp / "acp.jsonl"
+        lines = [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+        return [l for l in lines if method is None or l.get("method") == method]
+
+    def popen(self, *args, target=SLUG):
+        command = [sys.executable, str(HERE.parent / "conductor.py"), target, "--repo", str(self.repo), *args]
+        return subprocess.Popen(command, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+    def assert_gone(self, pids):
+        for pid in pids:
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"process {pid} outlived conductor")
+
+    def test_acp_streams_tool_calls(self):
+        """#18 rows 2 and 4: tool lines print while the turn runs, --events json prints lifecycle, tool and
+        permission events with matching ids, and a permission request is allowed without stdin."""
+        for events in ("plain", "json"):
+            with self.subTest(events=events):
+                self.setUp()
+                self.acp_config()
+                self.fixture(checks=ALL_PROVED, acp_hold=["build"], permission=["build"])
+                proc = self.popen(*(["--events", "json"] if events == "json" else []))
+                seen = []
+                for line in proc.stdout:
+                    seen.append(line)
+                    if "jflow build" in line:  # the build's tool call has started; the step is still held
+                        break
+                self.assertFalse([l for l in seen if "End build" in l or "step_end" in l])
+                (self.tmp / "release").write_text("")
+                out, err = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, err)
+                out = "".join(seen) + out
+                (reply,) = [l["permission_reply"] for l in self.acp_calls() if "permission_reply" in l]
+                self.assertEqual(reply, {"outcome": {"outcome": "selected", "optionId": "yes"}})
+                (logged,) = self.lines("permission")
+                self.assertEqual((logged["decision"], logged["option_id"], logged["for"]), ("allow", "yes", "build"))
+                if events == "plain":
+                    self.assertLess(out.index("tool jflow build started"), out.index("tool jflow build completed"))
+                    self.assertLess(out.index("tool jflow build completed"), out.index("End build"))
+                    self.assertIn("permission jflow build: allow", out)
+                    continue
+                lines = [json.loads(l) for l in out.splitlines()]  # stdout holds only JSON
+                self.assertEqual({l["v"] for l in lines}, {1})
+                build = [l for l in lines if l["step"] == "build"]
+                self.assertEqual([l["event"] for l in build],
+                                 ["step_start", "tool_start", "tool_update", "permission", "tool_end", "step_end"])
+                self.assertEqual(len({l["tool_id"] for l in build if "tool_id" in l}), 1)
+                self.assertEqual((build[-1]["code"], build[-1]["session_id"]), (0, self.lines("end")[0]["session_id"]))
+                self.assertIn("End build", err)
+
+    def test_acp_signal_cancels(self):
+        """#18 row 3: SIGTERM or SIGINT mid-step sends session/cancel, logs the interrupted step, never syncs its
+        queued writes, leaves no process behind, and a rerun stops on the outbox."""
+        for signum, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            with self.subTest(signal=signum.name):
+                self.setUp()
+                self.acp_config()
+                self.gh_fixture(checks=ALL_PROVED, queue_hang=["check"])
+                outbox = self.repo / ".git/jflow/3/outbox.jsonl"
+                proc = self.popen(target="#3")
+                for _ in range(600):
+                    if len(self.steps_seen()) == 2 and outbox.read_text().strip():
+                        break
+                    time.sleep(0.1)
+                calls = len(self.gh_calls())
+                os.kill(proc.pid, signum)  # conductor alone, as kill or a supervisor sends it
+                out, err = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, code, err)
+                self.assertIn(f"{signum.name}: cancelling check", out)
+                check = [l for l in self.acp_calls() if l.get("step") == "check"]
+                (cancel,) = self.acp_calls("session/cancel")
+                (prompt,) = [l for l in self.acp_calls("session/prompt") if l["pid"] == check[0]["pid"]]
+                self.assertEqual(cancel["params"]["sessionId"], prompt["params"]["sessionId"])
+                log = self.repo / ".git/jflow/3/conductor.jsonl"
+                (interrupted,) = self.lines("interrupted", path=log)
+                self.assertEqual((interrupted["for"], interrupted["signal"], interrupted["session_id"]),
+                                 ("check", signum.name, cancel["params"]["sessionId"]))
+                self.assertEqual(len(self.gh_calls()), calls)  # no sync, nor anything else
+                self.assert_gone([cancel["pid"], check[0]["child"]])
+                queued = outbox.read_text()
+                self.assertTrue(queued.strip())
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"a failed step left queued GitHub writes in {outbox}", result.stderr)
+                self.assertEqual(outbox.read_text(), queued)
+
+    def acp_sandbox_run(self, sandbox, build=None):
+        """One unattended run over ACP with this sandbox; build on agy when given, else the default seats."""
+        self.setUp()
+        if build:
+            (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "different_vendors": False, "seats": {
+                "build": {"model": build, "vendor": "google", "effort": "high", "fallback": None},
+                "check": {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high", "fallback": None}}}))
+            self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+            (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+        self.acp_config(clis={"google": "antigravity"}, sandbox=sandbox)
+        self.fixture(checks=ALL_PROVED)
+        result = self.conduct()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return {l["bin"]: l for l in self.acp_calls() if "argv" in l}
+
+    def test_acp_sandbox(self):
+        """#18 row 5: each ACP server gets conductor's sandbox its own way; agy never gets --settings."""
+        sandbox = {"allowed_hosts": ["example.com"], "allow_write": ["/srv/out"], "deny_read": ["~/.aws"]}
+        denied = ["~/.ssh", "~/.config/gh", "~/.aws"]
+        starts = self.acp_sandbox_run(sandbox)
+        (new,) = [l for l in self.acp_calls("session/new") if l["bin"] == "claude-agent-acp"]
+        options = new["params"]["_meta"]["claudeCode"]["options"]
+        self.assertEqual((options["model"], options["effort"]), (CLAUDE, "medium"))
+        self.assertEqual(options["sandbox"]["network"]["allowedDomains"], ["example.com"])
+        self.assertEqual(options["sandbox"]["filesystem"]["denyRead"], denied)
+        self.assertIn("/srv/out", options["sandbox"]["filesystem"]["allowWrite"])
+        self.assertEqual(options["disallowedTools"], [f"Read({d}/**)" for d in denied])
+        env = starts["codex-acp"]["env"]
+        self.assertEqual(env["INITIAL_AGENT_MODE"], "permission-profile:conductor")
+        config = json.loads(env["CODEX_CONFIG"])
+        self.assertEqual((config["model"], config["model_reasoning_effort"], config["default_permissions"]),
+                         ("gpt-6.1-sol", "high", "conductor"))
+        self.assertEqual(config["features"], {"network_proxy": True})
+        profile = config["permissions"]["conductor"]
+        self.assertEqual(profile["network"]["domains"], {"example.com": "allow"})
+        self.assertEqual([k for k, v in profile["filesystem"].items() if v == "deny"], denied)
+        self.assertEqual(profile["filesystem"][env["TMPDIR"]], "write")
+        self.assertTrue(env["TMPDIR"].startswith(str(self.temp)))
+        starts = self.acp_sandbox_run(sandbox, build="gemini-4-neon")
+        self.assertEqual(starts["agy"]["argv"], ["acp", "--stdio", "--sandbox"])
+        # agy takes its model and effort through session/set_config_option.
+        sets = [l["params"] for l in self.acp_calls("session/set_config_option") if l["bin"] == "agy"]
+        self.assertEqual([(p["configId"], p["value"]) for p in sets[:2]], [("model", "gemini-4-neon"), ("effort", "high")])
+        # Sandbox off: agy acp gets no --sandbox, Codex keeps both locked folders denied, Claude gets no sandbox.
+        starts = self.acp_sandbox_run({"enabled": False}, build="gemini-4-neon")
+        self.assertEqual(starts["agy"]["argv"], ["acp", "--stdio"])
+        config = json.loads(starts["codex-acp"]["env"]["CODEX_CONFIG"])
+        self.assertNotIn("features", config)
+        self.assertEqual([k for k, v in config["permissions"]["conductor"]["filesystem"].items() if v == "deny"],
+                         ["~/.ssh", "~/.config/gh"])
+
+    def test_acp_resume_and_fallback(self):
+        """#18 row 6: resume loads the logged ACP session, a failed load takes over fresh on the builder's model, and
+        a missing adapter or a rejected model falls back, never to -p."""
+        broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
+        for case in ("resume", "failed resume", "missing adapter", "rejected model"):
+            with self.subTest(case):
+                self.setUp()
+                self.acp_config()
+                if case == "missing adapter":
+                    # The builder falls back to Codex, and the checker is on Codex too.
+                    (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "different_vendors": False,
+                        "seats": {"build": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": {
+                            "model": "gpt-6.1-sol", "vendor": "openai", "effort": "medium", "fallback": None}},
+                                  "check": {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high",
+                                            "fallback": None}}}))
+                    self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                    (self.bin / "claude-agent-acp").unlink()
+                    self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
+                                                       if not (Path(d) / "claude-agent-acp").exists())
+                self.fixture(checks=broken if "resume" in case else ALL_PROVED, fail_resume=case == "failed resume",
+                             reject=["gpt-6.1-sol"] if case == "rejected model" else [])
+                result = self.conduct()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), [])  # no headless claude, codex or agy
+                ends = self.lines("end")
+                self.assertEqual({e["transport"] for e in ends}, {"acp"})
+                if case == "resume":
+                    build = ends[0]["session_id"]
+                    loads = [l["params"]["sessionId"] for l in self.acp_calls("session/load")]
+                    self.assertEqual(loads, [build, build])  # fix and done
+                    self.assertEqual([e["session_id"] for e in ends if e["role"] == "builder"], [build] * 3)
+                elif case == "failed resume":
+                    self.assertEqual([l["for"] for l in self.lines("resume-failed")], ["fix", "done"])
+                    takeovers = [e for e in ends if e["for"] in ("fix", "done")]
+                    self.assertEqual({(e["model"], e["cli"]) for e in takeovers}, {(CLAUDE, "claude")})
+                    self.assertEqual(len({e["session_id"] for e in ends if e["role"] == "builder"}), 3)
+                    prompts = [l["prompt"] for l in self.acp_calls("session/prompt") if l["bin"] == "claude-agent-acp"]
+                    self.assertTrue(all("could not be resumed" in p for p in prompts[1:]))
+                else:
+                    (line,) = self.lines("fallback")
+                    why = ("claude-agent-acp is not installed" if case == "missing adapter"
+                           else "codex rejected gpt-6.1-sol")
+                    self.assertEqual(line["reason"], why)
+                    (failed,) = [e for e in ends if e["exit"] != 0]
+                    self.assertEqual(failed["exit"], None if case == "missing adapter" else 1)
+
+    def test_transport_config(self):
+        """#18 row 7: headless runs claude -p and codex exec; a bad transport stops before any step."""
+        self.fixture(checks=ALL_PROVED)
+        for bad in ("rpc", 1, None):
+            with self.subTest(transport=bad):
+                (self.tmp / "bad.json").write_text(json.dumps({"schema_version": 1, "transport": bad}))
+                result = self.conduct("--config", str(self.tmp / "bad.json"))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("is not acp or headless", result.stderr)
+                self.assertEqual((self.calls(), self.acp_calls()), ([], []))
+        result = self.conduct()  # setUp's config: headless
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[:2] for c in self.calls()], [["claude", "-p"], ["codex", "exec"], ["claude", "-p"]])
+        self.assertEqual(self.acp_calls(), [])
 
 if __name__ == "__main__":
     unittest.main()
