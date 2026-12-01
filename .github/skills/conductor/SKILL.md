@@ -2,7 +2,7 @@
 name: conductor
 description: >
   Drives one jflow run from build through done without a human typing each step: runs every step
-  headless in its seat's CLI, resumes the builder session, and stops for the human at jflow's wait points.
+  unattended in its seat's CLI, over ACP or headless, resumes the builder session, and stops for the human at jflow's wait points.
   Run only on an explicit conductor SLUG, conductor #N or conductor ISSUE-URL message; never on casual mentions of conducting work.
 ---
 
@@ -11,7 +11,8 @@ description: >
 `conductor SLUG` runs `scripts/conductor.py`, which loops on `jflow.py next SLUG --json` and hands each
 step to the seat `jflow.py seat` names: build, check, fix, live and done, back to back, until nothing is
 next or the human decides. It needs Python 3.9, git, the `jflow` skill installed beside this one, and the
-CLIs the config maps the seats to.
+CLIs the config maps the seats to. For Claude Code and Codex seats it also needs their ACP adapters on
+`PATH`, as *ACP* below says.
 
 ## Run it
 
@@ -36,6 +37,7 @@ Done when the script exits. Report its last line to the human as it stands:
 | 0 | `next` reports nothing next, usually after done | the run is finished |
 | 2 | a human stop: a wait point, a BLOCKED row, the check cap, or no ready spec | the decision it names |
 | 1 | an error: a step failed, made no progress, or no seat would start | the error and the step's log path |
+| 130, 143 | `SIGINT` or `SIGTERM` stopped the run | which step was interrupted |
 
 From a terminal, alias the script as `conductor`. Run one conductor per slug at a time, since both
 it and its child sessions write `run.jsonl`.
@@ -140,6 +142,56 @@ confidence below `act_above`, Jev choosing the human, a failed request, and a re
 confidence is not a number from 0 to 1. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
 the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `jev` or `human`.
 
+## ACP
+
+Conductor runs `claude`, `codex` and `antigravity` steps over ACP, the Agent Client Protocol: JSON-RPC
+on the server's stdin and stdout. Claude Code and Codex have no ACP server of their own, so install
+their npm adapters, `@agentclientprotocol/claude-agent-acp` and `@agentclientprotocol/codex-acp`, so
+that `claude-agent-acp` and `codex-acp` are on `PATH`. Conductor never downloads them. A Codex step
+also needs `codex` 0.169 or newer on `PATH`, because conductor points codex-acp's `CODEX_PATH` at a
+script that runs it. Antigravity runs `agy acp --stdio`. `copilot` always runs `copilot -p`.
+
+Each step sends `initialize`, then `session/new`, or `session/load` with the logged session id when
+it resumes the builder, then sets the seat's model and effort, then sends one `session/prompt`. The
+ACP session id goes into the log's `end` line as `session_id`. A missing adapter, or a model or effort
+the server refuses, moves the seat to its fallback, never to `-p` or `exec`. A failed
+`session/load` hands over to a fresh session on the builder's model, as *Session* below says. Claude
+and Codex take the model and effort at launch. `agy` takes them through
+`session/set_config_option`, and an `agy` with no effort option runs at its default and logs
+`no-effort`.
+
+Conductor answers each `session/request_permission` itself, without reading stdin: it picks the
+`allow_once` option, else `allow_always`, else the first option, and logs a `permission` line. The
+sandbox below limits what the allowed tool can reach.
+
+**Tool calls.** While a step runs, conductor prints `  tool TITLE started` and `  tool TITLE
+completed` or `failed` as the server reports each tool call. `--events json` prints one JSON object
+per line on stdout instead, and moves every other line to stderr. Each object has `"v": 1`, `event`,
+`ts` (ISO 8601 UTC), `step` and `n`, plus:
+
+| `event` | Fields |
+|---|---|
+| `step_start` | `cli`, `model`, `effort`, `session_id` (null until the server names it) |
+| `step_end` | `code` (null when the CLI is missing), `session_id` |
+| `tool_start` | `tool_id`, `title`, `kind` |
+| `tool_update` | `tool_id`, `status` |
+| `tool_end` | `tool_id`, `status`: `completed` or `failed` |
+| `permission` | `tool_id`, `option_id`, `decision`: `allow` or `reject` |
+| `cancel` | `signal`, `session_id` |
+
+Headless and Copilot steps print only `step_start` and `step_end`.
+
+**Stopping.** `SIGINT` or `SIGTERM` during an ACP step sends `session/cancel` for its session, waits
+up to 5 seconds for the turn to end, then kills the server's process group. Conductor logs an
+`interrupted` line with no `end` line, never runs `jflow.py sync` for that step, and exits 130 for
+`SIGINT` or 143 for `SIGTERM`. In GitHub mode a rerun then stops on the step's `outbox.jsonl`, as
+*Failures* above says.
+
+**Headless.** To run these three CLIs headless as before, with `claude -p`, `codex exec` and
+`agy -p`, set `{"schema_version": 1, "transport": "headless"}` in the `--config` or
+`$CONDUCTOR_CONFIG` file. `transport` is `acp` by default. Any other value stops conductor with exit
+1 before any step runs. Headless steps print no tool calls.
+
 ## How each step runs
 
 - **Seat.** The step's model, effort and fallback come from `jflow.py seat`. A seat whose CLI is
@@ -154,19 +206,20 @@ the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `je
   from the step's seat, keeps its own model. When the CLI's first line says it cannot find that
   session, and the tree was clean before and is unchanged after, a fresh session on that model takes
   over and is told to say so in `notes.md`. Any other failure in a resumed step stops the run.
-  `agy` warns that it cannot find a conversation and then runs the prompt in a new one, so conductor
+  Over ACP, a failed `session/load` counts as that first line. A headless `agy` warns that it cannot find a conversation and then runs the prompt in a new one, so conductor
   kills it on that warning before the turn starts, and the takeover follows.
-- **Log.** Each start, end, fallback, failed resume, Jev call, answer and stop is a `"step": "conductor"`
+- **Log.** Each start, end, fallback, failed resume, permission, interruption, Jev call, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a
   `conductor-<id>-*` folder in the system temp folder, and the script prints each log's path.
 - **Log folder cleanup.** On exit 0 conductor deletes its log folder and the older
   `conductor-<id>-*` folders of the same run. On any other exit it keeps a folder that holds a file
   and prints its path last as `Step logs: PATH`; an empty folder goes. Every run also deletes any
   `conductor-*` folder older than 7 days, whichever run made it.
-- **Permissions.** Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a permission
-  profile that extends `:workspace`, Copilot with `--allow-all-tools`, and Antigravity with
-  `--mode auto`. On an account without auto mode, `agy` warns and uses its default mode, in which a
-  headless step still edits files and commits. An older Codex stops the run. Each step also runs in
+- **Permissions.** Over ACP, conductor allows each permission request itself, as *ACP* says.
+  Headless, Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a permission
+  profile that extends `:workspace`, and Antigravity with `--mode auto`. On an account without auto
+  mode, a headless `agy` warns and uses its default mode, in which a step still edits files and
+  commits. An older headless Codex stops the run. Copilot runs with `--allow-all-tools`. Each step also runs in
   its CLI's sandbox, as *Sandbox* below says. Children keep jflow's locked rules: a child that
   reaches a public or paid action ends its step without it, and conductor stops on no progress.
 
@@ -178,12 +231,18 @@ Conductor builds no sandbox of its own.
 
 | CLI | How conductor sandboxes it |
 |---|---|
-| `claude` | per-session `--settings`: OS sandbox on, fail if it cannot start, no unsandboxed escape, strict host allowlist, local binding, git folders writable, key folders denied to Bash and to the Read tool |
-| `codex` | `features.network_proxy=true` and the `conductor` profile: a domain allowlist, local binding, writable git folders, denied key folders, and `/tmp` read-only with a private `TMPDIR` per step |
+| `claude` | `sandbox` and Read deny rules as `disallowedTools` in `session/new`'s `_meta.claudeCode.options`, or headless per-session `--settings`: OS sandbox on, fail if it cannot start, no unsandboxed escape, strict host allowlist, local binding, git folders writable, key folders denied to Bash and to the Read tool |
+| `codex` | over ACP, in `CODEX_CONFIG` with `INITIAL_AGENT_MODE=permission-profile:conductor`, and as `-c` flags in the `CODEX_PATH` script; headless, as `-c` flags: `features.network_proxy` on and the `conductor` profile: a domain allowlist, local binding, writable git folders, denied key folders, and `/tmp` read-only with a private `TMPDIR` per step |
 | `copilot` | `--sandbox` and a run-scoped `COPILOT_HOME` in `~/.cache/conductor/copilot/`, holding only the policy: no bypass, the same folder rules, loopback, and no outbound network unless hosts are listed |
-| `agy` | `--sandbox` and `--settings` with `enableTerminalSandbox: true` and `allowNonWorkspaceAccess: false` |
+| `agy` | `agy acp --sandbox`, with no `--settings`, which `agy acp` rejects; headless, `--sandbox` and `--settings` with `enableTerminalSandbox: true` and `allowNonWorkspaceAccess: false` |
 
-`agy` has no host allowlist, so an Antigravity step keeps its network. Copilot on Linux needs
+codex-acp 2.12.1 lists only the permission profiles its Codex app-server starts with, and applies
+`CODEX_CONFIG` to sessions alone. Without the `CODEX_PATH` script, it cannot find the `conductor`
+mode and quietly runs in `agent` mode. So conductor checks the mode each Codex session reports. Any
+mode other than `permission-profile:conductor` stops the run with exit 1 before the prompt is sent.
+
+`agy` has no host allowlist, so an Antigravity step keeps its network. Over ACP it also loses the
+`allowNonWorkspaceAccess: false` setting, so only `--sandbox` limits its terminal. Copilot on Linux needs
 `slirp4netns` to reach a listed host; without it, a Copilot step with hosts listed stops with exit 1.
 Copilot's run-scoped home leaves `~/.copilot/settings.json` unchanged and makes no new
 `COPILOT_CACHE_HOME`.

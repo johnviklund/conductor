@@ -1,8 +1,10 @@
 # conductor
 
-A skill and a script that drive one jflow run from build through done. It reads `jflow.py next --json`, runs each step headless in the CLI its seat maps to (`claude -p`, `codex exec`, `copilot -p` or Antigravity's `agy -p`), and stops when the human has to decide.
+A skill and a script that drive one jflow run from build through done. It reads `jflow.py next --json`, runs each step unattended in the CLI its seat maps to, and stops when the human has to decide.
 
-To run a vendor's seats on Antigravity, map that vendor to `antigravity` in a conductor config, for example `{"schema_version": 1, "clis": {"google": "antigravity"}}`. Conductor then runs `agy` with `--mode auto`.
+Claude Code, Codex and Antigravity steps run over ACP, the Agent Client Protocol. Claude Code and Codex need their npm adapters on `PATH`: `claude-agent-acp` from `@agentclientprotocol/claude-agent-acp` and `codex-acp` from `@agentclientprotocol/codex-acp`. Codex steps also need `codex` on `PATH`. Antigravity runs `agy acp --stdio`, with `--sandbox` and without `--settings`, which `agy acp` rejects. Copilot steps run `copilot -p`. Conductor answers the agents' permission requests itself and prints each tool call as it starts and ends. `--events json` prints the steps, tool calls, permission answers and cancellations as one JSON object per line on stdout instead. `SIGINT` or `SIGTERM` sends ACP `session/cancel` to the running step and stops it cleanly, and conductor never syncs that step's queued GitHub writes. To run Claude Code, Codex and Antigravity headless as before, with `claude -p`, `codex exec` and `agy -p`, set `"transport": "headless"` in a conductor config.
+
+To run a vendor's seats on Antigravity, map that vendor to `antigravity` in a conductor config, for example `{"schema_version": 1, "clis": {"google": "antigravity"}}`.
 
 Conductor can let Jev, TypeSafe's decision model, approve the `approach`, `edits` and `done` wait points; `gate` always stays with the human. It is off by default: the skill's `config.json` holds `"jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7}`. Set `"enabled": true` in a conductor config and set `TYPESAFE_API_KEY` to turn it on. Conductor approves only when Jev chooses approve in both choice orders at a confidence of `act_above` or more; otherwise the human decides. The skill's `SKILL.md` has the details.
 

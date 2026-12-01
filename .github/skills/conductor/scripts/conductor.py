@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """conductor: drive one jflow run from build to done, each step headless in its seat's CLI.
 
-  conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT]
+  conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT] [--events json]
 
-Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error.
+Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error, and
+130 or 143 after SIGINT or SIGTERM. claude, codex and agy steps run over ACP, the Agent Client Protocol, unless the
+config's transport is "headless"; copilot steps always run headless.
 Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl, or in
 GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, which git never tracks.
 """
@@ -11,14 +13,18 @@ import argparse
 import datetime as dt
 import hashlib
 import http.client
+import itertools
 import json
 import os
+import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -37,14 +43,13 @@ REJECTED = re.compile(r"invalid model selection|unrecognized_model|issue with th
 # The first line claude, codex and copilot print when a resume names a session they do not have (measured
 # 2026-11-09). They print it before any session output, so a running session quoting it never comes first.
 NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/resume: .*no rollout found"
-                        r"|Error: No session, task, or name matched|warning: conversation \"[^\"]*\" not found$")
+                        r"|Error: No session, task, or name matched|warning: conversation \"[^\"]*\" not found$"
+                        r"|ACP session/load failed")
 # agy 1.5.17 prints that warning on stderr, then runs the prompt in a new session and exits 0 (measured 2026-11-25:
 # the warning comes about 4 s before the turn starts). Conductor kills agy on that line, so no step runs untold.
 # Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps the repo's git folders
 # read-only, a linked worktree's folder under the main .git included, and lets commands read ~/.ssh and ~/.config/gh.
-# dirs reopens the git folders by absolute path. Only 0.169 was measured, so conductor refuses older versions.
-CODEX_PROFILE = ('permissions.conductor={{extends=":workspace", {net}, filesystem={{'
-                 '"~/.ssh"="deny", "~/.config/gh"="deny"{dirs}}}}}')
+# codex_profile() reopens the git folders by absolute path. Only 0.169 was measured, so conductor refuses older versions.
 # Every step is denied these, in both modes: GitHub mode's steps queue their GitHub writes and conductor sends them.
 LOCKED = ["~/.ssh", "~/.config/gh"]
 CODEX_MIN = (0, 169)
@@ -52,7 +57,17 @@ CODEX_MIN = (0, 169)
 # :workspace lets commands write anywhere in /tmp, so /tmp is read-only and each Codex step gets its own TMPDIR.
 # Codex enforces its domain list only with the network_proxy feature on; with no allow entry it blocks every host.
 SANDBOX_LISTS = ("allowed_hosts", "allow_write", "deny_read", "allow_unix_sockets")
-CODEX_NET = 'network={{enabled=true, allow_local_binding=true, domains={{{hosts}}}, unix_sockets={{{sockets}}}}}'
+TRANSPORTS = ("acp", "headless")
+# The ACP servers (measured 2026-12-01): npm's @agentclientprotocol/claude-agent-acp 0.113 and codex-acp 2.12, and
+# agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
+ACP_BIN = {"claude": "claude-agent-acp", "codex": "codex-acp", "antigravity": "agy"}
+# codex-acp 2.12.1 lists only the permission profiles its app-server was started with and passes CODEX_CONFIG to
+# sessions alone, so INITIAL_AGENT_MODE names a mode it does not have and it runs "agent" instead (measured
+# 2026-12-01). Conductor starts the app-server through a CODEX_PATH wrapper that adds the profile as -c overrides,
+# and stops the step when the session's mode is anything else.
+CODEX_MODE = "permission-profile:conductor"
+ACP_TIMEOUT = 120  # seconds for each request before the prompt: initialize, session/new or load, model and effort
+CANCEL_WAIT = 5  # seconds the agent gets to end its turn after session/cancel, before its process group is killed
 # Linux bwrap leaves mask files in the repo while a sandboxed Claude command runs, so git add -A exits 128.
 CLAUDE_STAGE = "\n\nYou run in Claude Code's sandbox: stage files by name, never with git add -A or git add ."
 LOCAL_APP = ("\n\nYou run in a sandbox where a local server answers only the command that started it: start and "
@@ -91,6 +106,92 @@ class Stop(Exception):
         self.code, self.reason = code, reason
 
 
+class Interrupted(KeyboardInterrupt):
+    """SIGINT or SIGTERM: a KeyboardInterrupt, so every path that cleans up after Ctrl-C cleans up after both."""
+    def __init__(self, signum):
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
+class AcpError(Exception):
+    pass
+
+
+class Acp:
+    """A JSON-RPC 2.0 client for one ACP server on its stdin and stdout, in its own process group. handle(method,
+    params) answers the server's notifications and requests; None to a request is a method-not-found error."""
+
+    def __init__(self, args, cwd, env, stderr, handle):
+        self.proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=stderr, start_new_session=True)
+        self.handle, self.ids, self.inbox = handle, itertools.count(1), queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for raw in self.proc.stdout:
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue  # a server's stray stdout line is not protocol
+            if isinstance(message, dict):
+                self.inbox.put(message)
+        self.inbox.put(None)
+
+    def send(self, message):
+        try:
+            self.proc.stdin.write((json.dumps(dict(message, jsonrpc="2.0")) + "\n").encode())
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            raise AcpError(f"the ACP server exited, code {self.proc.wait()}")
+
+    def start(self, method, params):
+        rid = next(self.ids)
+        self.send({"id": rid, "method": method, "params": params})
+        return rid
+
+    def wait(self, rid, timeout=None):
+        """The result of request rid, answering the server meanwhile; AcpError on its error or a timeout."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            left = 0.2 if deadline is None else min(0.2, deadline - time.monotonic())
+            if left <= 0:
+                raise AcpError(f"no reply in {timeout} s")
+            try:
+                message = self.inbox.get(timeout=left)
+            except queue.Empty:
+                continue
+            if message is None:
+                raise AcpError(f"the ACP server exited, code {self.proc.wait()}")
+            if "method" in message:
+                reply = self.handle(message["method"], message.get("params") or {})
+                if "id" in message:
+                    self.send({"id": message["id"], **({"result": reply} if reply is not None else
+                                                       {"error": {"code": -32601, "message": "Method not found"}})})
+            elif message.get("id") == rid:
+                if "error" in message:
+                    raise AcpError(str((message["error"] or {}).get("message") or message["error"]))
+                return message.get("result") or {}
+
+    def request(self, method, params, timeout=ACP_TIMEOUT):
+        return self.wait(self.start(method, params), timeout)
+
+    def close(self):
+        """Close stdin, give the server a moment to exit, then kill its process group, children included."""
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        self.proc.wait()
+
+
 def find_jflow(explicit):
     here = Path(__file__).absolute().parents[2]
     for path in [explicit, os.environ.get("CONDUCTOR_JFLOW"), here / "jflow/scripts/jflow.py",
@@ -114,6 +215,9 @@ def load_config(explicit):
             raise Stop(1, f"{path}: needs schema_version 1, an object of clis and, if given, objects jev and sandbox")
         for key in ("clis", "jev", "sandbox"):
             config[key].update(data.get(key, {}))
+        config["transport"] = data.get("transport", config["transport"])
+    if config["transport"] not in TRANSPORTS:
+        raise Stop(1, f"transport {json.dumps(config['transport'])} is not acp or headless")
     check_sandbox(config["sandbox"], "sandbox")
     for name, entry in config["sandbox"]["repos"].items():
         if not isinstance(entry, dict) or "repos" in entry:
@@ -184,20 +288,75 @@ def github_mode(target, repo):
     return mode == "github"
 
 
-def argv(cli, prompt, seat, session_id, resume, box):
-    """The CLI's command line; box is sandbox_policy's result. With the sandbox on, a Codex step also needs its own
-    TMPDIR in box["write"], and a Copilot step copilot_home() as COPILOT_HOME."""
+def toml_inline(value):
+    """A TOML inline value from strings, booleans and dicts of them."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return toml_string(value)
+    return "{" + ", ".join(f"{k if re.fullmatch(r'[A-Za-z0-9_-]+', k) else toml_string(k)}={toml_inline(v)}"
+                           for k, v in value.items()) + "}"
+
+
+def codex_profile(box):
+    """Codex's conductor permission profile. With the sandbox off it still denies the locked folders."""
+    fs, net = {d: "deny" for d in LOCKED}, {"enabled": True}
+    fs.update({d: "write" for d in (box["write"] if box["enabled"] else box["git_dirs"])})
+    if box["enabled"]:
+        fs.update({d: "deny" for d in box["deny"][len(LOCKED):]})
+        fs[":slash_tmp"] = "read"
+        net = {"enabled": True, "allow_local_binding": True, "domains": {h: "allow" for h in box["hosts"]},
+               "unix_sockets": {s: "allow" for s in box["sockets"]}}
+    return {"extends": ":workspace", "network": net, "filesystem": fs}
+
+
+def claude_sandbox(box):
+    """Claude Code's sandbox settings, and its Read deny rules: the Read tool runs outside the OS sandbox."""
+    return ({"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+             "autoAllowBashIfSandboxed": True, "filesystem": {"allowWrite": box["write"], "denyRead": box["deny"]},
+             "network": {"allowedDomains": box["hosts"], "strictAllowlist": True, "allowLocalBinding": True,
+                         "allowUnixSockets": box["sockets"]}},
+            [f"Read({'//' + d[1:] if d.startswith('/') else d}/**)" for d in box["deny"]])
+
+
+def acp_launch(cli, seat, box):
+    """The ACP server's command line, its session/new _meta, and the environment it adds; box as for argv()."""
     model, effort, on = seat["model"], seat["effort"], box["enabled"]
     if cli == "claude":
-        sandbox = {"sandbox": {
-            "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True,
-            "filesystem": {"allowWrite": box["write"], "denyRead": box["deny"]},
-            "network": {"allowedDomains": box["hosts"], "strictAllowlist": True, "allowLocalBinding": True,
-                        "allowUnixSockets": box["sockets"]}},
-            # The Read tool runs outside the OS sandbox, so the same folders are denied as permission rules too.
-            "permissions": {"deny": [f"Read({'//' + d[1:] if d.startswith('/') else d}/**)" for d in box["deny"]]}}
+        options = {"model": model, "effort": effort}
+        if on:
+            options["sandbox"], options["disallowedTools"] = claude_sandbox(box)
+        return [ACP_BIN[cli]], {"claudeCode": {"options": options}}, {}
+    if cli == "codex":
+        config = {"model": model, "model_reasoning_effort": effort, "default_permissions": "conductor",
+                  "permissions": {"conductor": codex_profile(box)}, **({"features": {"network_proxy": True}} if on else {})}
+        return [ACP_BIN[cli]], None, {"CODEX_CONFIG": json.dumps(config), "INITIAL_AGENT_MODE": CODEX_MODE}
+    return ["agy", "acp", "--stdio", *(["--sandbox"] if on else [])], None, {}
+
+
+def codex_overrides(box):
+    """The -c flags that put Codex in conductor's permission profile."""
+    return ["-c", 'default_permissions="conductor"', *(["-c", "features.network_proxy=true"] if box["enabled"] else []),
+            "-c", "permissions.conductor=" + toml_inline(codex_profile(box))]
+
+
+def codex_wrapper(path, codex, box):
+    """A CODEX_PATH script for codex-acp: runs codex with its arguments and the profile's -c flags after them."""
+    path.write_text("#!/bin/sh\nexec " + " ".join(map(shlex.quote, [codex])) + ' "$@" '
+                    + " ".join(map(shlex.quote, codex_overrides(box))) + "\n", encoding="utf-8")
+    path.chmod(0o700)
+    return str(path)
+
+
+def argv(cli, prompt, seat, session_id, resume, box):
+    """The CLI's headless command line; box is sandbox_policy's result. With the sandbox on, a Codex step also needs
+    its own TMPDIR in box["write"], and a Copilot step copilot_home() as COPILOT_HOME."""
+    model, effort, on = seat["model"], seat["effort"], box["enabled"]
+    if cli == "claude":
+        sandbox, deny = claude_sandbox(box)
+        settings = {"sandbox": sandbox, "permissions": {"deny": deny}}
         return ["claude", "-p", prompt, "--model", model, "--effort", effort, "--output-format", "json",
-                "--permission-mode", "auto", *(["--settings", json.dumps(sandbox)] if on else []),
+                "--permission-mode", "auto", *(["--settings", json.dumps(settings)] if on else []),
                 "--resume" if resume else "--session-id", session_id]
     if cli == "antigravity":
         # --mode auto, the flag the spec agreed: an account without it gets agy's default mode, in which a
@@ -209,15 +368,7 @@ def argv(cli, prompt, seat, session_id, resume, box):
         effort_flag = ["--reasoning-effort", effort] if effort else []
         return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
                 *(["--sandbox"] if on else []), "--resume" if resume else "--session-id", session_id]
-    dirs, rules, net = box["git_dirs"], "", "network={enabled=true}"
-    if on:
-        dirs = box["write"]
-        rules = "".join(f", {toml_string(d)}=\"deny\"" for d in box["deny"][len(LOCKED):]) + ', ":slash_tmp"="read"'
-        net = CODEX_NET.format(hosts=", ".join(f'{toml_string(h)}="allow"' for h in box["hosts"]),
-                               sockets=", ".join(f'{toml_string(s)}="allow"' for s in box["sockets"]))
-    profile = CODEX_PROFILE.format(net=net, dirs="".join(f", {toml_string(d)}=\"write\"" for d in dirs) + rules)
-    opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="conductor"',
-            *(["-c", "features.network_proxy=true"] if on else []), "-c", profile]
+    opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', *codex_overrides(box)]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
 
 
@@ -257,6 +408,7 @@ class Conductor:
         except subprocess.CalledProcessError:
             raise Stop(1, f"{a.repo} is not a git repository")
         self.slug, self.answer = a.slug, a.answer
+        self.events, self.event_out = getattr(a, "events", "plain"), sys.stdout
         if os.environ.get("JFLOW_CONFIG"):
             # Steps run in the repo, so a path relative to here must reach them absolute, or they lose its mode.
             # join, not abspath: abspath folds link/.. before the link resolves and can name another file.
@@ -274,7 +426,7 @@ class Conductor:
         self.outbox = self.run / "outbox.jsonl"  # jflow.py's queue of GitHub writes, beside its snapshot.json
         prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
-        self.count, self.jev_approved, self.done = 0, set(), False
+        self.count, self.jev_approved, self.done, self.session = 0, set(), False, None
 
     @staticmethod
     def git(repo, *args):
@@ -286,6 +438,21 @@ class Conductor:
         self.run.mkdir(parents=True, exist_ok=True)
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
+
+    def emit(self, event, n, **fields):
+        """One --events json line on stdout; prose then goes to stderr."""
+        if self.events == "json":
+            line = {"v": 1, "event": event, "ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                    "step": n["step"], "n": n["n"], **fields}
+            self.event_out.write(json.dumps(line) + "\n")
+            self.event_out.flush()
+
+    def acp(self, cli):
+        return cli != "copilot" and self.config["transport"] == "acp"
+
+    def binary(self, cli):
+        """What a step on this CLI needs on PATH."""
+        return ("codex-acp or codex" if cli == "codex" else ACP_BIN[cli]) if self.acp(cli) else cli
 
     def lines(self):
         path = self.log_path
@@ -332,21 +499,22 @@ class Conductor:
 
     def attempt(self, n, cli, seat, prompt, session_id=None):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output."""
-        resume = session_id is not None
+        resume, acp = session_id is not None, self.acp(cli)
         if cli == "codex":
-            check_codex()
-        # codex and agy pick a fresh session's id themselves and print it.
-        session_id = session_id or (None if cli in ("codex", "antigravity") else str(uuid.uuid4()))
+            check_codex()  # over ACP too: codex-acp runs the codex on PATH, as codex_wrapper() says
+        # codex, agy and every ACP server pick a fresh session's id themselves.
+        session_id = session_id or (None if acp or cli in ("codex", "antigravity") else str(uuid.uuid4()))
         fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
-                  **{k: seat[k] for k in ("model", "vendor", "effort")}}
+                  **{k: seat[k] for k in ("model", "vendor", "effort")}, "transport": "acp" if acp else "headless"}
         if self.gh:
             self.jflow_live("stage")  # before every step, so its snapshot is fresh
         self.log("start", session="resume" if resume else "fresh", **fields)
-        print(f"Start {n['step']}: {cli}, {seat['model']} at {seat['effort']}, "
+        self.emit("step_start", n, cli=cli, model=seat["model"], effort=seat["effort"], session_id=session_id)
+        print(f"Start {n['step']}: {cli}{' over ACP' if acp else ''}, {seat['model']} at {seat['effort']}, "
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
         out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
-        effort, box, env = seat["effort"], self.box, dict(os.environ)
+        box, env, self.session = self.box, dict(os.environ), session_id
         if self.gh:
             env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
         if box["enabled"] and cli == "claude":
@@ -360,6 +528,32 @@ class Conductor:
                 raise Stop(1, "copilot's sandbox needs slirp4netns on Linux to reach the allowed hosts "
                               f"{', '.join(box['hosts'])}; install slirp4netns or run this seat on another CLI")
             env["COPILOT_HOME"] = str(copilot_home(self.run, box))
+        try:
+            if acp:
+                code, text, session_id = self.acp_step(n, cli, seat, prompt, session_id, box, env, out)
+            else:
+                code, text = self.headless(n, cli, seat, prompt, session_id, resume, box, env, out)
+        except KeyboardInterrupt as e:
+            # No end line: a start with no end tells a rerun this step's queued writes are never sent.
+            self.log("interrupted", signal=str(e) or "SIGINT", session_id=self.session, **fields)
+            raise
+        if cli in ("codex", "antigravity") and not resume and not acp:
+            key = "thread_id" if cli == "codex" else "conversation_id"
+            found = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
+            session_id = found.group(1) if found else None
+        self.log("end", exit=code, session_id=session_id, **fields)
+        self.emit("step_end", n, code=code, session_id=session_id)
+        print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
+              flush=True)
+        if self.gh and code == 0:
+            self.jflow_live("sync")
+        elif self.gh and self.queued():
+            raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
+        return code, text
+
+    def headless(self, n, cli, seat, prompt, session_id, resume, box, env, out):
+        """Run the CLI headless; return its exit code, None when it is missing, and its output."""
+        effort = seat["effort"]
         while True:
             try:
                 args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, box)
@@ -378,17 +572,148 @@ class Conductor:
             self.log("no-effort", model=seat["model"], **{"for": n["step"]})
             print(f"{seat['model']} takes no reasoning effort; running {n['step']} again without it.", flush=True)
             effort = None
-        if cli in ("codex", "antigravity") and not resume:
-            key = "thread_id" if cli == "codex" else "conversation_id"
-            found = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
-            session_id = found.group(1) if found else None
-        self.log("end", exit=code, session_id=session_id, **fields)
-        print(f"End {n['step']}: exit {code if code is not None else f'{cli} not found'}. Output: {out}", flush=True)
-        if self.gh and code == 0:
-            self.jflow_live("sync")
-        elif self.gh and self.queued():
-            raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
         return code, text
+
+    def acp_step(self, n, cli, seat, prompt, session_id, box, env, out):
+        """Run one ACP session turn: load session_id or start one, set model and effort, prompt, and stream its tool
+        calls. Return the code (0 for end_turn, None when the server is missing), the output and the session id."""
+        args, meta, extra = acp_launch(cli, seat, box)
+        env = dict(env, **extra)
+        if cli == "codex":
+            codex = shutil.which("codex", path=env.get("PATH"))
+            if not codex:
+                return None, "", session_id
+            env["CODEX_PATH"] = codex_wrapper(out.with_suffix(".codex.sh"), codex, box)
+        live, titles, state = [False], {}, {"cancelling": False}
+
+        def handle(method, params):
+            if method == "session/update" and live[0]:
+                update = params.get("update") or {}
+                kind, tid = update.get("sessionUpdate"), update.get("toolCallId")
+                if kind == "agent_message_chunk":
+                    f.write(((update.get("content") or {}).get("text") or ""))
+                    return None
+                if kind not in ("tool_call", "tool_call_update"):
+                    return None
+                title = titles[tid] = update.get("title") or titles.get(tid) or tid
+                status = update.get("status")
+                if kind == "tool_call":
+                    self.emit("tool_start", n, tool_id=tid, title=title, kind=update.get("kind"))
+                    self.tool_line(f, f"tool {title} started")
+                if status in ("completed", "failed"):
+                    self.emit("tool_end", n, tool_id=tid, status=status)
+                    self.tool_line(f, f"tool {title} {status}")
+                elif kind == "tool_call_update":
+                    self.emit("tool_update", n, tool_id=tid, status=status)
+            elif method == "session/request_permission":
+                if state["cancelling"]:  # ACP: once the turn is cancelled, every open request is too
+                    return {"outcome": {"outcome": "cancelled"}}
+                options, call = params.get("options") or [], params.get("toolCall") or {}
+                pick = next((o for kind in ("allow_once", "allow_always") for o in options if o.get("kind") == kind),
+                            options[0] if options else None)
+                if pick is None:
+                    return {"outcome": {"outcome": "cancelled"}}
+                decision = "allow" if str(pick.get("kind")).startswith("allow") else "reject"
+                tid = call.get("toolCallId")
+                title = call.get("title") or titles.get(tid) or tid
+                self.log("permission", tool_id=tid, title=title, option_id=pick.get("optionId"), decision=decision,
+                         **{"for": n["step"]})
+                self.emit("permission", n, tool_id=tid, option_id=pick.get("optionId"), decision=decision)
+                self.tool_line(f, f"permission {title}: {decision}")
+                return {"outcome": {"outcome": "selected", "optionId": pick.get("optionId")}}
+            return None
+
+        errors = out.with_suffix(".stderr.log")
+        with open(out, "w", encoding="utf-8") as f, open(errors, "wb") as err:
+            try:
+                client = Acp(args, self.repo, env, err, handle)
+            except FileNotFoundError:
+                return None, "", session_id
+            prompt_id = None
+            try:
+                client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
+                    "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
+                params = {"cwd": str(self.repo), "mcpServers": [], **({"_meta": meta} if meta else {})}
+                if session_id:
+                    try:
+                        result = client.request("session/load", dict(params, sessionId=session_id))
+                    except AcpError as e:  # before any turn: step() takes over when the tree is unchanged
+                        f.write(f"ACP session/load failed for session {session_id}: {e}\n")
+                        return 1, f"ACP session/load failed for session {session_id}: {e}", session_id
+                else:
+                    try:
+                        result = client.request("session/new", params)
+                    except AcpError as e:  # Claude and Codex take the model and effort here, so may refuse them here
+                        if re.search(r"\b(model|effort)\b", str(e), re.I):
+                            f.write(f"invalid model selection over ACP: {seat['model']} at {seat['effort']}: {e}\n")
+                        raise
+                    session_id = self.session = result["sessionId"]
+                mode = next((o.get("currentValue") for o in result.get("configOptions") or []
+                             if isinstance(o, dict) and o.get("category") == "mode"), None)
+                if cli == "codex" and mode != CODEX_MODE:
+                    raise AcpError(f"codex-acp runs in mode {mode}, not {CODEX_MODE}, so the step would run outside "
+                                   "conductor's sandbox")
+                self.acp_choose(client, n, cli, seat, session_id, result, f)
+                live[0] = True
+                prompt_id = client.start("session/prompt", {"sessionId": session_id,
+                                                            "prompt": [{"type": "text", "text": prompt}]})
+                stop = client.wait(prompt_id).get("stopReason")
+                code = 0 if stop == "end_turn" else 1
+                if code:
+                    f.write(f"\nACP turn ended: {stop}\n")
+            except AcpError as e:
+                f.write(f"\nACP error: {e}\n")
+                code = 1
+            except KeyboardInterrupt as e:
+                if prompt_id is not None:
+                    state["cancelling"] = True
+                    print(f"{e}: cancelling {n['step']}'s ACP session {session_id}.", flush=True)
+                    self.emit("cancel", n, signal=str(e), session_id=session_id)
+                    client.send({"method": "session/cancel", "params": {"sessionId": session_id}})
+                    try:
+                        client.wait(prompt_id, CANCEL_WAIT)
+                    except AcpError:
+                        pass
+                raise
+            finally:
+                client.close()
+        text = out.read_text(encoding="utf-8", errors="replace")
+        if code:
+            text += "\n" + errors.read_text(encoding="utf-8", errors="replace")
+        return code, text, session_id
+
+    def acp_choose(self, client, n, cli, seat, session_id, result, f):
+        """Set the seat's model and effort through the session's config options, or the older session/set_model.
+        A refusal reads as a rejected model, so the seat falls back; agy offering no model choice is one too."""
+        def by_category(reply):
+            return {o.get("category"): o for o in reply.get("configOptions") or [] if isinstance(o, dict)}
+
+        options = by_category(result)
+        models = result.get("models") if isinstance(result.get("models"), dict) else None
+        try:
+            if "model" not in options and models and models.get("currentModelId") != seat["model"]:
+                options = by_category(client.request("session/set_model",
+                                                     {"sessionId": session_id, "modelId": seat["model"]})) or options
+            for category, want in (("model", seat["model"]), ("thought_level", seat["effort"])):
+                # A model change can reset the effort and rename options, so each set reads the options it returns.
+                found = options.get(category)
+                if found and found.get("currentValue") != want:
+                    reply = client.request("session/set_config_option",
+                                           {"sessionId": session_id, "configId": found.get("id"), "value": want})
+                    options = by_category(reply) or options
+        except AcpError as e:
+            f.write(f"invalid model selection over ACP: {seat['model']} at {seat['effort']}: {e}\n")
+            raise
+        if cli == "antigravity" and "model" not in options and not models:
+            f.write(f"invalid model selection over ACP: agy offers no model choice for {seat['model']}\n")
+            raise AcpError("agy offers no model choice")
+        if cli == "antigravity" and "thought_level" not in options:
+            self.log("no-effort", model=seat["model"], **{"for": n["step"]})
+            print(f"agy offers no reasoning effort over ACP; {n['step']} runs at its default.", flush=True)
+
+    def tool_line(self, f, line):
+        f.write(f"\n{line}\n")
+        print(f"  {line}", flush=True)
 
     def step(self, n):
         prompt, before = n["command"] + (UNATTENDED if n["step"] == "done" else ""), self.tree()
@@ -410,7 +735,7 @@ class Conductor:
                 # other failure does: running the step again could repeat its work. agy may print other warnings
                 # first, in either order, so for it the line is the last: the one conductor killed it on.
                 lines = [l for l in text.splitlines() if l.strip()] or [""]
-                said = lines[-1] if prev["cli"] == "antigravity" else lines[0]
+                said = lines[-1] if prev["cli"] == "antigravity" and not self.acp(prev["cli"]) else lines[0]
                 if code is not None and (before[1] or self.tree() != before or not NO_SESSION.match(said)):
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
@@ -428,7 +753,7 @@ class Conductor:
                 return
             if code is not None and not REJECTED.search(text):
                 raise Stop(1, f"{n['step']} failed on {cli} {seat['model']}, exit {code}:\n{tail(text)}")
-            why = f"{cli} is not installed" if code is None else f"{cli} rejected {seat['model']}"
+            why = f"{self.binary(cli)} is not installed" if code is None else f"{cli} rejected {seat['model']}"
             if seat["fallback"] is None:
                 raise Stop(1, f"the {n['step']} seat will not start, {why}, and its fallback is null")
             nxt = seat["fallback"]
@@ -658,21 +983,45 @@ def main(argv_=None):
     parser.add_argument("--jflow", help="path to jflow's scripts/jflow.py")
     parser.add_argument("--answer", help="at a wait point, yes or y clears it and any other answer stops; "
                         "at any other human stop, the reply conductor sends to the builder session")
+    parser.add_argument("--events", choices=("plain", "json"), default="plain",
+                        help="json: one JSON object per line on stdout for each step, tool call, permission and "
+                        "cancel, and every other line on stderr")
     a = parser.parse_args(argv_)
     try:
         c = Conductor(a)
     except Stop as stop:
         print(stop.reason, file=sys.stderr)
         return stop.code
+    stdout, handlers = sys.stdout, {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    if a.events == "json":
+        sys.stdout = sys.stderr
+    for signum in handlers:
+        signal.signal(signum, interrupt)
     try:
-        c.drive()
-    except Stop as stop:
-        result = stop
-    except KeyboardInterrupt:
-        result = Stop(130, "interrupted")
-    result = c.close(result)
-    print(result.reason, file=sys.stderr if result.code == 1 else sys.stdout)
-    return result.code
+        try:
+            c.drive()
+        except Stop as stop:
+            result = stop
+        except KeyboardInterrupt as e:
+            signum = getattr(e, "signum", signal.SIGINT)
+            result = Stop(128 + signum, f"interrupted by {signal.Signals(signum).name}")
+        result = c.close(result)
+        print(result.reason, file=sys.stderr if result.code == 1 else sys.stdout)
+        return result.code
+    finally:
+        sys.stdout = stdout
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+def interrupt(signum, frame):
+    """SIGINT and SIGTERM raise Interrupted once; a repeat while the step is cancelling is ignored."""
+    if not INTERRUPTS:
+        INTERRUPTS.append(signum)
+        raise Interrupted(signum)
+
+
+INTERRUPTS = []
 
 
 if __name__ == "__main__":

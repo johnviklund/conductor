@@ -15,6 +15,7 @@ accepts defect 1 under ## Accepted, then exits 0; noop ["answer"] answers nothin
 target (GitHub mode's #N or slug: the step reads the snapshot conductor staged, queues a pull request once through
 jflow.py pr create, commits only code, and queues its notes and records through jflow.py instead of writing .jflow/;
 done also queues pr edit and pr ready. Each step appends {cli, step, local, snapshot} to env.jsonl beside FAKE_LOG).
+Run as claude-agent-acp, codex-acp or agy acp, it becomes fake_acp.py; FAKE_AS names the CLI it plays there.
 queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
 for the test to interrupt conductor).
 """
@@ -28,13 +29,16 @@ import time
 import uuid
 from pathlib import Path
 
-name, args = Path(sys.argv[0]).name, sys.argv[1:]
+name, args = os.environ.get("FAKE_AS") or Path(sys.argv[0]).name, sys.argv[1:]
+if name in ("claude-agent-acp", "codex-acp") or name == "agy" and args[:1] == ["acp"]:
+    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("fake_acp.py")), name, *args])
 scenario = json.loads(Path(os.environ["FAKE_SCENARIO"]).read_text())
 if args == ["--version"]:
     print(f"codex-cli {scenario.get('codex_version', '0.169.0')}")
     sys.exit(0)
-with open(os.environ["FAKE_LOG"], "a") as f:
-    f.write(json.dumps([name] + args) + "\n")
+if not os.environ.get("FAKE_ACP"):  # under fake_acp.py, acp.jsonl records the session instead
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(json.dumps([name] + args) + "\n")
 
 
 def opt(flag):
