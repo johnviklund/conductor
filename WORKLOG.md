@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-01 · #18 acp-steps · conductor runs claude, codex and agy steps over ACP · claude-opus-5-5
+- Claude Code, Codex and Antigravity steps run over ACP by default, through `claude-agent-acp`, `codex-acp` and `agy acp`. Conductor answers permission requests itself, prints tool calls as they happen or as `--events json` lines, and cancels a running step on `SIGINT` or `SIGTERM` without syncing its queued writes. `"transport": "headless"` restores `-p` and `exec`. codex-acp ignores a permission profile set only in `CODEX_CONFIG`, so conductor starts its Codex through a `CODEX_PATH` script that adds the profile, and stops any Codex session in another mode. Row 1 proved on the real CLIs at check-6.
+- Commits: 1606cc7, 13f62ec
+- jflow: 8 sessions · 1 fix rounds · 9 rows · 0 accepted · check 2 defects · net code +349 · tests +392 · docs +61
+
 ## 2026-11-30 · #16 sandboxed-github-mode · GitHub-mode steps run without the GitHub login, through jflow stage and sync · claude-opus-5-5
 - Every step is denied `~/.ssh` and `~/.config/gh` in both modes, and conductor adds no GitHub host. In GitHub mode, conductor runs `jflow.py stage` before each step, runs the step with `JFLOW_GH_LOCAL=1`, and runs `jflow.py sync` after each step that exits 0. A failed sync keeps `outbox.jsonl` for the rerun. A failed or interrupted step's queued writes are never sent.
 - Commits: 046350c, 8a8b7c8
