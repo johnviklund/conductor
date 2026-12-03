@@ -265,7 +265,7 @@ The skill's `config.json` holds the defaults. A `sandbox` block in the `--config
   but loopback. A local app answers only the command that started it, so conductor tells check to
   start and drive the app in one command.
 - `allow_write`, `deny_read` and `allow_unix_sockets` take absolute paths or paths under `~/`.
-- `repos` keys a repo by its folder name or its resolved path. A repo's lists add to the global
+- `repos` keys a repo by its folder name, its resolved path, or for a linked worktree its common repo root. A repo's lists add to the global
   ones, and its `enabled` wins.
 - `enabled: false` drops the sandbox flags from Claude, Copilot and `agy`, and leaves Codex on its
   baseline profile with an open network.

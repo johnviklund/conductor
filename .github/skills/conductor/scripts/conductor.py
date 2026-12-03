@@ -251,10 +251,12 @@ def check_sandbox(box, where):
             raise Stop(1, f"{where}.{key} holds a path that is neither absolute nor under ~/")
 
 
-def sandbox_policy(config, repo, git_dirs):
-    """The run's sandbox: the global lists plus the repo's entry, keyed by its folder name or resolved path."""
+def sandbox_policy(config, repo, git_dirs, common_git_dir=None):
+    """The run's sandbox: the global lists plus the repo's entry, keyed by folder name, resolved path or worktree root."""
     box, repo = config["sandbox"], Path(repo).resolve()
-    entries = [box] + [e for k, e in box["repos"].items() if k == repo.name or Path(k).expanduser().resolve() == repo]
+    roots = [repo] + ([Path(common_git_dir).resolve().parent] if common_git_dir else [])
+    entries = [box] + [e for k, e in box["repos"].items()
+                       if any(k == r.name or Path(k).expanduser().resolve() == r for r in roots)]
     lists = {k: [i for e in entries for i in e.get(k, [])] for k in SANDBOX_LISTS}
     locked = [i for i in lists["allow_write"] if any(Path(i).expanduser().is_relative_to(Path(d).expanduser())
                                                       for d in LOCKED)]
@@ -422,7 +424,8 @@ class Conductor:
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
         # The git dir and the common dir are the same folder outside a linked worktree.
-        self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}))
+        self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}),
+                                  common if common != git_dir else None)
         self.outbox = self.run / "outbox.jsonl"  # jflow.py's queue of GitHub writes, beside its snapshot.json
         prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))

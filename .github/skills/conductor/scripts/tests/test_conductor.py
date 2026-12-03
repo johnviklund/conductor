@@ -1056,6 +1056,32 @@ class ConductorTests(unittest.TestCase):
             self.assertIn(rule, profile)
         self.assertIn("--sandbox", conductor.argv("copilot", "p", seat, "s", False, box))
 
+    def test_sandbox_repo_in_linked_worktree(self):
+        # A sandbox.repos entry keyed by the common repo's folder name or resolved path applies in a linked worktree.
+        for by_path in (False, True):
+            with self.subTest(by_path=by_path):
+                self.setUp()
+                main = self.tmp / "hq"
+                self.repo = main
+                self.fixture(checks=ALL_PROVED)
+                worktree = self.tmp / "worktrees" / "hq" / "192"
+                self.git("worktree", "add", "-qb", "issue-192", str(worktree))
+                self.repo = worktree
+                key = str(main.resolve()) if by_path else "hq"
+                config = self.sandbox_config(repos={key: {"allowed_hosts": ["example.com"], "allow_write": ["/srv/hq"]},
+                                                    "other": {"allow_write": ["/srv/no"]}})
+                result = self.conduct("--config", str(config))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                build, check, _ = self.calls()
+                settings = json.loads(build[build.index("--settings") + 1])
+                self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], ["example.com"])
+                self.assertIn("/srv/hq", settings["sandbox"]["filesystem"]["allowWrite"])
+                self.assertNotIn("/srv/no", settings["sandbox"]["filesystem"]["allowWrite"])
+                profile = next(a for a in check if a.startswith("permissions.conductor="))
+                self.assertIn('"example.com"="allow"', profile)
+                self.assertIn('"/srv/hq"="write"', profile)
+                self.assertNotIn('"/srv/no"', profile)
+
     def test_github_hosts_and_keys(self):
         """#16 row 2: no GitHub host unless listed, ~/.ssh and ~/.config/gh denied on Claude, Codex on and off and
         Copilot, and allow_write under ~/.config/gh refused."""
