@@ -604,7 +604,8 @@ class ConductorTests(unittest.TestCase):
             with self.subTest(build=build, scenario=scenario):
                 self.setUp()
                 (self.tmp / "conductor.json").write_text(json.dumps(
-                    {"schema_version": 1, "clis": {"anthropic": "copilot", "openai": "copilot"}}))
+                    {"schema_version": 1, "transport": "headless",
+                     "clis": {"anthropic": "copilot", "openai": "copilot"}}))
                 self.env["CONDUCTOR_CONFIG"] = str(self.tmp / "conductor.json")
                 (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {seat: {
                     "model": build, "vendor": "anthropic", "effort": "medium", "fallback": None}
@@ -1145,7 +1146,7 @@ class ConductorTests(unittest.TestCase):
         self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
         self.fixture(checks=ALL_PROVED)
         path = self.tmp / "conductor.json"
-        path.write_text(json.dumps({"schema_version": 1, "clis": {"openai": "copilot"}}))
+        path.write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": {"openai": "copilot"}}))
         result = self.conduct("--config", str(path))
         self.assertEqual(result.returncode, 0, result.stderr)
         (home,) = (self.tmp / "home/.cache/conductor/copilot").iterdir()
@@ -1154,7 +1155,7 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(policy["userPolicy"]["network"], {"allowOutbound": False, "allowLocalNetwork": True})
         self.assertIn("~/.ssh", policy["userPolicy"]["filesystem"]["deniedPaths"])
         self.assertTrue(all("--sandbox" in c for c in self.calls()))
-        path.write_text(json.dumps({"schema_version": 1, "clis": {"openai": "copilot"},
+        path.write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": {"openai": "copilot"},
                                     "sandbox": {"allowed_hosts": ["example.com"]}}))
         self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
                                            if not (Path(d) / "slirp4netns").exists())
@@ -1442,6 +1443,56 @@ class ConductorTests(unittest.TestCase):
                     self.assertEqual(line["reason"], why)
                     (failed,) = [e for e in ends if e["exit"] != 0]
                     self.assertEqual(failed["exit"], None if case == "missing adapter" else 1)
+
+    def test_acp_copilot(self):
+        """Copilot runs over ACP by default with dotted Claude model names, --sandbox and COPILOT_HOME,
+        no-effort logging when thought_level is absent, resume, failed-resume takeover and fallback."""
+        for case, build, sandbox, scenario in (
+            ("sandboxed", "claude-opus-5-5", {"allowed_hosts": ["example.com"], "deny_read": ["~/.aws"]},
+             {"permission": ["build"]}),
+            ("no-effort", "claude-haiku-4.5", {"enabled": False}, {"no_effort": ["claude-haiku-4.5"]}),
+            ("fallback and failed resume", "claude-opus-5-5", {"enabled": False},
+             {"reject": ["gpt-6.1-sol"], "fail_resume": True}),
+        ):
+            with self.subTest(case):
+                self.setUp()
+                self.acp_config(clis={"anthropic": "copilot", "openai": "copilot"}, sandbox=sandbox)
+                (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {
+                    seat: {"model": build, "vendor": "anthropic", "effort": "medium", "fallback": None}
+                    for seat in ("build", "done")}}))
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                self.fixture(checks=ALL_PROVED, **scenario)
+                result = self.conduct()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(), [])  # no headless copilot -p
+                ends = self.lines("end")
+                self.assertEqual({e["transport"] for e in ends}, {"acp"})
+                starts = [l for l in self.acp_calls() if "argv" in l]
+                self.assertTrue(all(l["bin"] == "copilot" for l in starts))
+                if case == "sandboxed":
+                    self.assertTrue(all(l["argv"] == ["--acp", "--sandbox"] for l in starts))
+                    (home,) = (self.tmp / "home/.cache/conductor/copilot").iterdir()
+                    self.assertEqual({l["env"]["COPILOT_HOME"] for l in starts}, {str(home)})
+                    policy = json.loads((home / "settings.json").read_text())["sandbox"]
+                    self.assertEqual(policy["userPolicy"]["network"]["allowedHosts"], ["example.com"])
+                    self.assertIn("~/.aws", policy["userPolicy"]["filesystem"]["deniedPaths"])
+                    sets = [l["params"] for l in self.acp_calls("session/set_config_option")]
+                    self.assertEqual([(p["configId"], p["value"]) for p in sets[:4]],
+                                     [("model", "claude-opus-5.5"), ("effort", "medium"),
+                                      ("model", "gpt-6.1-sol"), ("effort", "high")])
+                    self.assertEqual([l["params"]["sessionId"] for l in self.acp_calls("session/load")],
+                                     [ends[0]["session_id"]])
+                    (logged,) = self.lines("permission")
+                    self.assertEqual((logged["decision"], logged["for"]), ("allow", "build"))
+                elif case == "no-effort":
+                    self.assertTrue(all(l["argv"] == ["--acp"] for l in starts))
+                    self.assertTrue(all(l["env"]["COPILOT_HOME"] is None for l in starts))
+                    self.assertEqual([l["for"] for l in self.lines("no-effort")], ["build", "done"])
+                    self.assertIn("claude-haiku-4.5 offers no reasoning effort over ACP", result.stdout)
+                else:
+                    self.assertEqual([l["to"] for l in self.lines("fallback")], ["gpt-6-astra"])
+                    self.assertEqual([l["for"] for l in self.lines("resume-failed")], ["done"])
+                    self.assertEqual(len({e["session_id"] for e in ends if e["role"] == "builder"}), 2)
 
     def test_transport_config(self):
         """#18 row 7: headless runs claude -p and codex exec; a bad transport stops before any step."""

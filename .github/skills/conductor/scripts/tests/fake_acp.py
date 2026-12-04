@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stands in for claude-agent-acp, codex-acp and agy acp: an ACP server on stdio that runs fake_cli.py's jflow step
+"""Stands in for claude-agent-acp, codex-acp, copilot --acp and agy acp: an ACP server on stdio that runs fake_cli.py's jflow step
 for each session/prompt, with a tool call around it.
 
 fake_cli.py execs it as fake_acp.py NAME ARGS. Every message it receives, its argv and env, its pid and the step's pid
@@ -23,7 +23,7 @@ from pathlib import Path
 name, args = sys.argv[1], sys.argv[2:]
 scenario = json.loads(Path(os.environ["FAKE_SCENARIO"]).read_text())
 logs = Path(os.environ["FAKE_LOG"]).parent
-cli = {"claude-agent-acp": "claude", "codex-acp": "codex", "agy": "agy"}[name]
+cli = {"claude-agent-acp": "claude", "codex-acp": "codex", "copilot": "copilot", "agy": "agy"}[name]
 lock, replies, state = threading.Lock(), queue.Queue(), {"child": None, "cancelled": False}
 
 
@@ -45,7 +45,7 @@ def update(sid, **fields):
 wrapper = Path(os.environ.get("CODEX_PATH") or "/nonexistent")
 wrapper = wrapper.read_text() if wrapper.is_file() else ""
 record(argv=args, env={k: os.environ.get(k) for k in ("CODEX_CONFIG", "INITIAL_AGENT_MODE", "TMPDIR", "JFLOW_GH_LOCAL",
-                                                      "CODEX_PATH")}, wrapper=wrapper)
+                                                      "CODEX_PATH", "COPILOT_HOME")}, wrapper=wrapper)
 config = json.loads(os.environ.get("CODEX_CONFIG") or "{}")
 session = {"model": config.get("model"), "effort": config.get("model_reasoning_effort") or scenario.get("effort_start")}
 
@@ -56,9 +56,10 @@ def options():
     profile = "permissions.conductor=" in wrapper and not scenario.get("ignore_profile")
     mode = [{"id": "mode", "category": "mode", "type": "select",
              "currentValue": os.environ["INITIAL_AGENT_MODE"] if profile else "agent"}] if cli == "codex" else []
-    return mode + [{"id": "model", "category": "model", "type": "select", "currentValue": session["model"] or "default"},
-            {"id": "effort", "category": "thought_level", "type": "select",
-             "currentValue": session["effort"] or "default"}]
+    effort = ([] if session["model"] in scenario.get("no_effort", []) else
+              [{"id": "effort", "category": "thought_level", "type": "select",
+                "currentValue": session["effort"] or "default"}])
+    return mode + [{"id": "model", "category": "model", "type": "select", "currentValue": session["model"] or "default"}] + effort
 
 
 def step_name(prompt):
@@ -81,9 +82,11 @@ def prompt_turn(rid, sid, prompt, loaded):
         while not (logs / "release").exists() and not state["cancelled"]:
             threading.Event().wait(0.05)
     model, effort = session["model"], session["effort"]
+    copilot_effort = ["--reasoning-effort", effort] if effort and model not in scenario.get("no_effort", []) else []
     headless = {"claude": ["-p", prompt, "--model", model, "--effort", effort, "--resume" if loaded else "--session-id", sid],
                 "codex": ["exec", *(["resume"] if loaded else []), "-m", model, "-c",
                           f'model_reasoning_effort="{effort}"', *([sid] if loaded else []), prompt],
+                "copilot": ["-p", prompt, "--model", model, *copilot_effort, "--resume" if loaded else "--session-id", sid],
                 "agy": ["-p", prompt, "--model", model, "--effort", effort,
                         *(["--conversation", sid] if loaded else [])]}[cli]
     out = ""

@@ -4,8 +4,8 @@
   conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT] [--events json]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error, and
-130 or 143 after SIGINT or SIGTERM. claude, codex and agy steps run over ACP, the Agent Client Protocol, unless the
-config's transport is "headless"; copilot steps always run headless.
+130 or 143 after SIGINT or SIGTERM. claude, codex, copilot and agy steps run over ACP, the Agent Client Protocol,
+unless the config's transport is "headless".
 Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl, or in
 GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, which git never tracks.
 """
@@ -58,9 +58,9 @@ CODEX_MIN = (0, 169)
 # Codex enforces its domain list only with the network_proxy feature on; with no allow entry it blocks every host.
 SANDBOX_LISTS = ("allowed_hosts", "allow_write", "deny_read", "allow_unix_sockets")
 TRANSPORTS = ("acp", "headless")
-# The ACP servers (measured 2026-12-01): npm's @agentclientprotocol/claude-agent-acp 0.113 and codex-acp 2.12, and
-# agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
-ACP_BIN = {"claude": "claude-agent-acp", "codex": "codex-acp", "antigravity": "agy"}
+# The ACP servers (measured 2026-12-01, copilot 2026-12-04): npm's @agentclientprotocol/claude-agent-acp 0.113 and
+# codex-acp 2.12, copilot 1.0.121's --acp, and agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
+ACP_BIN = {"claude": "claude-agent-acp", "codex": "codex-acp", "copilot": "copilot", "antigravity": "agy"}
 # codex-acp 2.12.1 lists only the permission profiles its app-server was started with and passes CODEX_CONFIG to
 # sessions alone, so INITIAL_AGENT_MODE names a mode it does not have and it runs "agent" instead (measured
 # 2026-12-01). Conductor starts the app-server through a CODEX_PATH wrapper that adds the profile as -c overrides,
@@ -333,6 +333,8 @@ def acp_launch(cli, seat, box):
         config = {"model": model, "model_reasoning_effort": effort, "default_permissions": "conductor",
                   "permissions": {"conductor": codex_profile(box)}, **({"features": {"network_proxy": True}} if on else {})}
         return [ACP_BIN[cli]], None, {"CODEX_CONFIG": json.dumps(config), "INITIAL_AGENT_MODE": CODEX_MODE}
+    if cli == "copilot":
+        return ["copilot", "--acp", *(["--sandbox"] if on else [])], None, {}
     return ["agy", "acp", "--stdio", *(["--sandbox"] if on else [])], None, {}
 
 
@@ -451,7 +453,7 @@ class Conductor:
             self.event_out.flush()
 
     def acp(self, cli):
-        return cli != "copilot" and self.config["transport"] == "acp"
+        return self.config["transport"] == "acp"
 
     def binary(self, cli):
         """What a step on this CLI needs on PATH."""
@@ -691,13 +693,14 @@ class Conductor:
         def by_category(reply):
             return {o.get("category"): o for o in reply.get("configOptions") or [] if isinstance(o, dict)}
 
+        model = COPILOT_DOTTED.sub(r"\1.\2", seat["model"]) if cli == "copilot" else seat["model"]
         options = by_category(result)
         models = result.get("models") if isinstance(result.get("models"), dict) else None
         try:
-            if "model" not in options and models and models.get("currentModelId") != seat["model"]:
+            if "model" not in options and models and models.get("currentModelId") != model:
                 options = by_category(client.request("session/set_model",
-                                                     {"sessionId": session_id, "modelId": seat["model"]})) or options
-            for category, want in (("model", seat["model"]), ("thought_level", seat["effort"])):
+                                                     {"sessionId": session_id, "modelId": model})) or options
+            for category, want in (("model", model), ("thought_level", seat["effort"])):
                 # A model change can reset the effort and rename options, so each set reads the options it returns.
                 found = options.get(category)
                 if found and found.get("currentValue") != want:
@@ -710,9 +713,10 @@ class Conductor:
         if cli == "antigravity" and "model" not in options and not models:
             f.write(f"invalid model selection over ACP: agy offers no model choice for {seat['model']}\n")
             raise AcpError("agy offers no model choice")
-        if cli == "antigravity" and "thought_level" not in options:
+        if cli in ("antigravity", "copilot") and "thought_level" not in options:
             self.log("no-effort", model=seat["model"], **{"for": n["step"]})
-            print(f"agy offers no reasoning effort over ACP; {n['step']} runs at its default.", flush=True)
+            name = "agy" if cli == "antigravity" else seat["model"]
+            print(f"{name} offers no reasoning effort over ACP; {n['step']} runs at its default.", flush=True)
 
     def tool_line(self, f, line):
         f.write(f"\n{line}\n")

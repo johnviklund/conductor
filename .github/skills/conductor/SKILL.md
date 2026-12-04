@@ -144,21 +144,21 @@ the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `je
 
 ## ACP
 
-Conductor runs `claude`, `codex` and `antigravity` steps over ACP, the Agent Client Protocol: JSON-RPC
+Conductor runs `claude`, `codex`, `copilot` and `antigravity` steps over ACP, the Agent Client Protocol: JSON-RPC
 on the server's stdin and stdout. Claude Code and Codex have no ACP server of their own, so install
 their npm adapters, `@agentclientprotocol/claude-agent-acp` and `@agentclientprotocol/codex-acp`, so
 that `claude-agent-acp` and `codex-acp` are on `PATH`. Conductor never downloads them. A Codex step
 also needs `codex` 0.169 or newer on `PATH`, because conductor points codex-acp's `CODEX_PATH` at a
-script that runs it. Antigravity runs `agy acp --stdio`. `copilot` always runs `copilot -p`.
+script that runs it. Copilot runs `copilot --acp`. Antigravity runs `agy acp --stdio`.
 
 Each step sends `initialize`, then `session/new`, or `session/load` with the logged session id when
 it resumes the builder, then sets the seat's model and effort, then sends one `session/prompt`. The
 ACP session id goes into the log's `end` line as `session_id`. A missing adapter, or a model or effort
 the server refuses, moves the seat to its fallback, never to `-p` or `exec`. A failed
 `session/load` hands over to a fresh session on the builder's model, as *Session* below says. Claude
-and Codex take the model and effort at launch. `agy` takes them through
-`session/set_config_option`, and an `agy` with no effort option runs at its default and logs
-`no-effort`.
+and Codex take the model and effort at launch. `copilot` and `agy` take them through
+`session/set_config_option` (Copilot maps dashed Claude names such as `claude-opus-5-5` to dotted
+`claude-opus-5.5`), and a model with no effort option runs at its default and logs `no-effort`.
 
 Conductor answers each `session/request_permission` itself, without reading stdin: it picks the
 `allow_once` option, else `allow_always`, else the first option, and logs a `permission` line. The
@@ -179,7 +179,7 @@ per line on stdout instead, and moves every other line to stderr. Each object ha
 | `permission` | `tool_id`, `option_id`, `decision`: `allow` or `reject` |
 | `cancel` | `signal`, `session_id` |
 
-Headless and Copilot steps print only `step_start` and `step_end`.
+Headless steps print only `step_start` and `step_end`.
 
 **Stopping.** `SIGINT` or `SIGTERM` during an ACP step sends `session/cancel` for its session, waits
 up to 5 seconds for the turn to end, then kills the server's process group. Conductor logs an
@@ -187,7 +187,7 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
 `SIGINT` or 143 for `SIGTERM`. In GitHub mode a rerun then stops on the step's `outbox.jsonl`, as
 *Failures* above says.
 
-**Headless.** To run these three CLIs headless as before, with `claude -p`, `codex exec` and
+**Headless.** To run steps headless as before, with `claude -p`, `codex exec`, `copilot -p` and
 `agy -p`, set `{"schema_version": 1, "transport": "headless"}` in the `--config` or
 `$CONDUCTOR_CONFIG` file. `transport` is `acp` by default. Any other value stops conductor with exit
 1 before any step runs. Headless steps print no tool calls.
@@ -219,7 +219,7 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   Headless, Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a permission
   profile that extends `:workspace`, and Antigravity with `--mode auto`. On an account without auto
   mode, a headless `agy` warns and uses its default mode, in which a step still edits files and
-  commits. An older headless Codex stops the run. Copilot runs with `--allow-all-tools`. Each step also runs in
+  commits. An older headless Codex stops the run. Headless Copilot runs with `--allow-all-tools`. Each step also runs in
   its CLI's sandbox, as *Sandbox* below says. Children keep jflow's locked rules: a child that
   reaches a public or paid action ends its step without it, and conductor stops on no progress.
 
