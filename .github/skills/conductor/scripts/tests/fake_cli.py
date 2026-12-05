@@ -18,6 +18,8 @@ done also queues pr edit and pr ready. Each step appends {cli, step, local, snap
 Run as claude-agent-acp, codex-acp, copilot --acp or agy acp, it becomes fake_acp.py; FAKE_AS names the CLI it plays there.
 queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
 for the test to interrupt conductor).
+usage (each CLI ends as the real one does with usage on: Claude Code's result object, Codex's two turn.completed
+lines, agy's JSON with input and output only, and Copilot's text summary, which holds no JSON).
 """
 import datetime as dt
 import json
@@ -114,10 +116,35 @@ def defects(n):
 
 
 def result(text):
+    if scenario.get("usage") and not os.environ.get("FAKE_ACP"):
+        usage_result(text)
+        return
     if name == "codex":
         print(json.dumps({"type": "thread.started", "thread_id": session}))
     print(json.dumps({"conversation_id": session, "status": "SUCCESS", "response": text} if name == "agy"
                      else {"session_id": session, "result": text}))
+
+
+def usage_result(text):
+    if name == "claude":
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 41210, "num_turns": 7,
+                          "result": text, "session_id": session, "total_cost_usd": 0.4121,
+                          "usage": {"input_tokens": 18, "cache_creation_input_tokens": 5120,
+                                    "cache_read_input_tokens": 40210, "output_tokens": 812,
+                                    "server_tool_use": {"web_search_requests": 0}, "service_tier": "standard"}}))
+    elif name == "codex":
+        print(json.dumps({"type": "thread.started", "thread_id": session}))
+        for used in ({"input_tokens": 24000, "cached_input_tokens": 20000, "output_tokens": 900, "reasoning_output_tokens": 300},
+                     {"input_tokens": 31000, "cached_input_tokens": 28000, "output_tokens": 1200, "reasoning_output_tokens": 0}):
+            print(json.dumps({"type": "turn.started"}))
+            print(json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": text}}))
+            print(json.dumps({"type": "turn.completed", "usage": used}))
+    elif name == "agy":
+        print(json.dumps({"conversation_id": session, "status": "SUCCESS", "response": text,
+                          "usage": {"input_tokens": 5400, "output_tokens": 700}}))
+    else:
+        print(f"{text}\n\nTotal usage est:        1 Premium request\nAPI time spent:         12s\nTotal session time:     15s\n"
+              "Usage by model:\n    gpt-6.1-sol          21.3k in, 1.1k out, 18.0k cached")
 
 
 def git(*a):

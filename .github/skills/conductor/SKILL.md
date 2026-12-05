@@ -42,6 +42,16 @@ Done when the script exits. Report its last line to the human as it stands:
 From a terminal, alias the script as `conductor`. Run one conductor per slug at a time, since both
 it and its child sessions write `run.jsonl`.
 
+Two optional flags label each step's usage record, as *Usage* under *How each step runs* says:
+
+- `--lane LANE` names the lane the run belongs to, such as `jflow`. It must be one non-empty line.
+  Without it, the records have no `lane`.
+- `--selection-policy POLICY` says how the seats were chosen: `incumbent`, `challenger`, `fallback`
+  or `manual`. The default is `incumbent`. A step that ran on a fallback seat records `fallback`
+  whatever the flag says.
+
+A bad value for either flag stops the script with a non-zero exit before any step runs.
+
 ## GitHub issue and pull request mode
 
 In jflow's issue and pull request mode the run lives in GitHub comments, and the branch holds no
@@ -211,6 +221,21 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
 - **Log.** Each start, end, fallback, failed resume, permission, interruption, Jev call, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a
   `conductor-<id>-*` folder in the system temp folder, and the script prints each log's path.
+- **Usage.** After each step that exits 0, conductor runs `jflow.py usage <slug> --step STEP` with
+  the step's model and effort, `--active-seconds`, `--harness`, `--selection-policy`, `--lane` when
+  given, and the token counts the CLI reported. `active_seconds` is the wall-clock time of the CLI
+  run alone, rounded to 2 decimals. It leaves out `stage`, `sync`, `next`, Jev and any wait for the
+  human. The harness is `claude-code`, `codex`, `copilot-cli` or `antigravity`. Tokens come from the
+  `session/prompt` reply's `usage` over ACP. Headless, they come from Claude Code's final `result`
+  object, the sum of Codex's `turn.completed` lines, and a `usage` object in `agy` or Copilot
+  JSON. Codex counts cached input inside its input, so conductor records input as the uncached rest.
+  A counter that is not a non-negative integer is left out, and a CLI that reports none, such as
+  text-mode `copilot -p`, gets no `tokens` at all, never zeros. The step's `end` line in the log
+  carries the same `active_seconds` and `tokens`. In file mode the record goes into `run.jsonl` and
+  the log commit. In GitHub mode it queues with `JFLOW_GH_LOCAL=1` before the step's `sync`, which
+  posts it to the pull request. A failed or interrupted step records no usage. When `jflow.py usage`
+  itself fails, conductor writes a `usage-failed` line, prints a one-line warning on stderr and
+  carries on.
 - **Log folder cleanup.** On exit 0 conductor deletes its log folder and the older
   `conductor-<id>-*` folders of the same run. On any other exit it keeps a folder that holds a file
   and prints its path last as `Step logs: PATH`; an empty folder goes. Every run also deletes any

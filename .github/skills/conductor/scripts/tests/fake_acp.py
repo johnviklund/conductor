@@ -8,7 +8,7 @@ session/set_config_option refuses; a model given at launch reaches fake_cli.py, 
 whose turn asks session/request_permission first), acp_hold (steps that wait for a file named release beside FAKE_LOG
 after the tool call starts), no_options (session/new offers no config options), new_reject (models session/new
 refuses when given at launch), effort_start and effort_reset (the effort a new session reports, and the one a model
-change resets it to). codex-acp reports mode INITIAL_AGENT_MODE only when its CODEX_PATH script passes the conductor
+change resets it to), acp_usage (step -> the result.usage its session/prompt reply carries). codex-acp reports mode INITIAL_AGENT_MODE only when its CODEX_PATH script passes the conductor
 profile to codex, as the real one does, and agent otherwise or under ignore_profile.
 """
 import json
@@ -105,7 +105,8 @@ def prompt_turn(rid, sid, prompt, loaded):
     if child.returncode:
         send({"id": rid, "error": {"code": -32603, "message": out.strip() or f"exit {child.returncode}"}})
     else:
-        send({"id": rid, "result": {"stopReason": "end_turn"}})
+        used = scenario.get("acp_usage", {}).get(step)
+        send({"id": rid, "result": {"stopReason": "end_turn", **({"usage": used} if used else {})}})
 
 
 for raw in sys.stdin:
