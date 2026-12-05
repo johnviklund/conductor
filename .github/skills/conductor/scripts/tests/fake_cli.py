@@ -16,6 +16,7 @@ target (GitHub mode's #N or slug: the step reads the snapshot conductor staged, 
 jflow.py pr create, commits only code, and queues its notes and records through jflow.py instead of writing .jflow/;
 done also queues pr edit and pr ready. Each step appends {cli, step, local, snapshot} to env.jsonl beside FAKE_LOG).
 Run as claude-agent-acp, codex-acp, copilot --acp or agy acp, it becomes fake_acp.py; FAKE_AS names the CLI it plays there.
+hold (headless steps that write their pid to a file named held beside FAKE_LOG, then wait for a file named release).
 queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
 for the test to interrupt conductor).
 usage (each CLI ends as the real one does with usage on: Claude Code's result object, Codex's two turn.completed
@@ -97,6 +98,11 @@ if gh:
     with open(Path(os.environ["FAKE_LOG"]).with_name("env.jsonl"), "a") as f:
         f.write(json.dumps({"cli": name, "step": step, "local": os.environ.get("JFLOW_GH_LOCAL"),
                             "snapshot": (box / "snapshot.json").exists()}) + "\n")
+if step in scenario.get("hold", []):
+    held = Path(os.environ["FAKE_LOG"]).with_name("held")
+    held.write_text(str(os.getpid()))
+    while not held.with_name("release").exists():
+        time.sleep(0.05)
 if step in scenario.get("fail", []):
     print("boom: the step failed")
     sys.exit(3)
