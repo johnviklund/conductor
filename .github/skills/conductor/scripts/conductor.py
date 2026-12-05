@@ -11,9 +11,12 @@ Each step start, fallback, stop and answer is a line with "step": "conductor" in
 GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, which git never tracks. Each step that
 exits 0 also gets a jflow.py usage record: its active seconds, token counts when the CLI reports them, lane and
 selection policy.
+While it runs, conductor holds an exclusive flock on <git-dir>/jflow/<id>/conductor.lock, whose JSON names it; a
+second conductor on the same run exits 1 at once.
 """
 import argparse
 import datetime as dt
+import fcntl
 import hashlib
 import http.client
 import itertools
@@ -440,8 +443,10 @@ class Conductor:
                                    "--git-common-dir").splitlines()
         self.gh = github_mode(a.slug, self.repo)
         # GitHub mode keeps no .jflow/ files on the branch: the log sits in the git dir, beside jflow's drive.py.
-        self.run = (Path(git_dir) / "jflow" / (issue[1] or issue[2] if issue else a.slug) if self.gh
-                    else self.repo / ".jflow" / a.slug)
+        state = Path(git_dir) / "jflow" / (issue[1] or issue[2] if issue else a.slug)
+        self.run = state if self.gh else self.repo / ".jflow" / a.slug
+        # First of all the run's writes, so a refused second conductor changes nothing.
+        self.lock = take_lock(state / "conductor.lock", a.slug, self.repo)
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
         # The git dir and the common dir are the same folder outside a linked worktree.
@@ -1016,6 +1021,31 @@ def run_agy_resume(args, repo, f, env):
         return proc.wait()
 
 
+def take_lock(path, slug, repo):
+    """Hold an exclusive flock on path for this process's life, with who holds it written inside; Stop at once when
+    another conductor holds it. The descriptor closes on exec, so no step, git or ACP server inherits the lock, and
+    the kernel drops it when this process dies, SIGKILL included. The file stays: unlinking it would race a reader."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # No O_TRUNC: opening must not wipe a live holder's payload before the lock is ours.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            held = json.loads(os.read(fd, 65536).decode("utf-8"))
+            who = f"pid {held['pid']}, started {held['started_at']}"
+        except (OSError, ValueError, TypeError, KeyError):
+            who = "its payload unreadable"
+        os.close(fd)
+        raise Stop(1, f"another conductor is running on {slug} ({who}); it holds {path}")
+    payload = {"v": 1, "pid": os.getpid(), "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+               "slug": slug, "repo": str(repo)}
+    os.ftruncate(fd, 0)
+    os.write(fd, (json.dumps(payload) + "\n").encode("utf-8"))
+    os.fsync(fd)
+    return fd
+
+
 def prune_logs(old):
     """Delete the conductor-* folders in the temp dir that old() picks; one owned by another user stays."""
     for d in Path(tempfile.gettempdir()).glob("conductor-*"):
@@ -1130,6 +1160,7 @@ def main(argv_=None):
         print(result.reason, file=sys.stderr if result.code == 1 else sys.stdout)
         return result.code
     finally:
+        os.close(c.lock)  # after close()'s stop line, log commit and push: a reader then sees the run as stopped
         sys.stdout = stdout
         for signum, handler in handlers.items():
             signal.signal(signum, handler)

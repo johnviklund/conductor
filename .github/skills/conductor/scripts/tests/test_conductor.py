@@ -1,3 +1,4 @@
+import fcntl
 import http.server
 import json
 import os
@@ -1303,7 +1304,11 @@ class ConductorTests(unittest.TestCase):
                         break
                     time.sleep(0.1)
                 calls = len(self.gh_calls())
-                os.kill(proc.pid, signum)  # conductor alone, as kill or a supervisor sends it
+                # #25 row 5: an outside process finds the live conductor through its lock and signals that pid alone.
+                lock = self.repo / ".git/jflow/3/conductor.lock"
+                alive, held = self.lock_state(lock)
+                self.assertEqual((alive, held["pid"]), (True, proc.pid))
+                os.kill(held["pid"], signum)
                 out, err = proc.communicate(timeout=60)
                 self.assertEqual(proc.returncode, code, err)
                 self.assertIn(f"{signum.name}: cancelling check", out)
@@ -1317,12 +1322,91 @@ class ConductorTests(unittest.TestCase):
                                  ("check", signum.name, cancel["params"]["sessionId"]))
                 self.assertEqual(len(self.gh_calls()), calls)  # no sync, nor anything else
                 self.assert_gone([cancel["pid"], check[0]["child"]])
+                self.assertEqual(self.lock_state(lock), (False, None))
                 queued = outbox.read_text()
                 self.assertTrue(queued.strip())
                 result = self.conduct(target="#3")
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(f"a failed step left queued GitHub writes in {outbox}", result.stderr)
                 self.assertEqual(outbox.read_text(), queued)
+
+    def lock_state(self, path):
+        """A reader's liveness check: a non-blocking shared flock on conductor.lock. (True, its JSON) while a conductor
+        holds it, else (False, None)."""
+        if not path.exists():
+            return False, None
+        with open(path, encoding="utf-8") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True, json.loads(f.read())
+        return False, None
+
+    def held_step(self):
+        """The pid of the headless step a hold scenario keeps waiting, once it waits."""
+        held = self.tmp / "held"
+        for _ in range(600):
+            if held.exists() and held.read_text():
+                return int(held.read_text())
+            time.sleep(0.1)
+        self.fail("no step reached its hold")
+
+    def test_lock_liveness_and_refusal(self):
+        """#25 rows 1, 2 and 4: while a step runs, conductor.lock in the git dir is locked and names this conductor; a
+        second start on the same run, by #N, issue URL or slug, with or without --answer, exits 1 at once naming it
+        and changes no log, outbox or temp folder; after a clean exit the file stays but the lock is free."""
+        for mode in ("github", "file"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                if mode == "github":
+                    self.gh_fixture(checks=ALL_PROVED, hold=["build"])
+                    target, others, run = "#3", ["#3", "https://github.com/o/r/issues/3"], self.repo / ".git/jflow/3"
+                    files = [run / "conductor.jsonl", run / "outbox.jsonl"]
+                else:
+                    self.fixture(checks=ALL_PROVED, hold=["build"])
+                    target, others, run = SLUG, [SLUG], self.repo / ".git/jflow" / SLUG
+                    files = [self.repo / ".jflow" / SLUG / "run.jsonl"]
+                lock = run / "conductor.lock"
+                proc = self.popen(target=target)
+                self.held_step()
+                alive, held = self.lock_state(lock)
+                self.assertTrue(alive)
+                self.assertEqual({k: held[k] for k in ("v", "pid", "slug", "repo")},
+                                 {"v": 1, "pid": proc.pid, "slug": target, "repo": str(self.repo.resolve())})
+                self.assertTrue(held["started_at"].endswith("+00:00"))
+                before = [f.read_bytes() if f.exists() else None for f in files]
+                temps = sorted(self.temp.glob("conductor-*"))
+                for other in others:
+                    for extra in ((), ("--answer", "yes")):
+                        started = time.monotonic()
+                        result = self.conduct(*extra, target=other)
+                        self.assertLess(time.monotonic() - started, 1)
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn(f"pid {proc.pid}, started {held['started_at']}", result.stderr)
+                self.assertEqual([f.read_bytes() if f.exists() else None for f in files], before)
+                self.assertEqual(sorted(self.temp.glob("conductor-*")), temps)
+                self.assertNotIn("conductor.lock", self.git("status", "--porcelain", "--untracked-files=all"))
+                (self.tmp / "release").write_text("")
+                out, err = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertTrue(lock.exists())
+                self.assertEqual(self.lock_state(lock), (False, None))
+                self.assertFalse((self.repo / ".jflow" / SLUG / "conductor.lock").exists())
+                self.assertNotIn("conductor.lock", self.git("log", "--all", "--name-only", "--format="))
+
+    def test_lock_freed_by_sigkill(self):
+        """#25 rows 1 and 3: SIGKILL to conductor alone frees the lock at once, though its step lives on."""
+        self.gh_fixture(checks=ALL_PROVED, hold=["build"])
+        lock = self.repo / ".git/jflow/3/conductor.lock"
+        proc = self.popen(target="#3")
+        step = self.held_step()
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(step)], capture_output=True))
+        self.assertTrue(self.lock_state(lock)[0])
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.communicate(timeout=60)
+        os.kill(step, 0)  # the step outlived conductor
+        self.assertTrue(lock.exists())
+        self.assertEqual(self.lock_state(lock), (False, None))
 
     def acp_sandbox_run(self, sandbox, build=None, **scenario):
         """One unattended run over ACP with this sandbox; build on agy when given, else the default seats."""

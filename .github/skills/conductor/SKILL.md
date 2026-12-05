@@ -39,8 +39,8 @@ Done when the script exits. Report its last line to the human as it stands:
 | 1 | an error: a step failed, made no progress, or no seat would start | the error and the step's log path |
 | 130, 143 | `SIGINT` or `SIGTERM` stopped the run | which step was interrupted |
 
-From a terminal, alias the script as `conductor`. Run one conductor per slug at a time, since both
-it and its child sessions write `run.jsonl`.
+From a terminal, alias the script as `conductor`. Only one conductor runs on a run at a time, as
+*Is it running?* below says.
 
 Two optional flags label each step's usage record, as *Usage* under *How each step runs* says:
 
@@ -52,6 +52,41 @@ Two optional flags label each step's usage record, as *Usage* under *How each st
 
 A bad value for either flag exits 1 before any step runs. The error never repeats a secret-like
 `--lane`.
+
+## Is it running?
+
+Each conductor holds a lock on `<git-dir>/jflow/<id>/conductor.lock` for as long as it runs, in both
+modes. `<id>` is the issue number for `#N` and issue URLs, and the slug for a plain slug. In a linked
+worktree, `<git-dir>` is that worktree's own folder under the main `.git`, so git never sees the
+file and `.jflow/<slug>/` stays clean.
+
+- **The lock.** Conductor takes an exclusive, non-blocking `flock` on the file before it does
+  anything else to the run. It then writes one JSON object: `v` is `1`, `pid` is its process id,
+  `started_at` is a UTC ISO 8601 time, `slug` is the target as given, and `repo` is the repo path.
+  No step, `git` or ACP server inherits the lock. Conductor releases it after the `stop` line and,
+  in file mode, the log commit and push. It never deletes the file.
+- **Liveness.** Open the file and try a shared, non-blocking `flock`, with `LOCK_SH | LOCK_NB`. If
+  that raises `BlockingIOError`, a conductor is running, and the JSON names it. If it succeeds, or
+  the file is missing, none is running. The kernel drops the lock when the process dies, so this
+  holds after a clean exit, `SIGTERM`, `SIGKILL` or a reboot, even though old JSON stays in the file.
+
+  ```python
+  import fcntl, json
+  with open(path) as f:
+      try:
+          fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+          alive = False
+      except BlockingIOError:
+          alive, holder = True, json.loads(f.read())
+  ```
+
+- **A second start.** While the lock is held, any other conductor on the same run exits 1 at once.
+  That covers `--answer` reruns and both `#N` and the issue URL. Its stderr names the running
+  conductor's `pid` and `started_at`. It writes no log line, touches no `outbox.jsonl` or temp
+  folder, and runs no `jflow.py`, `git commit` or `git push`.
+- **Stopping it from outside.** Check that the lock is held, read `pid` from the file, and send
+  `SIGTERM` to that pid alone, never to its process group. Conductor stops as *Stopping* under
+  *ACP* says, exits 143 and releases the lock.
 
 ## GitHub issue and pull request mode
 
