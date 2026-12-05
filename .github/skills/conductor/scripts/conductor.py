@@ -1024,42 +1024,41 @@ def run_agy_resume(args, repo, f, env):
 
 def take_lock(path, slug, repo):
     """Hold an exclusive flock on path for this process's life, with who holds it written inside; Stop at once when
-    another conductor holds it. path never names a locked file whose JSON is old or missing: the JSON goes into a
-    private file, locked first and then renamed over path. Starters take turns on a lock of path's folder, which
-    readers never touch, and test the old file with a shared lock, which a reader's shared lock does not block.
-    Each descriptor closes on exec, so no step, git or ACP server inherits the lock, and the kernel drops it when
-    this process dies, SIGKILL included. The file stays after exit: deleting it would race a reader."""
+    another conductor holds it or is starting. Two locks, both kept until exit: a non-blocking one on path's folder,
+    which only conductors take, admits one conductor at a time without waiting; the lock on path, which readers test,
+    comes only after the JSON is written, so a held path always names its holder. path is never replaced or deleted,
+    so a reader that opened it earlier still tests the live lock. Each descriptor closes on exec, so no step, git or
+    ACP server inherits a lock, and the kernel drops both when this process dies, SIGKILL included."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"v": 1, "pid": os.getpid(), "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-               "slug": slug, "repo": str(repo)}
     turn = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    fd, mine = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.")  # Python opens it close-on-exec
+    # No O_TRUNC: opening must not wipe a live holder's JSON.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
     try:
-        fcntl.flock(turn, fcntl.LOCK_EX)  # held by another starter for microseconds at most
-        os.fchmod(fd, 0o644)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        os.write(fd, (json.dumps(payload) + "\n").encode("utf-8"))
-        os.fsync(fd)
-        old = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
-            fcntl.flock(old, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             try:
-                held = json.loads(os.read(old, 65536).decode("utf-8"))
-                who = f"pid {held['pid']}, started {held['started_at']}"
-            except (OSError, ValueError, TypeError, KeyError):
-                who = "its payload unreadable"
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                who = "it is still starting"
+            except BlockingIOError:
+                try:
+                    held = json.loads(os.read(fd, 65536).decode("utf-8"))
+                    who = f"pid {held['pid']}, started {held['started_at']}"
+                except (OSError, ValueError, TypeError, KeyError):
+                    who = "its payload unreadable"
             raise Stop(1, f"another conductor is running on {slug} ({who}); it holds {path}")
-        finally:
-            os.close(old)
-        os.replace(mine, path)
-        return fd
+        payload = {"v": 1, "pid": os.getpid(), "slug": slug, "repo": str(repo),
+                   "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, (json.dumps(payload) + "\n").encode("utf-8"), 0)
+        os.fsync(fd)
+        # Blocking, but only on a reader's brief shared lock: the folder lock already shut out every other conductor.
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd, turn  # closed in this order, so no new starter writes while path is still held
     except BaseException:
         os.close(fd)
-        os.unlink(mine)
-        raise
-    finally:
         os.close(turn)
+        raise
 
 
 def prune_logs(old):
@@ -1176,7 +1175,8 @@ def main(argv_=None):
         print(result.reason, file=sys.stderr if result.code == 1 else sys.stdout)
         return result.code
     finally:
-        os.close(c.lock)  # after close()'s stop line, log commit and push: a reader then sees the run as stopped
+        for fd in c.lock:  # after close()'s stop line, log commit and push: a reader then sees the run as stopped
+            os.close(fd)
         sys.stdout = stdout
         for signum, handler in handlers.items():
             signal.signal(signum, handler)

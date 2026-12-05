@@ -1420,17 +1420,46 @@ class ConductorTests(unittest.TestCase):
                 return result
             return call
 
+        early = open(path, encoding="utf-8")  # check-2 defect 1: a reader that opened the file before the restart
+        self.addCleanup(early.close)
         with unittest.mock.patch.object(conductor.fcntl, "flock", watch(flock)), \
-                unittest.mock.patch.object(conductor.os, "write", watch(os.write)), \
-                unittest.mock.patch.object(conductor.os, "replace", watch(os.replace)):
-            fd = conductor.take_lock(path, "#3", self.tmp)
+                unittest.mock.patch.object(conductor.os, "ftruncate", watch(os.ftruncate)), \
+                unittest.mock.patch.object(conductor.os, "pwrite", watch(os.pwrite)):
+            locks = conductor.take_lock(path, "#3", self.tmp)
         try:
             self.assertEqual(seen[-1], os.getpid())
             self.assertEqual(set(seen) - {None}, {os.getpid()})
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(early, fcntl.LOCK_SH | fcntl.LOCK_NB)
         finally:
-            os.close(fd)
+            for fd in locks:
+                os.close(fd)
         self.assertEqual(self.lock_state(path), (False, None))
         self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["conductor.lock"])
+
+    def test_lock_refuses_beside_a_stalled_starter(self):
+        """Check-2 defect 2: a starter stopped before it locks conductor.lock still holds the run's folder lock. A
+        third start exits at once instead of waiting on it, and names the live conductor once there is one."""
+        path = self.tmp / "jflow" / "3" / "conductor.lock"
+        path.parent.mkdir(parents=True)
+        stalled = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, stalled)
+        fcntl.flock(stalled, fcntl.LOCK_EX)
+        started = time.monotonic()
+        with self.assertRaises(conductor.Stop) as refused:
+            conductor.take_lock(path, "#3", self.tmp)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(refused.exception.code, 1)
+        self.assertIn("it is still starting", refused.exception.reason)
+        fcntl.flock(stalled, fcntl.LOCK_UN)
+        locks = conductor.take_lock(path, "#3", self.tmp)
+        try:
+            with self.assertRaises(conductor.Stop) as refused:
+                conductor.take_lock(path, "#03", self.tmp)
+            self.assertIn(f"pid {os.getpid()}, started ", refused.exception.reason)
+        finally:
+            for fd in locks:
+                os.close(fd)
 
     def test_lock_freed_by_sigkill(self):
         """#25 rows 1 and 3: SIGKILL to conductor alone frees the lock at once, though its step lives on."""
