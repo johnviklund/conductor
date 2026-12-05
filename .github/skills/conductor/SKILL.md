@@ -56,13 +56,16 @@ A bad value for either flag exits 1 before any step runs. The error never repeat
 ## Is it running?
 
 Each conductor holds a lock on `<git-dir>/jflow/<id>/conductor.lock` for as long as it runs, in both
-modes. `<id>` is the issue number for `#N` and issue URLs, and the slug for a plain slug. In a linked
+modes. `<id>` is the issue number for `#N` and issue URLs, without leading zeros, so `#03` and `#3`
+share one lock. For a plain slug, `<id>` is the slug. In a linked
 worktree, `<git-dir>` is that worktree's own folder under the main `.git`, so git never sees the
 file and `.jflow/<slug>/` stays clean.
 
-- **The lock.** Conductor takes an exclusive, non-blocking `flock` on the file before it does
-  anything else to the run. It then writes one JSON object: `v` is `1`, `pid` is its process id,
-  `started_at` is a UTC ISO 8601 time, `slug` is the target as given, and `repo` is the repo path.
+- **The lock.** Before it does anything else to the run, conductor writes one JSON object to a new
+  file beside `conductor.lock`, takes an exclusive `flock` on it, and renames it over
+  `conductor.lock`. A held lock therefore always carries its holder's JSON, never an older run's.
+  In the JSON, `v` is `1`, `pid` is its process id, `started_at` is a UTC ISO 8601 time, `slug` is
+  the target as given, and `repo` is the repo path.
   No step, `git` or ACP server inherits the lock. Conductor releases it after the `stop` line and,
   in file mode, the log commit and push. It never deletes the file.
 - **Liveness.** Open the file and try a shared, non-blocking `flock`, with `LOCK_SH | LOCK_NB`. If

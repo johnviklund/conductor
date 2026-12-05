@@ -443,7 +443,8 @@ class Conductor:
                                    "--git-common-dir").splitlines()
         self.gh = github_mode(a.slug, self.repo)
         # GitHub mode keeps no .jflow/ files on the branch: the log sits in the git dir, beside jflow's drive.py.
-        state = Path(git_dir) / "jflow" / (issue[1] or issue[2] if issue else a.slug)
+        # #03 and #3 are one issue to jflow, so they share one folder and one lock.
+        state = Path(git_dir) / "jflow" / (str(int(issue[1] or issue[2])) if issue else a.slug)
         self.run = state if self.gh else self.repo / ".jflow" / a.slug
         # First of all the run's writes, so a refused second conductor changes nothing.
         self.lock = take_lock(state / "conductor.lock", a.slug, self.repo)
@@ -1023,27 +1024,42 @@ def run_agy_resume(args, repo, f, env):
 
 def take_lock(path, slug, repo):
     """Hold an exclusive flock on path for this process's life, with who holds it written inside; Stop at once when
-    another conductor holds it. The descriptor closes on exec, so no step, git or ACP server inherits the lock, and
-    the kernel drops it when this process dies, SIGKILL included. The file stays: unlinking it would race a reader."""
+    another conductor holds it. path never names a locked file whose JSON is old or missing: the JSON goes into a
+    private file, locked first and then renamed over path. Starters take turns on a lock of path's folder, which
+    readers never touch, and test the old file with a shared lock, which a reader's shared lock does not block.
+    Each descriptor closes on exec, so no step, git or ACP server inherits the lock, and the kernel drops it when
+    this process dies, SIGKILL included. The file stays after exit: deleting it would race a reader."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # No O_TRUNC: opening must not wipe a live holder's payload before the lock is ours.
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        try:
-            held = json.loads(os.read(fd, 65536).decode("utf-8"))
-            who = f"pid {held['pid']}, started {held['started_at']}"
-        except (OSError, ValueError, TypeError, KeyError):
-            who = "its payload unreadable"
-        os.close(fd)
-        raise Stop(1, f"another conductor is running on {slug} ({who}); it holds {path}")
     payload = {"v": 1, "pid": os.getpid(), "started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                "slug": slug, "repo": str(repo)}
-    os.ftruncate(fd, 0)
-    os.write(fd, (json.dumps(payload) + "\n").encode("utf-8"))
-    os.fsync(fd)
-    return fd
+    turn = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    fd, mine = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.")  # Python opens it close-on-exec
+    try:
+        fcntl.flock(turn, fcntl.LOCK_EX)  # held by another starter for microseconds at most
+        os.fchmod(fd, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, (json.dumps(payload) + "\n").encode("utf-8"))
+        os.fsync(fd)
+        old = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(old, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                held = json.loads(os.read(old, 65536).decode("utf-8"))
+                who = f"pid {held['pid']}, started {held['started_at']}"
+            except (OSError, ValueError, TypeError, KeyError):
+                who = "its payload unreadable"
+            raise Stop(1, f"another conductor is running on {slug} ({who}); it holds {path}")
+        finally:
+            os.close(old)
+        os.replace(mine, path)
+        return fd
+    except BaseException:
+        os.close(fd)
+        os.unlink(mine)
+        raise
+    finally:
+        os.close(turn)
 
 
 def prune_logs(old):

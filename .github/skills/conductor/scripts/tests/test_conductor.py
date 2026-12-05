@@ -1360,7 +1360,9 @@ class ConductorTests(unittest.TestCase):
                 self.setUp()
                 if mode == "github":
                     self.gh_fixture(checks=ALL_PROVED, hold=["build"])
-                    target, others, run = "#3", ["#3", "https://github.com/o/r/issues/3"], self.repo / ".git/jflow/3"
+                    # Check-1 defect 2: #03 and a padded URL are issue 3 to jflow, so they meet the same lock.
+                    others = ["#3", "https://github.com/o/r/issues/3", "#03", "https://github.com/o/r/issues/03"]
+                    target, run = "#3", self.repo / ".git/jflow/3"
                     files = [run / "conductor.jsonl", run / "outbox.jsonl"]
                 else:
                     self.fixture(checks=ALL_PROVED, hold=["build"])
@@ -1393,6 +1395,42 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(self.lock_state(lock), (False, None))
                 self.assertFalse((self.repo / ".jflow" / SLUG / "conductor.lock").exists())
                 self.assertNotIn("conductor.lock", self.git("log", "--all", "--name-only", "--format="))
+
+    def test_lock_never_shows_old_holder(self):
+        """Check-1 defect 1: a restart over a dead conductor's JSON. After each step that takes a lock, writes or
+        renames, a reader that finds the lock held reads this process's pid, never the dead one's."""
+        path = self.tmp / "jflow" / "3" / "conductor.lock"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"v": 1, "pid": 11, "started_at": "2026-01-01T00:00:00+00:00"}) + "\n")
+        flock, seen, busy = fcntl.flock, [], [False]
+
+        def reader():
+            busy[0] = True
+            try:
+                alive, held = self.lock_state(path)
+            finally:
+                busy[0] = False
+            seen.append(held["pid"] if alive else None)
+
+        def watch(real):
+            def call(*args):
+                result = real(*args)
+                if not busy[0]:
+                    reader()
+                return result
+            return call
+
+        with unittest.mock.patch.object(conductor.fcntl, "flock", watch(flock)), \
+                unittest.mock.patch.object(conductor.os, "write", watch(os.write)), \
+                unittest.mock.patch.object(conductor.os, "replace", watch(os.replace)):
+            fd = conductor.take_lock(path, "#3", self.tmp)
+        try:
+            self.assertEqual(seen[-1], os.getpid())
+            self.assertEqual(set(seen) - {None}, {os.getpid()})
+        finally:
+            os.close(fd)
+        self.assertEqual(self.lock_state(path), (False, None))
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["conductor.lock"])
 
     def test_lock_freed_by_sigkill(self):
         """#25 rows 1 and 3: SIGKILL to conductor alone frees the lock at once, though its step lives on."""
