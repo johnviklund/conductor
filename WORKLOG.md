@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-05 · #25 run-liveness · conductor holds conductor.lock so readers can tell a live run and a second start is refused · claude-opus-5-5
+- While it runs, conductor holds an exclusive `flock` on `<git-dir>/jflow/<id>/conductor.lock`, whose JSON names its `pid`, `started_at`, `slug` and `repo`. A reader's non-blocking shared `flock` tells a live conductor from a stopped, killed or rebooted one. A lifelong non-blocking lock on the run folder makes any second start, `--answer` and `#03` included, exit 1 at once with no writes. The file is never replaced or deleted, and the JSON is written before the file lock, so a held lock always names its holder. External `SIGTERM` to that pid cancels the run as before.
+- Commits: 5497ea9, f73d03c, eb580e4
+- jflow: 5 sessions · 2 fix rounds · 7 rows · 0 accepted · check 4 defects · net code +47 · tests +157 · docs +39
+
 ## 2026-12-05 · #22 conductor-step-usage · conductor records each step's tokens, active time, harness, lane and policy · claude-opus-5-5
 - After each step that exits 0, conductor runs `jflow.py usage` with the step's `active_seconds`, the token counts the CLI reported, its harness, and `--lane` and `--selection-policy` when given or on a fallback seat. Tokens come from ACP's `session/prompt` usage, Claude Code's result line, Codex's `turn.completed` lines, agy's JSON and Copilot's `--usage-output-file`. A CLI that reports none gets no `tokens`. Bad or secret-like flags and a failing `jflow.py usage` exit 1. One `[edge]` defect stays open: a `--lane` value that starts with `-` is split when passed on.
 - Commits: b783c90, 796ba1c, 124d364
