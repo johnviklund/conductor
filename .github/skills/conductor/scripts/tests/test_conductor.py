@@ -943,7 +943,7 @@ class ConductorTests(unittest.TestCase):
                 if case == "confirm public writes":
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("jflow.py sync failed: o/r is public", result.stderr)
-                    self.assertIn(f"2 queued writes remain in {log.parent / 'outbox.jsonl'}", result.stderr)
+                    self.assertIn(f"3 queued writes remain in {log.parent / 'outbox.jsonl'}", result.stderr)
                     self.assertFalse(any("--confirmed" in c for c in self.calls()))
                     self.assertEqual((state["pulls"], self.pushed()), ([], ""))
                     continue
@@ -970,13 +970,13 @@ class ConductorTests(unittest.TestCase):
         result = self.conduct(target="#3")
         self.assertEqual(result.returncode, 1)
         self.assertIn("jflow.py sync failed: gitleaks flagged unpushed commits", result.stderr)
-        self.assertIn(f"2 queued writes remain in {outbox}", result.stderr)
-        self.assertEqual(len(outbox.read_text().splitlines()), 2)
+        self.assertIn(f"3 queued writes remain in {outbox}", result.stderr)
+        self.assertEqual(len(outbox.read_text().splitlines()), 3)
         self.assertEqual(self.pushed(), "")
         self.env["FAKE_GITLEAKS"] = "0"
         result = self.conduct(target="#3")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Syncing the 2 queued writes", result.stdout)
+        self.assertIn("Syncing the 3 queued writes", result.stdout)
         self.assertEqual([s["step"] for s in self.steps_seen()], ["build", "check", "done"])
         self.assertEqual([l["exit"] for l in self.assert_gh_clean(log) if l["event"] == "stop"], [1, 0])
 
@@ -1508,6 +1508,299 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c[:2] for c in self.calls()], [["claude", "-p"], ["codex", "exec"], ["claude", "-p"]])
         self.assertEqual(self.acp_calls(), [])
+
+    # Per-step usage: jflow.py usage records with active time, tokens, harness, lane and selection policy.
+    CLAUDE_TOKENS = {"input": 18, "cached_input": 40210, "cache_write_input": 5120, "output": 812}
+    # fake_cli.py's two Codex turns: 55000 input of which 48000 cached.
+    CODEX_TOKENS = {"input": 7000, "cached_input": 48000, "output": 2100}
+    # fake_cli.py's Copilot usage file: two models, 21800 input of which 18000 cache reads and 1200 cache writes.
+    COPILOT_TOKENS = {"input": 2600, "cached_input": 18000, "cache_write_input": 1200, "output": 1140}
+    AGY_TOKENS = {"input": 5400, "output": 700}
+
+    def usage(self, path=None):
+        text = (path or self.repo / ".jflow" / SLUG / "run.jsonl").read_text()
+        return [l for l in map(json.loads, text.splitlines()) if l.get("step") == "usage"]
+
+    def assert_usage(self, records, expected):
+        """expected: (for_step, harness, selection_policy or None, tokens or None) per record, in order."""
+        self.assertEqual([(r["for_step"], r["harness"], r.get("selection_policy"), r.get("tokens")) for r in records],
+                         expected)
+        for r in records:
+            self.assertIsInstance(r["active_seconds"], (int, float))
+            self.assertGreaterEqual(r["active_seconds"], 0)
+
+    def test_token_parsing(self):
+        """Each CLI's own output shape, partial and missing usage, explicit zeros, and counters that are not
+        non-negative integers."""
+        def line(**o):
+            return json.dumps(o)
+
+        bad = {"input_tokens": True, "output_tokens": 1.5, "cache_read_input_tokens": "3",
+               "cache_creation_input_tokens": None, "cached_input_tokens": -1}
+        cases = [
+            ("claude", "a stray warning\n" + line(type="result", result="ok", usage={
+                "input_tokens": 18, "cache_creation_input_tokens": 5120, "cache_read_input_tokens": 40210,
+                "output_tokens": 812, "server_tool_use": {"web_search_requests": 0}}), self.CLAUDE_TOKENS),
+            ("claude", line(type="result", usage={"input_tokens": 0, "output_tokens": 0}), {"input": 0, "output": 0}),
+            ("claude", line(type="assistant", usage={"input_tokens": 5}), {}),
+            ("claude", line(type="result", usage=bad), {}),
+            ("codex", "\n".join(line(type="turn.completed", usage=u) for u in (
+                {"input_tokens": 24000, "cached_input_tokens": 20000, "output_tokens": 900},
+                {"input_tokens": 31000, "cached_input_tokens": 28000, "output_tokens": 1200})), self.CODEX_TOKENS),
+            ("codex", line(type="turn.completed", usage={"input_tokens": 10, "cached_input_tokens": 30}),
+             {"input": 0, "cached_input": 30}),
+            ("codex", line(type="turn.completed", usage={"output_tokens": 4}), {"output": 4}),
+            ("codex", line(type="thread.started", thread_id="t"), {}),
+            ("antigravity", line(conversation_id="c", usage={"input_tokens": 5400, "output_tokens": 700}),
+             self.AGY_TOKENS),
+            ("antigravity", line(conversation_id="c", status="SUCCESS", response="ok"), {}),
+        ]
+        for cli, text, expected in cases:
+            with self.subTest(cli=cli, text=text[:60]):
+                self.assertEqual(conductor.output_tokens(cli, text), expected)
+        acp = {"inputTokens": 1200, "cachedReadTokens": 30000, "cachedWriteTokens": 2048, "outputTokens": 340,
+               "totalTokens": 33588, "thoughtTokens": 120}
+        self.assertEqual(conductor.token_counts(acp),
+                         {"input": 1200, "cached_input": 30000, "cache_write_input": 2048, "output": 340})
+        self.assertEqual(conductor.token_counts({"inputTokens": False, "outputTokens": None}), {})
+        self.assertEqual(conductor.token_counts(None), {})
+        # Copilot's --usage-output-file, in copilot 1.0.121's UsageGetMetricsResult shape.
+        def metric(i, o, r, w):
+            return {"requests": {"count": 1, "cost": 1}, "usage": {"inputTokens": i, "outputTokens": o,
+                                                                   "cacheReadTokens": r, "cacheWriteTokens": w}}
+        files = [
+            ({"modelMetrics": {"gpt-6.1-sol": metric(21300, 1100, 18000, 1200), "claude-haiku-4.5": metric(500, 40, 0, 0)}},
+             self.COPILOT_TOKENS),
+            ({"modelMetrics": {"gpt-6.1-sol": metric(100, 7, 90, 30)}},
+             {"input": 0, "cached_input": 90, "cache_write_input": 30, "output": 7}),
+            ({"modelMetrics": {}, "totalPremiumRequestCost": 0}, {}),
+            ({"modelMetrics": {"m": {"usage": {"inputTokens": "9", "outputTokens": True}}}}, {}),
+            ([], {}),
+            (None, {}),  # no file at all
+        ]
+        for data, expected in files:
+            with self.subTest(copilot=data):
+                path = self.tmp / "usage.json"
+                path.unlink(missing_ok=True)
+                if data is not None:
+                    path.write_text(json.dumps(data))
+                self.assertEqual(conductor.copilot_tokens(path), expected)
+
+    def test_secret_rule_matches_jflow(self):
+        """conductor's copy of jflow's secret rule refuses and lets through the same --lane values."""
+        sys.path.insert(0, str(Path(JFLOW).parent))
+        try:
+            import jflow_seats
+        finally:
+            sys.path.pop(0)
+        for lane in ("jflow", "nightly-2026", "sk-ant-1234567890123456789012345", "ghp_abc", "AKIA0000",
+                     "sk-" + "a1" * 12, "x" * 40, "a/b/c", "sk-short"):
+            with self.subTest(lane=lane):
+                self.assertEqual(bool(conductor.SECRET.search(lane)), jflow_seats.secret(lane))
+
+    def test_usage_headless(self):
+        """Proof row 1, headless: every finished step records its usage with the run's lane and policy; Claude,
+        Codex and Copilot tokens as mapped, agy's reported pair. Copilot's usage file lies outside the repo."""
+        cases = {
+            "claude and codex": ({}, {}, [("build", "claude-code", self.CLAUDE_TOKENS),
+                                          ("check", "codex", self.CODEX_TOKENS),
+                                          ("done", "claude-code", self.CLAUDE_TOKENS)]),
+            "agy and copilot": ({"build": {"model": "gemini-4-neon", "vendor": "google", "effort": "high",
+                                           "fallback": None}},
+                                {"google": "antigravity", "openai": "copilot"},
+                                [("build", "antigravity", self.AGY_TOKENS), ("check", "copilot-cli", self.COPILOT_TOKENS),
+                                 ("done", "antigravity", self.AGY_TOKENS)]),
+        }
+        for case, (seats, clis, expected) in cases.items():
+            with self.subTest(case):
+                self.setUp()
+                (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+                (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": seats}))
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                (self.tmp / "headless.json").write_text(json.dumps({"schema_version": 1, "transport": "headless",
+                                                                    "clis": clis}))
+                self.fixture(checks=ALL_PROVED, usage=True)
+                result = self.conduct("--lane", "jflow", "--selection-policy", "incumbent")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                records = self.usage()
+                self.assert_usage(records, [(s, h, "incumbent", t) for s, h, t in expected])
+                self.assertEqual({r["lane"] for r in records}, {"jflow"})
+                self.assertEqual([r.get("n") for r in records], [None, 1, None])
+                ends = self.lines("end")
+                self.assertEqual([(e["active_seconds"], e.get("tokens")) for e in ends],
+                                 [(r["active_seconds"], r.get("tokens")) for r in records])
+                for call in self.calls():
+                    if call[0] == "copilot":
+                        usage_file = Path(call[call.index("--usage-output-file") + 1])
+                        self.assertFalse(usage_file.is_relative_to(self.repo))
+                # The log commit holds every usage record.
+                self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_usage_acp(self):
+        """Proof row 1 over ACP: build and check record session/prompt's result.usage; done, with none, records
+        active time and no tokens. Without routing flags no record has a lane or a selection policy."""
+        self.acp_config()
+        acp = {"inputTokens": 1200, "cachedReadTokens": 30000, "cachedWriteTokens": 2048, "outputTokens": 340,
+               "totalTokens": 33588}
+        mapped = {"input": 1200, "cached_input": 30000, "cache_write_input": 2048, "output": 340}
+        self.fixture(checks=ALL_PROVED, acp_usage={"build": acp, "check": dict(acp, outputTokens=0)})
+        result = self.conduct()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.usage()
+        self.assert_usage(records, [("build", "claude-code", None, mapped),
+                                    ("check", "codex", None, dict(mapped, output=0)),
+                                    ("done", "claude-code", None, None)])
+        self.assertEqual([r for r in records if "lane" in r], [])
+        ends = self.lines("end")
+        self.assertEqual([e["transport"] for e in ends], ["acp"] * 3)
+        self.assertEqual([(e["active_seconds"], e.get("tokens")) for e in ends],
+                         [(r["active_seconds"], r.get("tokens")) for r in records])
+
+    def test_usage_fallback_and_wait_point(self):
+        """Proof rows 2 and 3: a step that falls back records fallback and the fallback seat, the resumed builder on a
+        fallback seat too; a run without routing flags records neither lane nor policy (test_usage_acp); a human's
+        pause at a wait point is in no step's active time."""
+        with self.subTest("rejected model"):
+            self.fixture(checks=ALL_PROVED, reject=["gpt-6.1-sol"])
+            result = self.conduct("--lane", "jflow", "--selection-policy", "challenger")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            records = self.usage()
+            self.assert_usage(records, [("build", "claude-code", "challenger", None),
+                                        ("check", "codex", "fallback", None), ("done", "claude-code", "challenger", None)])
+            self.assertEqual((records[1]["model"], records[1]["effort"]), ("gpt-6-astra", "high"))
+        with self.subTest("missing CLI, resumed builder"):
+            self.setUp()
+            (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
+                "model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": {
+                    "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}}}}))
+            self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+            (self.tmp / "headless.json").write_text(json.dumps({"schema_version": 1, "transport": "headless",
+                                                                "clis": {"google": "antigravity"}}))
+            # Leave out every PATH folder with a claude in it, the machine's real one included.
+            (self.bin / "claude").unlink()
+            (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+            self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
+                                               if not (Path(d) / "claude").exists())
+            self.fixture(checks=ALL_PROVED)
+            result = self.conduct()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.lines("fallback")[0]["reason"], "claude is not installed")
+            self.assert_usage(self.usage(), [("build", "antigravity", "fallback", None), ("check", "codex", None, None),
+                                             ("done", "antigravity", "fallback", None)])
+        with self.subTest("wait point"):
+            self.setUp()
+            self.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- does it feel right\n",
+                         checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
+            pause = 4
+            master, slave = pty.openpty()
+            try:
+                started = time.monotonic()
+                proc = subprocess.Popen([sys.executable, str(HERE.parent / "conductor.py"), SLUG, "--repo",
+                                         str(self.repo)], env=self.env, stdin=slave, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True)
+                # Once the gate's question shows, the human pauses, answers yes, then refuses done's point.
+                for line in proc.stdout:
+                    if line.startswith("The human decides"):
+                        break
+                time.sleep(pause)
+                os.write(master, b"y\n\n")
+                out, err = proc.communicate(timeout=120)
+                wall = time.monotonic() - started
+            finally:
+                os.close(slave)
+                os.close(master)
+            self.assertEqual(proc.returncode, 2, err)
+            self.assertEqual([l["point"] for l in self.lines("answer")], ["gate"])
+            records = self.usage()
+            self.assertEqual([r["for_step"] for r in records], ["build", "check", "live", "check"])
+            self.assertGreater(wall, pause)
+            self.assertLess(sum(r["active_seconds"] for r in records), wall - pause)
+
+    def jflow_failing_usage(self):
+        """A jflow.py that runs the real one for every command but usage, which exits 1."""
+        path = self.tmp / "jflow_no_usage.py"
+        path.write_text(f"import os, sys\nif sys.argv[1:2] == ['usage']:\n"
+                        f"    sys.exit(print('usage: refused by the test', file=sys.stderr) or 1)\n"
+                        f"os.execv(sys.executable, [sys.executable, {JFLOW!r}, *sys.argv[1:]])\n")
+        return str(path)
+
+    def test_usage_bad_flags_and_failure(self):
+        """Proof row 5: a bad or secret-like flag exits 1 before any step and echoes no secret; a failing jflow.py
+        usage after a step that exited 0 stops the run with exit 1, naming it."""
+        self.fixture(checks=ALL_PROVED)
+        key = "sk-ant-1234567890123456789012345"
+        for args in (("--lane", ""), ("--lane", " "), ("--lane", "a\nb"), ("--lane", key),
+                     ("--selection-policy", "bogus"), ("--selection-policy", "")):
+            with self.subTest(args=args):
+                result = self.conduct(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn(key, result.stdout + result.stderr)
+                self.assertEqual(self.calls(), [])
+                self.assertFalse((self.repo / ".jflow" / SLUG / "run.jsonl").exists())
+        result = self.conduct("--jflow", self.jflow_failing_usage())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("jflow.py usage failed after build exited 0, exit 1: usage: refused by the test", result.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.usage(), [])
+        self.assertEqual(self.lines("stop")[-1]["exit"], 1)
+
+    def records_posted(self):
+        """The jflow:record comments on pull request 7, each a fenced JSON block under its marker."""
+        return [json.loads(c["body"].split("\n")[2]) for c in
+                json.loads((self.tmp / "gh.json").read_text())["comments"].get("7", [])
+                if c["body"].startswith("<!-- jflow:record")]
+
+    def usage_posted(self):
+        return [r for r in self.records_posted() if r["step"] == "usage"]
+
+    def test_github_usage(self):
+        """Proof row 4: GitHub mode queues each step's usage before its sync, which posts it on the pull request,
+        shown by jflow.py show and hidden from show --spec; a failed step queues none and still logs its active time.
+        A failing jflow.py usage stops before the sync, and the rerun sends the step's writes."""
+        with self.subTest("clean run"):
+            self.gh_fixture(checks=ALL_PROVED, usage=True)
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            result = self.conduct("--lane", "jflow", target="#3")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_gh_clean(log)
+            posted = self.usage_posted()
+            self.assert_usage(posted, [("build", "claude-code", None, self.CLAUDE_TOKENS),
+                                       ("check", "codex", None, self.CODEX_TOKENS),
+                                       ("done", "claude-code", None, self.CLAUDE_TOKENS)])
+            self.assertEqual({r["lane"] for r in posted}, {"jflow"})
+            # Each step's usage went out in its own step's sync: it follows that step's record, before the next step's.
+            self.assertEqual([r.get("for_step", r["step"]) + (":usage" if r["step"] == "usage" else "")
+                              for r in self.records_posted()],
+                             ["build", "build:usage", "check", "check:usage", "done", "done:usage"])
+            shown = [subprocess.run([sys.executable, JFLOW, "show", "#3", *spec, "--repo", str(self.repo)],
+                                    capture_output=True, text=True, env=self.env).stdout for spec in ([], ["--spec"])]
+            self.assertEqual([s.count('"step": "usage"') for s in shown], [3, 0])
+        with self.subTest("failed step"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED, queue_fail=["check"])
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            result = self.conduct(target="#3")
+            self.assertEqual(result.returncode, 1)
+            outbox = (self.repo / ".git/jflow/3/outbox.jsonl").read_text()
+            self.assertTrue(outbox.strip())
+            self.assertNotIn("for_step", outbox)
+            self.assertEqual([r["for_step"] for r in self.usage_posted()], ["build"])
+            failed = [l for l in self.lines(path=log) if l["event"] == "end"][-1]
+            self.assertEqual((failed["for"], failed["exit"]), ("check", 3))
+            self.assertGreaterEqual(failed["active_seconds"], 0)
+        with self.subTest("jflow.py usage fails"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED)
+            outbox = self.repo / ".git/jflow/3/outbox.jsonl"
+            result = self.conduct("--jflow", self.jflow_failing_usage(), target="#3")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("jflow.py usage failed after build exited 0", result.stderr)
+            self.assertEqual((len(self.calls()), self.pushed()), (1, ""))
+            self.assertTrue(outbox.read_text().strip())
+            result = self.conduct(target="#3")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Syncing the 2 queued writes", result.stdout)
+            self.assertEqual([r["for_step"] for r in self.usage_posted()], ["check", "done"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,12 +2,15 @@
 """conductor: drive one jflow run from build to done, each step headless in its seat's CLI.
 
   conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT] [--events json]
+               [--lane LANE] [--selection-policy incumbent|challenger|fallback|manual]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error, and
 130 or 143 after SIGINT or SIGTERM. claude, codex, copilot and agy steps run over ACP, the Agent Client Protocol,
 unless the config's transport is "headless".
 Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl, or in
-GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, which git never tracks.
+GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, which git never tracks. Each step that
+exits 0 also gets a jflow.py usage record: its active seconds, token counts when the CLI reports them, harness, lane
+and selection policy.
 """
 import argparse
 import datetime as dt
@@ -94,6 +97,20 @@ TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh se
 TAKEOVER_GH = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
                "Take the branch, the spec on the issue, the jflow notes and the open receipt on the pull request, "
                "say so in a note posted with jflow.py note, and record your steps with --session fresh.")
+# What jflow.py usage records as each step's harness, and the selection policies it takes.
+HARNESS = {"claude": "claude-code", "codex": "codex", "copilot": "copilot-cli", "antigravity": "antigravity"}
+POLICIES = ("incumbent", "challenger", "fallback", "manual")
+# Token counter names -> jflow.py usage's: ACP's session/prompt result.usage, Copilot's --usage-output-file per-model
+# usage (copilot 1.0.121's api.schema.json, UsageMetricsModelMetricUsage), then the headless CLIs' JSON: Claude Code's
+# result line, Codex's turn.completed lines and agy's usage object.
+TOKENS = {"inputTokens": "input", "cachedReadTokens": "cached_input", "cachedWriteTokens": "cache_write_input",
+          "outputTokens": "output", "cacheReadTokens": "cached_input", "cacheWriteTokens": "cache_write_input",
+          "input_tokens": "input", "cache_read_input_tokens": "cached_input", "cached_input_tokens": "cached_input",
+          "cache_creation_input_tokens": "cache_write_input", "output_tokens": "output"}
+# jflow.py usage refuses a secret-like --lane: jflow_seats.secret()'s pattern, copied because conductor imports nothing
+# from jflow. A test checks the two still agree.
+SECRET = re.compile(r"(?<![\w-])(?:sk-ant-|sk-(?=[\w-]*\d|\w+(?![\w-]))[A-Za-z0-9_-]{20,}|gh[pousr]_|AKIA)"
+                    r"|[A-Za-z0-9_+/=]{40,}")
 # A human stop with no wait point: the human's --answer goes to the builder, as if typed into its session.
 ANSWER = ("jflow {slug}\n\nThe run stopped for the human with this question:\n\n{blocker}\n\nThe human's reply: {words}"
           "\n\nYou are the builder session. Act on the reply as jflow's builder does at a decision: write the line it "
@@ -352,9 +369,10 @@ def codex_wrapper(path, codex, box):
     return str(path)
 
 
-def argv(cli, prompt, seat, session_id, resume, box):
+def argv(cli, prompt, seat, session_id, resume, box, usage_file=None):
     """The CLI's headless command line; box is sandbox_policy's result. With the sandbox on, a Codex step also needs
-    its own TMPDIR in box["write"], and a Copilot step copilot_home() as COPILOT_HOME."""
+    its own TMPDIR in box["write"], and a Copilot step copilot_home() as COPILOT_HOME. Copilot writes its token counts
+    to usage_file, which must lie outside the repo."""
     model, effort, on = seat["model"], seat["effort"], box["enabled"]
     if cli == "claude":
         sandbox, deny = claude_sandbox(box)
@@ -371,7 +389,8 @@ def argv(cli, prompt, seat, session_id, resume, box):
     if cli == "copilot":
         effort_flag = ["--reasoning-effort", effort] if effort else []
         return ["copilot", "-p", prompt, "--model", COPILOT_DOTTED.sub(r"\1.\2", model), *effort_flag, "--allow-all-tools",
-                *(["--sandbox"] if on else []), "--resume" if resume else "--session-id", session_id]
+                *(["--sandbox"] if on else []), *(["--usage-output-file", str(usage_file)] if usage_file else []),
+                "--resume" if resume else "--session-id", session_id]
     opts = ["--json", "-m", model, "-c", f'model_reasoning_effort="{effort}"', *codex_overrides(box)]
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
 
@@ -412,6 +431,7 @@ class Conductor:
         except subprocess.CalledProcessError:
             raise Stop(1, f"{a.repo} is not a git repository")
         self.slug, self.answer = a.slug, a.answer
+        self.lane, self.policy = a.lane, a.selection_policy
         self.events, self.event_out = getattr(a, "events", "plain"), sys.stdout
         if os.environ.get("JFLOW_CONFIG"):
             # Steps run in the repo, so a path relative to here must reach them absolute, or they lose its mode.
@@ -502,8 +522,9 @@ class Conductor:
         print(f"Syncing the {len(self.queued())} queued writes a failed sync left.", flush=True)
         self.jflow_live("sync")
 
-    def attempt(self, n, cli, seat, prompt, session_id=None):
-        """Run one CLI session; return its exit code, None when the binary is missing, and its output."""
+    def attempt(self, n, cli, seat, prompt, session_id=None, fallback=False):
+        """Run one CLI session; return its exit code, None when the binary is missing, and its output. fallback: the
+        seat is a fallback seat, which its usage record says whatever --selection-policy is."""
         resume, acp = session_id is not None, self.acp(cli)
         if cli == "codex":
             check_codex()  # over ACP too: codex-acp runs the codex on PATH, as codex_wrapper() says
@@ -533,35 +554,59 @@ class Conductor:
                 raise Stop(1, "copilot's sandbox needs slirp4netns on Linux to reach the allowed hosts "
                               f"{', '.join(box['hosts'])}; install slirp4netns or run this seat on another CLI")
             env["COPILOT_HOME"] = str(copilot_home(self.run, box))
+        # Active time is the CLI's run alone: stage, sync, next, Jev and a human's wait point all fall outside it.
+        started = time.monotonic()
         try:
             if acp:
-                code, text, session_id = self.acp_step(n, cli, seat, prompt, session_id, box, env, out)
+                code, text, session_id, tokens = self.acp_step(n, cli, seat, prompt, session_id, box, env, out)
             else:
                 code, text = self.headless(n, cli, seat, prompt, session_id, resume, box, env, out)
+                tokens = copilot_tokens(out.with_suffix(".usage.json")) if cli == "copilot" else output_tokens(cli, text)
         except KeyboardInterrupt as e:
             # No end line: a start with no end tells a rerun this step's queued writes are never sent.
             self.log("interrupted", signal=str(e) or "SIGINT", session_id=self.session, **fields)
             raise
+        active = round(time.monotonic() - started, 2)
         if cli in ("codex", "antigravity") and not resume and not acp:
             key = "thread_id" if cli == "codex" else "conversation_id"
             found = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
             session_id = found.group(1) if found else None
-        self.log("end", exit=code, session_id=session_id, **fields)
+        policy = "fallback" if fallback else self.policy
+        self.log("end", exit=code, session_id=session_id, active_seconds=active, **({"tokens": tokens} if tokens else {}),
+                 **({"selection_policy": policy} if policy else {}), **fields)
         self.emit("step_end", n, code=code, session_id=session_id)
         print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
               flush=True)
+        if code == 0:
+            self.usage(n, cli, seat, active, tokens, policy)
         if self.gh and code == 0:
             self.jflow_live("sync")
         elif self.gh and self.queued():
             raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
         return code, text
 
+    def usage(self, n, cli, seat, active, tokens, policy):
+        """Record a finished step's usage with jflow.py usage: in run.jsonl, which conductor's log commit takes, or in
+        GitHub mode queued on the staged snapshot, so the step's sync sends it. A failure stops the run, exit 1; in
+        GitHub mode before the sync, so a rerun sends the step's queued writes, as after a failed sync."""
+        args = [sys.executable, str(self.jflow), "usage", self.slug, "--step", n["step"], "--repo", str(self.repo),
+                "--model", seat["model"], "--effort", seat["effort"], "--active-seconds", str(active),
+                "--harness", HARNESS[cli], *(["--selection-policy", policy] if policy else []),
+                *(["--n", str(n["n"])] if n["n"] else []), *(["--lane", self.lane] if self.lane else []),
+                *(f for k, v in tokens.items() for f in (f"--{k.replace('_', '-')}-tokens", str(v)))]
+        result = subprocess.run(args, capture_output=True, text=True,
+                                env=dict(os.environ, **({"JFLOW_GH_LOCAL": "1"} if self.gh else {})))
+        if result.returncode:
+            raise Stop(1, f"jflow.py usage failed after {n['step']} exited 0, exit {result.returncode}: "
+                          f"{result.stderr.strip() or result.stdout.strip()}")
+
     def headless(self, n, cli, seat, prompt, session_id, resume, box, env, out):
         """Run the CLI headless; return its exit code, None when it is missing, and its output."""
         effort = seat["effort"]
         while True:
             try:
-                args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, box)
+                args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, box,
+                            out.with_suffix(".usage.json") if cli == "copilot" else None)
                 with open(out, "w", encoding="utf-8") as f:
                     if cli == "antigravity" and resume:
                         code = run_agy_resume(args, self.repo, f, env)
@@ -581,13 +626,14 @@ class Conductor:
 
     def acp_step(self, n, cli, seat, prompt, session_id, box, env, out):
         """Run one ACP session turn: load session_id or start one, set model and effort, prompt, and stream its tool
-        calls. Return the code (0 for end_turn, None when the server is missing), the output and the session id."""
+        calls. Return the code (0 for end_turn, None when the server is missing), the output, the session id and the
+        token counts in the prompt's result.usage."""
         args, meta, extra = acp_launch(cli, seat, box)
         env = dict(env, **extra)
         if cli == "codex":
             codex = shutil.which("codex", path=env.get("PATH"))
             if not codex:
-                return None, "", session_id
+                return None, "", session_id, {}
             env["CODEX_PATH"] = codex_wrapper(out.with_suffix(".codex.sh"), codex, box)
         live, titles, state = [False], {}, {"cancelling": False}
 
@@ -633,8 +679,8 @@ class Conductor:
             try:
                 client = Acp(args, self.repo, env, err, handle)
             except FileNotFoundError:
-                return None, "", session_id
-            prompt_id = None
+                return None, "", session_id, {}
+            prompt_id, tokens = None, {}
             try:
                 client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
                     "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
@@ -644,7 +690,7 @@ class Conductor:
                         result = client.request("session/load", dict(params, sessionId=session_id))
                     except AcpError as e:  # before any turn: step() takes over when the tree is unchanged
                         f.write(f"ACP session/load failed for session {session_id}: {e}\n")
-                        return 1, f"ACP session/load failed for session {session_id}: {e}", session_id
+                        return 1, f"ACP session/load failed for session {session_id}: {e}", session_id, {}
                 else:
                     try:
                         result = client.request("session/new", params)
@@ -662,7 +708,8 @@ class Conductor:
                 live[0] = True
                 prompt_id = client.start("session/prompt", {"sessionId": session_id,
                                                             "prompt": [{"type": "text", "text": prompt}]})
-                stop = client.wait(prompt_id).get("stopReason")
+                reply = client.wait(prompt_id)
+                stop, tokens = reply.get("stopReason"), token_counts(reply.get("usage"))
                 code = 0 if stop == "end_turn" else 1
                 if code:
                     f.write(f"\nACP turn ended: {stop}\n")
@@ -685,7 +732,7 @@ class Conductor:
         text = out.read_text(encoding="utf-8", errors="replace")
         if code:
             text += "\n" + errors.read_text(encoding="utf-8", errors="replace")
-        return code, text, session_id
+        return code, text, session_id, tokens
 
     def acp_choose(self, client, n, cli, seat, session_id, result, f):
         """Set the seat's model and effort through the session's config options, or the older session/set_model.
@@ -728,13 +775,15 @@ class Conductor:
             LOCAL_APP if n["step"] == "check" and self.box["enabled"] else "")
         seat = self.jflow_json("seat", n["step"])
         prev = self.builder() if n["session"] == "builder" else None
+        fallback = False
         if prev and (prev["vendor"] != seat["vendor"] or prev["model"] != self.jflow_json("seat", "build")["model"]):
             # The builder fell back from build's seat, or this seat is another vendor's: the builder keeps its
-            # model, with the step's seat behind it.
+            # model, with the step's seat behind it. A builder on a fallback seat keeps that policy too.
             seat = dict({k: prev[k] for k in ("model", "vendor", "effort")}, fallback=seat)
+            fallback = prev.get("selection_policy") == "fallback"
         if n["session"] == "builder":
             if prev:
-                code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"])
+                code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback)
                 if code == 0:
                     return
                 # A failed resume is a missing CLI, or an unknown-session first line with the tree clean before
@@ -755,7 +804,7 @@ class Conductor:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
                 raise Stop(1, f"conductor config maps no CLI to vendor {seat['vendor']}")
-            code, text = self.attempt(n, cli, seat, prompt)
+            code, text = self.attempt(n, cli, seat, prompt, fallback=fallback)
             if code == 0:
                 return
             if code is not None and not REJECTED.search(text):
@@ -766,7 +815,7 @@ class Conductor:
             nxt = seat["fallback"]
             self.log("fallback", reason=why, **{"for": n["step"], "from": seat["model"], "to": nxt["model"]})
             print(f"Fallback: {why}; {n['step']} moves to {nxt['model']} at {nxt['effort']}.", flush=True)
-            seat = nxt
+            seat, fallback = nxt, True
 
     def tree(self):
         """HEAD and the changed or untracked files, leaving out conductor's own log."""
@@ -982,6 +1031,57 @@ def tail(text, lines=20):
     return "\n".join(text.strip().splitlines()[-lines:])
 
 
+def token_counts(usage):
+    """The token counters in a usage object, under jflow.py usage's names: non-negative integers only, so a bool,
+    null, float or string is left out, never written as a zero."""
+    if not isinstance(usage, dict):
+        return {}
+    return {TOKENS[k]: v for k, v in usage.items() if k in TOKENS and type(v) is int and v >= 0}
+
+
+def uncached(reports, cached):
+    """The sum of several token reports whose input counts the cached keys too; input becomes the uncached rest, as
+    Claude Code and ACP report it."""
+    total = {}
+    for report in reports:
+        for k, v in report.items():
+            total[k] = total.get(k, 0) + v
+    if "input" in total:
+        total["input"] = max(0, total["input"] - sum(total.get(k, 0) for k in cached))
+    return total
+
+
+def output_tokens(cli, text):
+    """A headless Claude Code, Codex or agy step's token counts from the JSON lines in its output; {} when it reports
+    none. Codex's turn.completed lines are summed, and their input_tokens include the cached ones."""
+    objects = []
+    for line in text.splitlines():
+        try:
+            found = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(found, dict):
+            objects.append(found)
+    if cli == "codex":
+        return uncached([token_counts(o.get("usage")) for o in objects if o.get("type") == "turn.completed"],
+                        ["cached_input"])
+    # Claude Code's is the final "type": "result" object; agy reports a usage object when it does.
+    reports = [token_counts(o.get("usage")) for o in objects if cli != "claude" or o.get("type") == "result"]
+    return next((r for r in reversed(reports) if r), {})
+
+
+def copilot_tokens(path):
+    """Copilot's token counts from its --usage-output-file, summed over modelMetrics; {} when the file is missing or
+    holds none. Copilot's inputTokens include cache reads and writes."""
+    try:
+        metrics = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    models = metrics.get("modelMetrics") if isinstance(metrics, dict) else None
+    return uncached([token_counts(m.get("usage")) for m in models.values() if isinstance(m, dict)]
+                    if isinstance(models, dict) else [], ["cached_input", "cache_write_input"])
+
+
 def main(argv_=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("slug", help="a .jflow/ slug, or #N or an issue URL for GitHub issue and pull request mode")
@@ -993,7 +1093,22 @@ def main(argv_=None):
     parser.add_argument("--events", choices=("plain", "json"), default="plain",
                         help="json: one JSON object per line on stdout for each step, tool call, permission and "
                         "cancel, and every other line on stderr")
+    parser.add_argument("--lane", help="the lane each step's usage record names, one non-empty line")
+    parser.add_argument("--selection-policy", metavar="|".join(POLICIES),
+                        help="how this run's seats were chosen, for each step's usage record; a step on a fallback "
+                        "seat records fallback")
     a = parser.parse_args(argv_)
+    # jflow.py usage's rules, checked before any step: exit 1, and never echo a value that may be a secret.
+    bad = None
+    if a.lane is not None and (not a.lane.strip() or a.lane.splitlines() != [a.lane]):
+        bad = "--lane must be one non-empty line"
+    elif a.lane is not None and SECRET.search(a.lane):
+        bad = "--lane looks like a secret, so it is refused"
+    elif a.selection_policy is not None and a.selection_policy not in POLICIES:
+        bad = f"--selection-policy must be one of {', '.join(POLICIES)}"
+    if bad:
+        print(bad, file=sys.stderr)
+        return 1
     try:
         c = Conductor(a)
     except Stop as stop:

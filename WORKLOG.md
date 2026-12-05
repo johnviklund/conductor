@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-05 · #22 conductor-step-usage · conductor records each step's tokens, active time, harness, lane and policy · claude-opus-5-5
+- After each step that exits 0, conductor runs `jflow.py usage` with the step's `active_seconds`, the token counts the CLI reported, its harness, and `--lane` and `--selection-policy` when given or on a fallback seat. Tokens come from ACP's `session/prompt` usage, Claude Code's result line, Codex's `turn.completed` lines, agy's JSON and Copilot's `--usage-output-file`. A CLI that reports none gets no `tokens`. Bad or secret-like flags and a failing `jflow.py usage` exit 1. One `[edge]` defect stays open: a `--lane` value that starts with `-` is split when passed on.
+- Commits: b783c90, 796ba1c, 124d364
+- jflow: 5 sessions · 1 fix rounds · 7 rows · 0 accepted · check 5 defects · net code +115 · tests +331 · docs +29
+
 ## 2026-12-01 · #18 acp-steps · conductor runs claude, codex and agy steps over ACP · claude-opus-5-5
 - Claude Code, Codex and Antigravity steps run over ACP by default, through `claude-agent-acp`, `codex-acp` and `agy acp`. Conductor answers permission requests itself, prints tool calls as they happen or as `--events json` lines, and cancels a running step on `SIGINT` or `SIGTERM` without syncing its queued writes. `"transport": "headless"` restores `-p` and `exec`. codex-acp ignores a permission profile set only in `CODEX_CONFIG`, so conductor starts its Codex through a `CODEX_PATH` script that adds the profile, and stops any Codex session in another mode. Row 1 proved on the real CLIs at check-6.
 - Commits: 1606cc7, 13f62ec
