@@ -19,7 +19,8 @@ Run as claude-agent-acp, codex-acp, copilot --acp or agy acp, it becomes fake_ac
 queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
 for the test to interrupt conductor).
 usage (each CLI ends as the real one does with usage on: Claude Code's result object, Codex's two turn.completed
-lines, agy's JSON with input and output only, and Copilot's text summary, which holds no JSON).
+lines, agy's JSON with input and output only, and Copilot's text summary, with its two models' metrics in the
+--usage-output-file it was given).
 """
 import datetime as dt
 import json
@@ -143,6 +144,13 @@ def usage_result(text):
         print(json.dumps({"conversation_id": session, "status": "SUCCESS", "response": text,
                           "usage": {"input_tokens": 5400, "output_tokens": 700}}))
     else:
+        if opt("--usage-output-file"):
+            metric = lambda i, o, r, w: {"requests": {"count": 3, "cost": 1}, "usage": {
+                "inputTokens": i, "outputTokens": o, "cacheReadTokens": r, "cacheWriteTokens": w, "reasoningTokens": 0}}
+            Path(opt("--usage-output-file")).write_text(json.dumps({
+                "totalPremiumRequestCost": 1, "totalUserRequests": 1, "totalApiDurationMs": 12000,
+                "modelMetrics": {model: metric(21300, 1100, 18000, 1200), "claude-haiku-4.5": metric(500, 40, 0, 0)},
+                "agentMetrics": {}}, indent=2))
         print(f"{text}\n\nTotal usage est:        1 Premium request\nAPI time spent:         12s\nTotal session time:     15s\n"
               "Usage by model:\n    gpt-6.1-sol          21.3k in, 1.1k out, 18.0k cached")
 
