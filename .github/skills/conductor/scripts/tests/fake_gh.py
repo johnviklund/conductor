@@ -2,7 +2,7 @@
 """Stands in for gh api and gh pr ready, the gh commands jflow.py runs: issues, comments and pull requests kept in
 GH_STATE. Each call appends [argv, JFLOW_GH_LOCAL] to GH_LOG when that is set, so a test sees who called gh.
 
-GH_STATE is a JSON file: nwo, private, issues ({number: {title}}), pulls ([{number, head, draft, body}]),
+GH_STATE is a JSON file: nwo, private, issues ({number: {title}}; GET issues/N returns one), pulls ([{number, head, draft, body}]),
 comments ({number: [comment]}). Every comment is by the gh user, "me".
 """
 import json
@@ -49,6 +49,8 @@ elif m[4]:
         n = sum(map(len, s["comments"].values())) + 1
         out.append({"id": n, "created_at": "2026-01-01T00:%02d:00Z" % n, "body": body["body"], "user": {"login": "me"}})
         out = out[-1]
+elif m[3]:
+    out = dict(s["issues"][m[3]], number=int(m[3]))
 else:
     out = [dict(i, number=int(k)) for k, i in s["issues"].items()]
 json.dump(s, open(state_path, "w"))
