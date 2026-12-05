@@ -223,11 +223,11 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a
   `conductor-<id>-*` folder in the system temp folder, and the script prints each log's path.
 - **Usage.** After each step that exits 0, conductor runs `jflow.py usage <slug> --step STEP` with
-  the step's model and effort, `--active-seconds`, `--harness`, and the token counts the CLI
-  reported. It adds `--n` when the step has a number, `--lane` when given, and `--selection-policy`
-  when the step fell back or the flag was given. `active_seconds` is the wall-clock time of the CLI
-  run alone, rounded to 2 decimals. It leaves out `stage`, `sync`, `next`, Jev and any wait for the
-  human. The harness is `claude-code`, `codex`, `copilot-cli` or `antigravity`. Tokens come from the
+  the step's model and effort, `--active-seconds`, and the token counts the CLI reported (never the
+  harness or CLI name). It adds `--n` when the step has a number, `--lane` when given, and
+  `--selection-policy` when the step fell back or the flag was given. `active_seconds` is the
+  wall-clock time of the CLI run alone, rounded to 2 decimals. It leaves out `stage`, `sync`, `next`,
+  Jev and any wait for the human. Tokens come from the
   `session/prompt` reply's `usage` over ACP. Headless, they come from Claude Code's final `result`
   object, the sum of Codex's `turn.completed` lines, and the `usage` object in `agy`'s JSON. Headless
   Copilot gets `--usage-output-file` with a file in the step's log folder, outside the repo, and

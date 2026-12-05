@@ -1509,7 +1509,7 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual([c[:2] for c in self.calls()], [["claude", "-p"], ["codex", "exec"], ["claude", "-p"]])
         self.assertEqual(self.acp_calls(), [])
 
-    # Per-step usage: jflow.py usage records with active time, tokens, harness, lane and selection policy.
+    # Per-step usage: jflow.py usage records with active time, tokens, lane and selection policy (never harness).
     CLAUDE_TOKENS = {"input": 18, "cached_input": 40210, "cache_write_input": 5120, "output": 812}
     # fake_cli.py's two Codex turns: 55000 input of which 48000 cached.
     CODEX_TOKENS = {"input": 7000, "cached_input": 48000, "output": 2100}
@@ -1522,10 +1522,11 @@ class ConductorTests(unittest.TestCase):
         return [l for l in map(json.loads, text.splitlines()) if l.get("step") == "usage"]
 
     def assert_usage(self, records, expected):
-        """expected: (for_step, harness, selection_policy or None, tokens or None) per record, in order."""
-        self.assertEqual([(r["for_step"], r["harness"], r.get("selection_policy"), r.get("tokens")) for r in records],
+        """expected: (for_step, selection_policy or None, tokens or None) per record, in order."""
+        self.assertEqual([(r["for_step"], r.get("selection_policy"), r.get("tokens")) for r in records],
                          expected)
         for r in records:
+            self.assertNotIn("harness", r)
             self.assertIsInstance(r["active_seconds"], (int, float))
             self.assertGreaterEqual(r["active_seconds"], 0)
 
@@ -1602,14 +1603,14 @@ class ConductorTests(unittest.TestCase):
         """Proof row 1, headless: every finished step records its usage with the run's lane and policy; Claude,
         Codex and Copilot tokens as mapped, agy's reported pair. Copilot's usage file lies outside the repo."""
         cases = {
-            "claude and codex": ({}, {}, [("build", "claude-code", self.CLAUDE_TOKENS),
-                                          ("check", "codex", self.CODEX_TOKENS),
-                                          ("done", "claude-code", self.CLAUDE_TOKENS)]),
+            "claude and codex": ({}, {}, [("build", self.CLAUDE_TOKENS),
+                                          ("check", self.CODEX_TOKENS),
+                                          ("done", self.CLAUDE_TOKENS)]),
             "agy and copilot": ({"build": {"model": "gemini-4-neon", "vendor": "google", "effort": "high",
                                            "fallback": None}},
                                 {"google": "antigravity", "openai": "copilot"},
-                                [("build", "antigravity", self.AGY_TOKENS), ("check", "copilot-cli", self.COPILOT_TOKENS),
-                                 ("done", "antigravity", self.AGY_TOKENS)]),
+                                [("build", self.AGY_TOKENS), ("check", self.COPILOT_TOKENS),
+                                 ("done", self.AGY_TOKENS)]),
         }
         for case, (seats, clis, expected) in cases.items():
             with self.subTest(case):
@@ -1623,7 +1624,7 @@ class ConductorTests(unittest.TestCase):
                 result = self.conduct("--lane", "jflow", "--selection-policy", "incumbent")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 records = self.usage()
-                self.assert_usage(records, [(s, h, "incumbent", t) for s, h, t in expected])
+                self.assert_usage(records, [(s, "incumbent", t) for s, t in expected])
                 self.assertEqual({r["lane"] for r in records}, {"jflow"})
                 self.assertEqual([r.get("n") for r in records], [None, 1, None])
                 ends = self.lines("end")
@@ -1647,9 +1648,9 @@ class ConductorTests(unittest.TestCase):
         result = self.conduct()
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.usage()
-        self.assert_usage(records, [("build", "claude-code", None, mapped),
-                                    ("check", "codex", None, dict(mapped, output=0)),
-                                    ("done", "claude-code", None, None)])
+        self.assert_usage(records, [("build", None, mapped),
+                                    ("check", None, dict(mapped, output=0)),
+                                    ("done", None, None)])
         self.assertEqual([r for r in records if "lane" in r], [])
         ends = self.lines("end")
         self.assertEqual([e["transport"] for e in ends], ["acp"] * 3)
@@ -1665,8 +1666,8 @@ class ConductorTests(unittest.TestCase):
             result = self.conduct("--lane", "jflow", "--selection-policy", "challenger")
             self.assertEqual(result.returncode, 0, result.stderr)
             records = self.usage()
-            self.assert_usage(records, [("build", "claude-code", "challenger", None),
-                                        ("check", "codex", "fallback", None), ("done", "claude-code", "challenger", None)])
+            self.assert_usage(records, [("build", "challenger", None),
+                                        ("check", "fallback", None), ("done", "challenger", None)])
             self.assertEqual((records[1]["model"], records[1]["effort"]), ("gpt-6-astra", "high"))
         with self.subTest("missing CLI, resumed builder"):
             self.setUp()
@@ -1685,8 +1686,8 @@ class ConductorTests(unittest.TestCase):
             result = self.conduct()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.lines("fallback")[0]["reason"], "claude is not installed")
-            self.assert_usage(self.usage(), [("build", "antigravity", "fallback", None), ("check", "codex", None, None),
-                                             ("done", "antigravity", "fallback", None)])
+            self.assert_usage(self.usage(), [("build", "fallback", None), ("check", None, None),
+                                             ("done", "fallback", None)])
         with self.subTest("wait point"):
             self.setUp()
             self.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- does it feel right\n",
@@ -1764,9 +1765,9 @@ class ConductorTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assert_gh_clean(log)
             posted = self.usage_posted()
-            self.assert_usage(posted, [("build", "claude-code", None, self.CLAUDE_TOKENS),
-                                       ("check", "codex", None, self.CODEX_TOKENS),
-                                       ("done", "claude-code", None, self.CLAUDE_TOKENS)])
+            self.assert_usage(posted, [("build", None, self.CLAUDE_TOKENS),
+                                       ("check", None, self.CODEX_TOKENS),
+                                       ("done", None, self.CLAUDE_TOKENS)])
             self.assertEqual({r["lane"] for r in posted}, {"jflow"})
             # Each step's usage went out in its own step's sync: it follows that step's record, before the next step's.
             self.assertEqual([r.get("for_step", r["step"]) + (":usage" if r["step"] == "usage" else "")
@@ -1801,6 +1802,56 @@ class ConductorTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Syncing the 2 queued writes", result.stdout)
             self.assertEqual([r["for_step"] for r in self.usage_posted()], ["check", "done"])
+
+    def jflow_recording_usage(self):
+        """A jflow.py wrapper that logs every `usage` invocation's argv before delegating to the real jflow.py."""
+        log = self.tmp / "jflow_usage_calls.jsonl"
+        path = self.tmp / "jflow_record_usage.py"
+        path.write_text(f"import json, os, sys\n"
+                        f"if sys.argv[1:2] == ['usage']:\n"
+                        f"    with open({str(log)!r}, 'a', encoding='utf-8') as f:\n"
+                        f"        f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                        f"os.execv(sys.executable, [sys.executable, {JFLOW!r}, *sys.argv[1:]])\n")
+        return str(path), log
+
+    def test_usage_omits_harness(self):
+        """jflow.py usage is invoked without --harness in both file and GitHub modes; CLI/harness names stay local."""
+        harnesses = ("claude-code", "codex", "copilot-cli", "antigravity")
+        self.assertFalse(hasattr(conductor, "HARNESS"))
+        with self.subTest("file mode"):
+            self.fixture(checks=ALL_PROVED, usage=True)
+            wrapper, calls_log = self.jflow_recording_usage()
+            result = self.conduct("--jflow", wrapper, "--lane", "jflow", "--selection-policy", "incumbent")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [json.loads(l) for l in calls_log.read_text().splitlines()]
+            self.assertEqual(len(calls), 3)
+            for argv in calls:
+                self.assertNotIn("--harness", argv)
+                for h in harnesses:
+                    self.assertNotIn(h, argv)
+            for r in self.usage():
+                self.assertNotIn("harness", r)
+        with self.subTest("github mode"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED, usage=True)
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            wrapper, calls_log = self.jflow_recording_usage()
+            result = self.conduct("--jflow", wrapper, "--lane", "jflow", target="#3")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_gh_clean(log)
+            calls = [json.loads(l) for l in calls_log.read_text().splitlines()]
+            self.assertEqual(len(calls), 3)
+            for argv in calls:
+                self.assertNotIn("--harness", argv)
+                for h in harnesses:
+                    self.assertNotIn(h, argv)
+            # Posted GitHub comments carry no harness/CLI name, while local conductor.jsonl keeps local cli diagnostics.
+            bodies = "\n".join(c["body"] for cs in json.loads((self.tmp / "gh.json").read_text())["comments"].values()
+                               for c in cs)
+            self.assertNotIn('"harness"', bodies)
+            for h in harnesses:
+                self.assertNotIn(h, bodies)
+            self.assertEqual([l["cli"] for l in self.lines("start", path=log)], ["claude", "codex", "claude"])
 
 if __name__ == "__main__":
     unittest.main()

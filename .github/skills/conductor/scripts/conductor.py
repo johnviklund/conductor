@@ -9,8 +9,8 @@ Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the hum
 unless the config's transport is "headless".
 Each step start, fallback, stop and answer is a line with "step": "conductor" in .jflow/<slug>/run.jsonl, or in
 GitHub issue and pull request mode in <git-dir>/jflow/<id>/conductor.jsonl, which git never tracks. Each step that
-exits 0 also gets a jflow.py usage record: its active seconds, token counts when the CLI reports them, harness, lane
-and selection policy.
+exits 0 also gets a jflow.py usage record: its active seconds, token counts when the CLI reports them, lane and
+selection policy.
 """
 import argparse
 import datetime as dt
@@ -97,8 +97,7 @@ TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh se
 TAKEOVER_GH = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
                "Take the branch, the spec on the issue, the jflow notes and the open receipt on the pull request, "
                "say so in a note posted with jflow.py note, and record your steps with --session fresh.")
-# What jflow.py usage records as each step's harness, and the selection policies it takes.
-HARNESS = {"claude": "claude-code", "codex": "codex", "copilot": "copilot-cli", "antigravity": "antigravity"}
+# The selection policies jflow.py usage takes.
 POLICIES = ("incumbent", "challenger", "fallback", "manual")
 # Token counter names -> jflow.py usage's: ACP's session/prompt result.usage, Copilot's --usage-output-file per-model
 # usage (copilot 1.0.121's api.schema.json, UsageMetricsModelMetricUsage), then the headless CLIs' JSON: Claude Code's
@@ -578,20 +577,20 @@ class Conductor:
         print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
               flush=True)
         if code == 0:
-            self.usage(n, cli, seat, active, tokens, policy)
+            self.usage(n, seat, active, tokens, policy)
         if self.gh and code == 0:
             self.jflow_live("sync")
         elif self.gh and self.queued():
             raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
         return code, text
 
-    def usage(self, n, cli, seat, active, tokens, policy):
+    def usage(self, n, seat, active, tokens, policy):
         """Record a finished step's usage with jflow.py usage: in run.jsonl, which conductor's log commit takes, or in
         GitHub mode queued on the staged snapshot, so the step's sync sends it. A failure stops the run, exit 1; in
         GitHub mode before the sync, so a rerun sends the step's queued writes, as after a failed sync."""
         args = [sys.executable, str(self.jflow), "usage", self.slug, "--step", n["step"], "--repo", str(self.repo),
                 "--model", seat["model"], "--effort", seat["effort"], "--active-seconds", str(active),
-                "--harness", HARNESS[cli], *(["--selection-policy", policy] if policy else []),
+                *(["--selection-policy", policy] if policy else []),
                 *(["--n", str(n["n"])] if n["n"] else []), *(["--lane", self.lane] if self.lane else []),
                 *(f for k, v in tokens.items() for f in (f"--{k.replace('_', '-')}-tokens", str(v)))]
         result = subprocess.run(args, capture_output=True, text=True,
