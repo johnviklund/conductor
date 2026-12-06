@@ -42,7 +42,7 @@ def update(sid, **fields):
     send({"method": "session/update", "params": {"sessionId": sid, "update": fields}})
 
 
-wrapper = Path(os.environ.get("CODEX_PATH") or "/nonexistent")
+wrapper = Path(os.environ.get("CODEX_PATH") or "/nonexistent") if cli == "codex" else Path("/nonexistent")
 wrapper = wrapper.read_text() if wrapper.is_file() else ""
 record(argv=args, env={k: os.environ.get(k) for k in ("CODEX_CONFIG", "INITIAL_AGENT_MODE", "TMPDIR", "JFLOW_GH_LOCAL",
                                                       "CODEX_PATH", "COPILOT_HOME")}, wrapper=wrapper)
@@ -50,7 +50,7 @@ if scenario.get("record_env"):
     with lock, open(logs / "recorded_env.jsonl", "a") as f:
         f.write(json.dumps({"bin": name, "argv": args,
                             "env": {k: os.environ[k] for k in scenario["record_env"] if k in os.environ}}) + "\n")
-config = json.loads(os.environ.get("CODEX_CONFIG") or "{}")
+config = json.loads(os.environ.get("CODEX_CONFIG") or "{}") if cli == "codex" else {}
 session = {"model": config.get("model"), "effort": config.get("model_reasoning_effort") or scenario.get("effort_start")}
 
 

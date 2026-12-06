@@ -50,7 +50,8 @@ class ConductorTests(unittest.TestCase):
             (self.bin / name).symlink_to(HERE / "fake_cli.py")
         (self.bin / "gh").symlink_to(HERE / "fake_gh.py")
         self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG", "TYPESAFE_API_KEY", "CONDUCTOR_JEV_URL",
-                                                                     "JFLOW_GH_LOCAL")}
+                                                                     "JFLOW_GH_LOCAL", "CODEX_CONFIG", "INITIAL_AGENT_MODE", "CODEX_PATH",
+                                                                     "COPILOT_HOME")}
         self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
                         FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
                         GH_STATE=str(self.tmp / "gh.json"), TMPDIR=str(self.temp), HOME=str(self.tmp / "home"),
@@ -2140,6 +2141,16 @@ class ConductorTests(unittest.TestCase):
                 for entry in entries + jflow_entries:
                     self.assertEqual({k: entry["env"].get(k) for k in self.AGY_POISON_ENV}, self.AGY_POISON_ENV)
                     self.assertEqual(entry["env"].get("KEEP_ME"), "1")
+
+    def test_setup_strips_outer_conductor_env(self):
+        """Check-1 Row 5: outer conductor ACP env vars (such as CODEX_CONFIG in a Codex checker) do not leak into
+        test runs."""
+        outer = {"CODEX_CONFIG": '{"model": "gpt-6.1-sol", "model_reasoning_effort": "high"}',
+                 "INITIAL_AGENT_MODE": "permission-profile:conductor", "CODEX_PATH": "/tmp/outer-codex.sh",
+                 "COPILOT_HOME": "/tmp/outer-copilot"}
+        with unittest.mock.patch.dict(os.environ, outer):
+            self.setUp()
+        self.assertEqual(set(self.env) & set(outer), set())
 
 if __name__ == "__main__":
     unittest.main()
