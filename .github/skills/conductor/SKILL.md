@@ -253,11 +253,13 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   `google` to `agy`.
 - **Session.** Steps whose `session` is `builder` resume the newest builder session conductor
   started, on the step's seat; a builder that fell back from build's seat, or whose vendor differs
-  from the step's seat, keeps its own model. When the CLI's first line says it cannot find that
-  session, and the tree was clean before and is unchanged after, a fresh session on that model takes
-  over and is told to say so in `notes.md`. Any other failure in a resumed step stops the run.
-  Over ACP, a failed `session/load` counts as that first line. A headless `agy` warns that it cannot find a conversation and then runs the prompt in a new one, so conductor
-  kills it on that warning before the turn starts, and the takeover follows.
+  from the step's seat, keeps its own model. Over ACP, a failed `session/load` happens before any
+  prompt is sent, so a fresh session on that model takes over whenever the working tree is unchanged
+  (even if pre-existing untracked or modified files are present), and is told to say so in `notes.md`.
+  Headless resumes still require an unknown-session line with the tree clean before and unchanged
+  after. Any other failure in a resumed step stops the run. A headless `agy` warns that it cannot
+  find a conversation and then runs the prompt in a new one, so conductor kills it on that warning
+  before the turn starts, and the takeover follows.
 - **Log.** Each start, end, fallback, failed resume, permission, interruption, Jev call, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a
   `conductor-<id>-*` folder in the system temp folder, and the script prints each log's path.
@@ -347,6 +349,6 @@ files in the repo while a command runs, so `git add -A` exits 128.
 
 **Push.** Outside GitHub mode, conductor tells done not to push. Once done has run and the log
 commit is in, conductor pushes the branch from outside the sandbox to `origin`,
-or to the first remote when there is no `origin`. Without a `pre-push` hook it first runs `gitleaks` on the commits
-the remote lacks. A repo with no remote is not pushed. A missing `gitleaks`, a finding, or a failed
+or to the first remote when there is no `origin`. It always runs `gitleaks` on the commits
+the remote lacks first, even when a `pre-push` hook exists. A repo with no remote is not pushed. A missing `gitleaks`, a finding, or a failed
 push stops with exit 1.

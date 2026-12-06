@@ -7,7 +7,7 @@ fail and noop (steps that exit 3 or do nothing), fail_resume (refuse every resum
 codex_version (what codex --version reports, default 0.169.0),
 exit (step -> {"commit": bool, "edit": bool, "text": str}: print text after committing, or after an
 uncommitted edit, or alone, then exit 3).
-dirty (steps that leave app.py modified after their commit),
+dirty (steps that leave app.py modified after their commit), untracked (steps that leave scratch.txt untracked),
 propose (an unattended done with no Yes: edits line commits only ## Proposed edits to notes.md).
 edge (check numbers whose receipt holds one [edge] defect).
 An answer prompt, "jflow SLUG" and the human's reply, adds `Checks allowed: N + 1` at the check cap and otherwise
@@ -260,4 +260,6 @@ if exit_with:
     sys.exit(3)
 if step in scenario.get("dirty", []):
     Path("app.py").write_text("# uncommitted\n")
+if step in scenario.get("untracked", []):
+    Path("scratch.txt").write_text("keep me\n")
 result(f"{step} done")

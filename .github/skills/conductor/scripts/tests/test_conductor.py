@@ -1184,9 +1184,9 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(self.calls(), [])
 
     def test_push_after_done(self):
-        # Row 6: done is told not to push; conductor pushes after the log commit, scans with gitleaks first unless a
-        # pre-push hook exists, skips a repo with no remote, and exits 1 when the scan or the push fails.
-        for case in ("origin", "hook", "no remote", "leak", "push fails"):
+        # Row 6: done is told not to push; conductor pushes after the log commit, always scans with gitleaks first
+        # (even when a pre-push hook exists), skips a repo with no remote, and exits 1 when the scan or the push fails.
+        for case in ("origin", "hook", "hooksPath", "hook leak", "no remote", "leak", "push fails"):
             with self.subTest(case):
                 self.setUp()
                 gitleaks = self.bin / "gitleaks"
@@ -1197,23 +1197,30 @@ class ConductorTests(unittest.TestCase):
                 subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
                 if case != "no remote":
                     self.git("remote", "add", "origin", str(origin if case != "push fails" else self.tmp / "missing"))
-                if case == "hook":
+                if case in ("hook", "hook leak"):
                     hook = self.repo / ".git/hooks/pre-push"
                     hook.write_text("#!/bin/sh\nexit 0\n")
                     hook.chmod(0o755)
-                if case == "leak":
+                if case == "hooksPath":
+                    hook_dir = self.repo / ".githooks"
+                    hook_dir.mkdir()
+                    hook = hook_dir / "pre-push"
+                    hook.write_text("#!/bin/sh\nexit 0\n")
+                    hook.chmod(0o755)
+                    self.git("config", "core.hooksPath", ".githooks")
+                if case in ("leak", "hook leak"):
                     self.env["FAKE_GITLEAKS"] = "1"
                 result = self.conduct()
                 done = self.calls()[-1]
                 self.assertIn(conductor.NO_PUSH, done[2])
                 scanned = (self.tmp / "gitleaks.log").exists()
-                self.assertEqual(scanned, case in ("origin", "leak", "push fails"))
-                self.assertEqual(result.returncode, 1 if case in ("leak", "push fails") else 0, result.stderr)
+                self.assertEqual(scanned, case != "no remote")
+                self.assertEqual(result.returncode, 1 if case in ("leak", "hook leak", "push fails") else 0, result.stderr)
                 self.assertEqual(self.git("log", "-1", "--format=%s"), f"conductor {SLUG}: log")
                 branch = self.git("branch", "--show-current")
                 pushed = subprocess.run(["git", "-C", str(origin), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                         capture_output=True, text=True).stdout.strip()
-                self.assertEqual(pushed, self.git("rev-parse", "HEAD") if case in ("origin", "hook") else "")
+                self.assertEqual(pushed, self.git("rev-parse", "HEAD") if case in ("origin", "hook", "hooksPath") else "")
                 if case == "push fails":
                     # Check-1 defect 2: once the remote is fixed, a rerun of the finished run pushes it.
                     self.git("remote", "set-url", "origin", str(origin))
@@ -1594,6 +1601,32 @@ class ConductorTests(unittest.TestCase):
                     self.assertEqual(line["reason"], why)
                     (failed,) = [e for e in ends if e["exit"] != 0]
                     self.assertEqual(failed["exit"], None if case == "missing adapter" else 1)
+
+    def test_acp_takeover_with_dirty_tree(self):
+        """Over ACP, a failed session/load runs before session/prompt, so pre-existing untracked or modified files
+        do not block fresh-session takeover when the tree is unchanged; a prompt failure quoting session/load does
+        not spoof takeover, and headless resumes still require a clean tree."""
+        broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
+        for case in ("acp untracked", "acp modified", "acp spoofed", "headless untracked"):
+            with self.subTest(case):
+                self.setUp()
+                if case.startswith("acp"):
+                    self.acp_config()
+                if case == "acp spoofed":
+                    scenario = {"checks": broken, "exit": {"fix": {"commit": False, "text": "ACP session/load failed for session x"}}}
+                elif "untracked" in case:
+                    scenario = {"checks": broken, "fail_resume": True, "untracked": ["check"]}
+                else:
+                    scenario = {"checks": broken, "fail_resume": True, "dirty": ["check"]}
+                self.fixture(**scenario)
+                result = self.conduct()
+                if case in ("acp untracked", "acp modified"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual([l["for"] for l in self.lines("resume-failed")], ["fix", "done"])
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("failed in the resumed builder session", result.stderr)
+                    self.assertEqual(self.lines("resume-failed"), [])
 
     def test_acp_copilot(self):
         """Copilot runs over ACP by default with dotted Claude model names, --sandbox and COPILOT_HOME,

@@ -49,8 +49,7 @@ REJECTED = re.compile(r"invalid model selection|unrecognized_model|issue with th
 # The first line claude, codex and copilot print when a resume names a session they do not have (measured
 # 2026-11-09). They print it before any session output, so a running session quoting it never comes first.
 NO_SESSION = re.compile(r"No conversation found with session ID|Error: thread/resume: .*no rollout found"
-                        r"|Error: No session, task, or name matched|warning: conversation \"[^\"]*\" not found$"
-                        r"|ACP session/load failed")
+                        r"|Error: No session, task, or name matched|warning: conversation \"[^\"]*\" not found$")
 # agy 1.5.17 prints that warning on stderr, then runs the prompt in a new session and exits 0 (measured 2026-11-25:
 # the warning comes about 4 s before the turn starts). Conductor kills agy on that line, so no step runs untold.
 # Codex's permission profile, measured 2026-11-17 on 0.169: the :workspace profile keeps the repo's git folders
@@ -560,10 +559,11 @@ class Conductor:
                               f"{', '.join(box['hosts'])}; install slirp4netns or run this seat on another CLI")
             env["COPILOT_HOME"] = str(copilot_home(self.run, box))
         # Active time is the CLI's run alone: stage, sync, next, Jev and a human's wait point all fall outside it.
-        started = time.monotonic()
+        started, load_failed = time.monotonic(), False
         try:
             if acp:
-                code, text, session_id, tokens = self.acp_step(n, cli, seat, prompt, session_id, box, env, out)
+                code, text, session_id, tokens, load_failed = self.acp_step(
+                    n, cli, seat, prompt, session_id, box, env, out)
             else:
                 code, text = self.headless(n, cli, seat, prompt, session_id, resume, box, env, out)
                 tokens = copilot_tokens(out.with_suffix(".usage.json")) if cli == "copilot" else output_tokens(cli, text)
@@ -588,7 +588,7 @@ class Conductor:
             self.jflow_live("sync")
         elif self.gh and self.queued():
             raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
-        return code, text
+        return code, text, load_failed
 
     def usage(self, n, seat, active, tokens, policy):
         """Record a finished step's usage with jflow.py usage: in run.jsonl, which conductor's log commit takes, or in
@@ -638,7 +638,7 @@ class Conductor:
         if cli == "codex":
             codex = shutil.which("codex", path=env.get("PATH"))
             if not codex:
-                return None, "", session_id, {}
+                return None, "", session_id, {}, False
             env["CODEX_PATH"] = codex_wrapper(out.with_suffix(".codex.sh"), codex, box)
         live, titles, state = [False], {}, {"cancelling": False}
 
@@ -684,7 +684,7 @@ class Conductor:
             try:
                 client = Acp(args, self.repo, env, err, handle)
             except FileNotFoundError:
-                return None, "", session_id, {}
+                return None, "", session_id, {}, False
             prompt_id, tokens = None, {}
             try:
                 client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
@@ -695,7 +695,7 @@ class Conductor:
                         result = client.request("session/load", dict(params, sessionId=session_id))
                     except AcpError as e:  # before any turn: step() takes over when the tree is unchanged
                         f.write(f"ACP session/load failed for session {session_id}: {e}\n")
-                        return 1, f"ACP session/load failed for session {session_id}: {e}", session_id, {}
+                        return 1, f"ACP session/load failed for session {session_id}: {e}", session_id, {}, True
                 else:
                     try:
                         result = client.request("session/new", params)
@@ -737,7 +737,7 @@ class Conductor:
         text = out.read_text(encoding="utf-8", errors="replace")
         if code:
             text += "\n" + errors.read_text(encoding="utf-8", errors="replace")
-        return code, text, session_id, tokens
+        return code, text, session_id, tokens, False
 
     def acp_choose(self, client, n, cli, seat, session_id, result, f):
         """Set the seat's model and effort through the session's config options, or the older session/set_model.
@@ -788,16 +788,21 @@ class Conductor:
             fallback = prev.get("selection_policy") == "fallback"
         if n["session"] == "builder":
             if prev:
-                code, text = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback)
+                code, text, load_failed = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback)
                 if code == 0:
                     return
-                # A failed resume is a missing CLI, or an unknown-session first line with the tree clean before
-                # and unchanged after. A dirty tree cannot show whether the session edited it, so it stops, as any
-                # other failure does: running the step again could repeat its work. agy may print other warnings
-                # first, in either order, so for it the line is the last: the one conductor killed it on.
-                lines = [l for l in text.splitlines() if l.strip()] or [""]
-                said = lines[-1] if prev["cli"] == "antigravity" and not self.acp(prev["cli"]) else lines[0]
-                if code is not None and (before[1] or self.tree() != before or not NO_SESSION.match(said)):
+                # Over ACP, a failed session/load happens before session/prompt is ever sent, so pre-existing
+                # untracked or dirty files cannot be confused with edits from the step: take over whenever the tree
+                # is unchanged. Headless CLIs give no structured pre-prompt signal, so they still require a clean
+                # tree before and unchanged after, plus an unknown-session line (for agy, the last line: the one
+                # conductor killed it on).
+                if self.acp(prev["cli"]):
+                    can_takeover = code is None or (load_failed and self.tree() == before)
+                else:
+                    lines = [l for l in text.splitlines() if l.strip()] or [""]
+                    said = lines[-1] if prev["cli"] == "antigravity" else lines[0]
+                    can_takeover = code is None or (not before[1] and self.tree() == before and bool(NO_SESSION.match(said)))
+                if not can_takeover:
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
@@ -809,7 +814,7 @@ class Conductor:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
                 raise Stop(1, f"conductor config maps no CLI to vendor {seat['vendor']}")
-            code, text = self.attempt(n, cli, seat, prompt, fallback=fallback)
+            code, text, _ = self.attempt(n, cli, seat, prompt, fallback=fallback)
             if code == 0:
                 return
             if code is not None and not REJECTED.search(text):
@@ -981,21 +986,19 @@ class Conductor:
 
     def push(self):
         """Push the branch from here, outside every sandbox, once done and the log commit are in; done itself has
-        no key in reach. gitleaks scans the unpushed commits first unless a pre-push hook does that job."""
+        no key in reach. gitleaks always scans the unpushed commits first."""
         remotes = self.git(self.repo, "remote").split()
         if not remotes:
             print("No git remote, so nothing was pushed.", flush=True)
             return
         branch, remote = self.git(self.repo, "branch", "--show-current"), "origin" if "origin" in remotes else remotes[0]
-        hook = self.repo / self.git(self.repo, "rev-parse", "--git-path", "hooks/pre-push")
-        if not os.access(hook, os.X_OK):
-            try:
-                scan = subprocess.run(["gitleaks", "git", "--no-banner", "--redact", "--log-opts",
-                                       f"HEAD --not --remotes={remote}", str(self.repo)], capture_output=True, text=True)
-            except FileNotFoundError:
-                raise Stop(1, "push stopped: gitleaks is not installed and the repo has no pre-push hook")
-            if scan.returncode:
-                raise Stop(1, f"push stopped: gitleaks exit {scan.returncode}:\n{tail(scan.stdout + scan.stderr)}")
+        try:
+            scan = subprocess.run(["gitleaks", "git", "--no-banner", "--redact", "--log-opts",
+                                   f"HEAD --not --remotes={remote}", str(self.repo)], capture_output=True, text=True)
+        except FileNotFoundError:
+            raise Stop(1, "push stopped: gitleaks is not installed")
+        if scan.returncode:
+            raise Stop(1, f"push stopped: gitleaks exit {scan.returncode}:\n{tail(scan.stdout + scan.stderr)}")
         result = subprocess.run(["git", "-C", str(self.repo), "push", "-q", remote, f"HEAD:refs/heads/{branch}"],
                                 capture_output=True, text=True)
         if result.returncode:
