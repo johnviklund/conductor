@@ -43,6 +43,10 @@ if args == ["--version"]:
 if not os.environ.get("FAKE_ACP"):  # under fake_acp.py, acp.jsonl records the session instead
     with open(os.environ["FAKE_LOG"], "a") as f:
         f.write(json.dumps([name] + args) + "\n")
+    if scenario.get("record_env"):
+        with open(Path(os.environ["FAKE_LOG"]).with_name("recorded_env.jsonl"), "a") as f:
+            f.write(json.dumps({"bin": name, "argv": args,
+                                "env": {k: os.environ[k] for k in scenario["record_env"] if k in os.environ}}) + "\n")
 
 
 def opt(flag):
