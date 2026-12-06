@@ -1,3 +1,4 @@
 - [masked-guards-survive-mutation](memory/masked-guards-survive-mutation.md) — a broad `except` and a guard mask each other; mutate each by name · occurrences 1 · 2026-10-31
 - [absolutize-relative-path-env-before-child-cwd](memory/absolutize-relative-path-env-before-child-cwd.md) — Prefix relative config paths with the caller's working directory and preserve path components for filesystem resolution. · occurrences 1 · 2026-11-29
 - [branch-on-typed-fields-not-cli-prose](memory/branch-on-typed-fields-not-cli-prose.md) — Give orchestrators a machine-readable state field when the CLI controls the output contract. · occurrences 1 · 2026-11-29
+- [never-replace-a-flock-lock-file](memory/never-replace-a-flock-lock-file.md) — Readers that opened the lock path before a restart test the old inode, so rename-over makes a live holder look stopped. Truncate-and-rewrite after locking shows the lock before the new pid. · occurrences 1 · 2026-12-06
