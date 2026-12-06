@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-06 · #30 strip-agy-acp-env · conductor strips inherited Antigravity and SSH env vars for agy · gemini-4-neon
+- On every `agy` launch, over ACP or headless, fresh or resumed, with the sandbox on or off, conductor strips `SSH_CONNECTION`, `GEMINI_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, `AGY_ACP_FORCE_FILE_STORAGE`, and `SECURE_KEY_CONTAINER_BACKEND` from the child environment while leaving its own environment, `git`, `jflow.py`, and all other CLIs untouched. Documented the five variables in `SKILL.md`, added regression tests, and cleared outer conductor ACP variables in `ConductorTests.setUp` and `fake_acp.py`.
+- Commits: bfb5f92, e2b9688
+- jflow: 4 sessions · 1 fix rounds · 5 rows · 0 accepted · check clean · net code +7 · tests +123 · docs +4
+
 ## 2026-12-05 · #25 run-liveness · conductor holds conductor.lock so readers can tell a live run and a second start is refused · claude-opus-5-5
 - While it runs, conductor holds an exclusive `flock` on `<git-dir>/jflow/<id>/conductor.lock`, whose JSON names its `pid`, `started_at`, `slug` and `repo`. A reader's non-blocking shared `flock` tells a live conductor from a stopped, killed or rebooted one. A lifelong non-blocking lock on the run folder makes any second start, `--answer` and `#03` included, exit 1 at once with no writes. The file is never replaced or deleted, and the JSON is written before the file lock, so a held lock always names its holder. External `SIGTERM` to that pid cancels the run as before.
 - Commits: 5497ea9, f73d03c, eb580e4

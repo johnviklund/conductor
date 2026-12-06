@@ -50,7 +50,8 @@ class ConductorTests(unittest.TestCase):
             (self.bin / name).symlink_to(HERE / "fake_cli.py")
         (self.bin / "gh").symlink_to(HERE / "fake_gh.py")
         self.env = {k: v for k, v in os.environ.items() if k not in ("JFLOW_CONFIG", "CONDUCTOR_CONFIG", "TYPESAFE_API_KEY", "CONDUCTOR_JEV_URL",
-                                                                     "JFLOW_GH_LOCAL")}
+                                                                     "JFLOW_GH_LOCAL", "CODEX_CONFIG", "INITIAL_AGENT_MODE", "CODEX_PATH",
+                                                                     "COPILOT_HOME")}
         self.env.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", CONDUCTOR_JFLOW=JFLOW,
                         FAKE_LOG=str(self.tmp / "argv.jsonl"), FAKE_SCENARIO=str(self.tmp / "scenario.json"),
                         GH_STATE=str(self.tmp / "gh.json"), TMPDIR=str(self.temp), HOME=str(self.tmp / "home"),
@@ -2036,6 +2037,120 @@ class ConductorTests(unittest.TestCase):
             for h in harnesses:
                 self.assertNotIn(h, bodies)
             self.assertEqual([l["cli"] for l in self.lines("start", path=log)], ["claude", "codex", "claude"])
+
+    AGY_POISON_ENV = {
+        "SSH_CONNECTION": "10.0.0.1 12345 10.0.0.2 22",
+        "GEMINI_HOME": "/tmp/fake-gemini-home",
+        "ANTIGRAVITY_APP_DATA_DIR": "/tmp/fake-agy-data",
+        "AGY_ACP_FORCE_FILE_STORAGE": "1",
+        "SECURE_KEY_CONTAINER_BACKEND": "file",
+    }
+
+    def recorded_env(self):
+        path = self.tmp / "recorded_env.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def jflow_recording_env(self, keys):
+        """A jflow.py wrapper that records the given env vars on every invocation before delegating."""
+        log = self.tmp / "jflow_env.jsonl"
+        path = self.tmp / "jflow_record_env.py"
+        path.write_text(f"import json, os, sys\n"
+                        f"with open({str(log)!r}, 'a', encoding='utf-8') as f:\n"
+                        f"    f.write(json.dumps({{'argv': sys.argv[1:], 'env': {{k: os.environ[k] for k in {list(keys)!r} if k in os.environ}}}}) + '\\n')\n"
+                        f"os.execv(sys.executable, [sys.executable, {JFLOW!r}, *sys.argv[1:]])\n")
+        return str(path), log
+
+    def test_agy_strips_inherited_env(self):
+        """#30 rows 1, 2 and 4: agy launches strip the five inherited variables across ACP (sandbox on/off, fresh and
+        resumed) and headless (fresh and resumed), keep KEEP_ME and JFLOW_GH_LOCAL, leave conductor's own env and
+        SKILL.md matching."""
+        record_keys = [*self.AGY_POISON_ENV, "KEEP_ME", "JFLOW_GH_LOCAL"]
+        broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
+        cases = (
+            ("acp sandbox on", "acp", True, True, broken),
+            ("acp sandbox off", "acp", False, False, ALL_PROVED),
+            ("headless github", "headless", True, True, broken),
+        )
+        for name, transport, sandbox_on, gh, checks in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.env.update(self.AGY_POISON_ENV, KEEP_ME="1")
+                (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
+                    "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}}}))
+                self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+                config = self.tmp / "conductor.json"
+                config.write_text(json.dumps({"schema_version": 1, "transport": transport,
+                                              "clis": {"google": "antigravity"}, "sandbox": {"enabled": sandbox_on}}))
+                if gh:
+                    self.gh_fixture(checks=checks, record_env=record_keys)
+                else:
+                    self.fixture(checks=checks, record_env=record_keys)
+                wrapper, jflow_log = self.jflow_recording_env(record_keys)
+                result = self.conduct("--config", str(config), "--jflow", wrapper, target="#3" if gh else SLUG)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                entries = self.recorded_env()
+                agy = [e for e in entries if e["bin"] == "agy"]
+                self.assertEqual(len(agy), 3 if checks == broken else 2)
+                for entry in agy:
+                    self.assertEqual(set(entry["env"]) & set(self.AGY_POISON_ENV), set(), entry)
+                    self.assertEqual(entry["env"].get("KEEP_ME"), "1")
+                    if gh:
+                        self.assertEqual(entry["env"].get("JFLOW_GH_LOCAL"), "1")
+                if transport == "acp":
+                    want_argv = ["acp", "--stdio", *(["--sandbox"] if sandbox_on else [])]
+                    self.assertEqual([e["argv"] for e in agy], [want_argv] * len(agy))
+                    loads = [l for l in self.acp_calls("session/load") if l["bin"] == "agy"]
+                    self.assertEqual(len(loads), len(agy) - 1)
+                else:
+                    self.assertEqual(["--conversation" in e["argv"] for e in agy], [False, True, True])
+                # Non-agy steps and jflow.py (including calls after agy) still see all five variables unchanged.
+                jflow_entries = [json.loads(l) for l in jflow_log.read_text().splitlines()]
+                self.assertTrue(jflow_entries)
+                for entry in [e for e in entries if e["bin"] != "agy"] + jflow_entries:
+                    self.assertEqual({k: entry["env"].get(k) for k in self.AGY_POISON_ENV}, self.AGY_POISON_ENV)
+        skill_doc = (conductor.SKILL / "SKILL.md").read_text(encoding="utf-8")
+        for key in self.AGY_POISON_ENV:
+            self.assertIn(key, skill_doc)
+
+    def test_non_agy_keeps_inherited_env(self):
+        """#30 row 3: claude-agent-acp, codex-acp, copilot, headless non-agy CLIs, and jflow.py inherit all five
+        variables unchanged."""
+        record_keys = [*self.AGY_POISON_ENV, "KEEP_ME"]
+        cases = (
+            ("acp claude and codex", "acp", {}, {"claude-agent-acp", "codex-acp"}),
+            ("acp copilot", "acp", {"anthropic": "copilot", "openai": "copilot"}, {"copilot"}),
+            ("headless claude and codex", "headless", {}, {"claude", "codex"}),
+            ("headless copilot", "headless", {"anthropic": "copilot", "openai": "copilot"}, {"copilot"}),
+        )
+        for name, transport, clis, want_bins in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.env.update(self.AGY_POISON_ENV, KEEP_ME="1")
+                config = self.tmp / "conductor.json"
+                config.write_text(json.dumps({"schema_version": 1, "transport": transport, "clis": clis,
+                                              "sandbox": {"enabled": False}}))
+                self.fixture(checks=ALL_PROVED, record_env=record_keys)
+                wrapper, jflow_log = self.jflow_recording_env(record_keys)
+                result = self.conduct("--config", str(config), "--jflow", wrapper)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                entries = self.recorded_env()
+                self.assertEqual({e["bin"] for e in entries}, want_bins)
+                jflow_entries = [json.loads(l) for l in jflow_log.read_text().splitlines()]
+                self.assertTrue(jflow_entries)
+                for entry in entries + jflow_entries:
+                    self.assertEqual({k: entry["env"].get(k) for k in self.AGY_POISON_ENV}, self.AGY_POISON_ENV)
+                    self.assertEqual(entry["env"].get("KEEP_ME"), "1")
+
+    def test_setup_strips_outer_conductor_env(self):
+        """Check-1 Row 5: outer conductor ACP env vars (such as CODEX_CONFIG in a Codex checker) do not leak into
+        test runs."""
+        outer = {"CODEX_CONFIG": '{"model": "gpt-6.1-sol", "model_reasoning_effort": "high"}',
+                 "INITIAL_AGENT_MODE": "permission-profile:conductor", "CODEX_PATH": "/tmp/outer-codex.sh",
+                 "COPILOT_HOME": "/tmp/outer-copilot"}
+        with unittest.mock.patch.dict(os.environ, outer):
+            self.setUp()
+        self.assertEqual(set(self.env) & set(outer), set())
 
 if __name__ == "__main__":
     unittest.main()

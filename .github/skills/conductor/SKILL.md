@@ -250,7 +250,11 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   `--config` or `$CONDUCTOR_CONFIG` at a file such as `{"schema_version": 1, "clis": {"anthropic":
   "copilot", "openai": "copilot"}}` to change it per machine. `antigravity` runs the `agy` binary,
   so `{"schema_version": 1, "clis": {"google": "antigravity"}}` sends every seat whose vendor is
-  `google` to `agy`.
+  `google` to `agy`. When launching `agy` over ACP or headless, conductor strips `SSH_CONNECTION`,
+  `GEMINI_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, `AGY_ACP_FORCE_FILE_STORAGE`, and
+  `SECURE_KEY_CONTAINER_BACKEND` from the child environment. Those inherited variables can divert
+  `agy` away from the user's keyring login. Conductor leaves them untouched for all other CLIs and
+  subprocesses.
 - **Session.** Steps whose `session` is `builder` resume the newest builder session conductor
   started, on the step's seat; a builder that fell back from build's seat, or whose vendor differs
   from the step's seat, keeps its own model. Over ACP, a failed `session/load` happens before any

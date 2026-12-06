@@ -66,6 +66,10 @@ TRANSPORTS = ("acp", "headless")
 # The ACP servers (measured 2026-12-01, copilot 2026-12-04): npm's @agentclientprotocol/claude-agent-acp 0.113 and
 # codex-acp 2.12, copilot 1.0.121's --acp, and agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
 ACP_BIN = {"claude": "claude-agent-acp", "codex": "codex-acp", "copilot": "copilot", "antigravity": "agy"}
+# Inherited from a T3 Code or SSH Antigravity session, these divert child agy launches away from the user's
+# keyring login and cause ACP error: Authentication required. Strip them only for agy child processes.
+AGY_STRIP_ENV = ("SSH_CONNECTION", "GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR",
+                 "AGY_ACP_FORCE_FILE_STORAGE", "SECURE_KEY_CONTAINER_BACKEND")
 # codex-acp 2.12.1 lists only the permission profiles its app-server was started with and passes CODEX_CONFIG to
 # sessions alone, so INITIAL_AGENT_MODE names a mode it does not have and it runs "agent" instead (measured
 # 2026-12-01). Conductor starts the app-server through a CODEX_PATH wrapper that adds the profile as -c overrides,
@@ -547,6 +551,9 @@ class Conductor:
         box, env, self.session = self.box, dict(os.environ), session_id
         if self.gh:
             env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
+        if cli == "antigravity":
+            for key in AGY_STRIP_ENV:
+                env.pop(key, None)
         if box["enabled"] and cli == "claude":
             prompt += CLAUDE_STAGE
         if box["enabled"] and cli == "codex":
