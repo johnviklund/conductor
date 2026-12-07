@@ -181,17 +181,19 @@ In jflow's issue and pull request mode the run lives in GitHub comments, and the
 - **Head-SHA freshness.** Before `check` runs on a linked pull request, conductor checks via `gh`
   and `git` that the remote head SHA equals or is an ancestor of local `HEAD`, refusing diverged or
   externally advanced remote heads with exit 1. Right before `jflow.py sync` after `check`, and
-  before syncing `pr ready` at `done` or queued receipts on a rerun, it re-checks live remote head
-  SHA and local `HEAD`. If the remote head moved externally or local `HEAD` changed during `check`,
-  it refuses to sync, logs a `"event": "stale-head"` line in `conductor.jsonl`, leaves
-  `outbox.jsonl` unsent, and exits 1. Normal `build`, `check`, `fix`, `check`, `done` cycles where
-  `fix` adds unpushed local commits on top of the remote pull request head stay allowed.
+  before syncing `pr ready` at `done` or queued receipts/`pr ready` on a retry (using the saved
+  `sync-context.json` snapshot), it re-checks live remote head SHA and local `HEAD`. If the remote
+  head moved externally or local `HEAD` changed during `check` or before a retry, it refuses to
+  sync, logs a `"event": "stale-head"` line in `conductor.jsonl`, leaves `outbox.jsonl` unsent, and
+  exits 1. Normal `build`, `check`, `fix`, `check`, `done` cycles where `fix` adds unpushed local
+  commits on top of the remote pull request head stay allowed.
 - **Kanban gate-label sync.** Off by default: the skill's `config.json` ships
   `"labels": {"gate_label": null}`. Set `labels.gate_label` in `--config` or `$CONDUCTOR_CONFIG`,
   or pass `--gate-label LABEL`, to opt in. In GitHub mode when set, conductor adds the label to the
-  issue on exit 2 human stops, removes it when `--answer` clears the stop and on exit 0, and leaves
-  labels untouched on exit 1 errors, when unset, and in file mode. Unknown keys, non-string or
-  multiline values, or secret-like values in `labels` exit 1 before any step or probe.
+  issue on exit 2 human stops, removes it on exit 0 (including when `--answer` clears a stop and
+  the run finishes), and leaves labels untouched on exit 1 errors, when unset, and in file mode.
+  Unknown keys, non-string or multiline values, or secret-like values in `labels` exit 1 before any
+  step or probe.
 - **Failures.** A failed `stage` stops with exit 1 before the step starts. A failed `sync` stops
   with exit 1, prints the error and how many writes remain queued, and keeps `outbox.jsonl`. Fix
   the cause and rerun: conductor sees the queued writes after a step that exited 0 and syncs them

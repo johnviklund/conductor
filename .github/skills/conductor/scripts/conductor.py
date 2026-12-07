@@ -53,6 +53,7 @@ ISSUE = re.compile(r"#(\d+)|https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)/?")
 ISSUE_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)/?")
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 RECEIPT_SHA_RE = re.compile(r"<!--\s*jflow:receipt\b[^>]*\bsha=([0-9a-fA-F]{7,40})\b")
+COMMENT_SHA_RE = re.compile(r"<!--\s*jflow:(?:receipt|record)\b[^>]*\bsha=([0-9a-fA-F]{7,40})\b")
 SANDBOX_ENV_MARKERS = ("JFLOW_GH_LOCAL", "CONDUCTOR_SANDBOX", "CODEX_SANDBOX", "CLAUDE_SANDBOX", "COPILOT_SANDBOX")
 # What claude, codex, copilot and agy print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"invalid model selection|unrecognized_model|issue with the selected model|model is not supported"
@@ -567,6 +568,7 @@ class Conductor:
         self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}),
                                   common if common != git_dir else None)
         self.outbox = self.run / "outbox.jsonl"  # jflow.py's queue of GitHub writes, beside its snapshot.json
+        self.sync_context_path = self.run / "sync-context.json"
         prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
         self.count, self.jev_approved, self.done, self.session = 0, set(), False, None
@@ -799,17 +801,46 @@ class Conductor:
             left = f"; queued writes remain in {self.outbox}" if self.queued() else ""
             raise Stop(1, f"stale head SHA on PR #{pr_num}: {reason}{left}")
 
-    def guard_before_sync(self, step, pr_before=None, head_before=None):
+    def save_sync_context(self, step, pr_before, local_head):
+        if pr_before is None:
+            return
+        self.run.mkdir(parents=True, exist_ok=True)
+        payload = {"v": 1, "step": step, "pr": pr_before["number"],
+                   "remote_sha": pr_before["head_sha"], "local_head": local_head}
+        tmp = self.sync_context_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        os.replace(tmp, self.sync_context_path)
+
+    def read_sync_context(self):
+        if not self.sync_context_path.exists():
+            return None
+        try:
+            data = json.loads(self.sync_context_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def clear_sync_context(self):
+        self.sync_context_path.unlink(missing_ok=True)
+
+    def guard_before_sync(self, step, pr_before=None, head_before=None, retry=False):
         pr_now = self.guard_pr(pr_num=pr_before["number"] if pr_before else None)
         if pr_now is None:
             return
         items = self.outbox_items()
         receipt_shas = [m.group(1) for it in items if it.get("op") == "api"
                         for m in [RECEIPT_SHA_RE.search(((it.get("body") or {}).get("body") or ""))] if m]
+        comment_shas = [m.group(1) for it in items if it.get("op") == "api"
+                        for m in [COMMENT_SHA_RE.search(((it.get("body") or {}).get("body") or ""))] if m]
         has_ready = any(it.get("op") == "pr" and it.get("do") == "ready" for it in items)
         if step == "check" or receipt_shas or has_ready:
             head_now = self.git(self.repo, "rev-parse", "HEAD")
-            expected_local = head_before if step == "check" else (receipt_shas[-1] if receipt_shas else None)
+            if head_before is not None:
+                expected_local = head_before
+            elif retry:
+                expected_local = receipt_shas[-1] if receipt_shas else (comment_shas[-1] if comment_shas else None)
+            else:
+                expected_local = receipt_shas[-1] if receipt_shas else None
             expected_remote = pr_before["head_sha"] if pr_before is not None else None
             self.check_head_freshness(step, "before-sync", pr_now, head_now,
                                       expected_remote=expected_remote, expected_local=expected_local)
@@ -890,9 +921,15 @@ class Conductor:
         steps = [l for l in self.lines() if l.get("event") in ("start", "end")]
         if not steps or steps[-1]["event"] != "end" or steps[-1].get("exit") != 0:
             raise Stop(1, f"a failed step left queued GitHub writes in {self.outbox}; {KEPT}")
-        self.guard_before_sync("sync")
+        ctx = self.read_sync_context()
+        ctx_step = ctx.get("step") if ctx and isinstance(ctx.get("step"), str) else "sync"
+        ctx_pr = ({"number": ctx["pr"], "head_sha": ctx.get("remote_sha") or ""}
+                  if ctx and isinstance(ctx.get("pr"), int) else None)
+        ctx_local = ctx.get("local_head") if ctx and isinstance(ctx.get("local_head"), str) else None
+        self.guard_before_sync(ctx_step, pr_before=ctx_pr, head_before=ctx_local, retry=True)
         print(f"Syncing the {len(self.queued())} queued writes a failed sync left.", flush=True)
         self.jflow_live("sync")
+        self.clear_sync_context()
 
     def attempt(self, n, cli, seat, prompt, session_id=None, fallback=False):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output. fallback: the
@@ -964,11 +1001,15 @@ class Conductor:
         self.emit("step_end", n, code=code, session_id=session_id)
         print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
               flush=True)
+        if self.gh and code == 0:
+            sync_local = head_before if n["step"] == "check" else self.git(self.repo, "rev-parse", "HEAD")
+            self.save_sync_context(n["step"], pr_before, sync_local)
         if code == 0:
             self.usage(n, seat, active, tokens, policy)
         if self.gh and code == 0:
             self.guard_before_sync(n["step"], pr_before, head_before)
             self.jflow_live("sync")
+            self.clear_sync_context()
         elif self.gh and self.queued():
             raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
         return code, text, load_failed
@@ -1272,7 +1313,7 @@ class Conductor:
         return None
 
     def drive(self):
-        before, first, answered_blocker = None, True, False
+        before, first = None, True
         if self.answer is not None:
             self.check_steering_guard(require_starter=False)
         else:
@@ -1284,9 +1325,6 @@ class Conductor:
             point = n.get("wait_point")
             if first and self.answer is not None and not n["blocker"]:
                 raise Stop(1, "--answer given, but jflow next is not stopped for the human")
-            if answered_blocker and not n["blocker"]:
-                self.sync_gate_label(add=False)
-                answered_blocker = False
             if n["blocker"]:
                 words = self.answer if first else None
                 if words is not None:
@@ -1308,7 +1346,6 @@ class Conductor:
                     self.log("answer", point=None, words=words.strip())
                     self.step({"step": "accept", "n": None, "role": "builder", "session": "builder",
                                "command": ANSWER.format(slug=self.slug, blocker=n["blocker"], words=words.strip())})
-                    answered_blocker = True
                     before, first = None, False
                     continue
                 if words is None and point and sys.stdin.isatty():
@@ -1323,8 +1360,6 @@ class Conductor:
                     if words.strip().lower() not in ("yes", "y"):
                         raise Stop(2, f"Not approved: the answer was not yes, so nothing was recorded. {ask}")
                     self.yes(point, words.strip())
-                    if self.answer is not None:
-                        self.sync_gate_label(add=False)
                     before, first = None, False
                     continue
                 raise Stop(2, ask)

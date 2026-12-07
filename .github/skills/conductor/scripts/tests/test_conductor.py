@@ -2830,6 +2830,45 @@ class ConductorTests(unittest.TestCase):
             state = json.loads((self.tmp / "gh.json").read_text())
             self.assertTrue(state["pulls"][0]["draft"])
 
+        with self.subTest("failed done sync retry refuses unverified local commit"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED)
+            self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "state": "open", "draft": True})
+            self.env["FAKE_GITLEAKS"] = "1"
+            first = self.conduct(target="#3")
+            self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+            self.assertIn("gitleaks", first.stderr)
+            self.env["FAKE_GITLEAKS"] = "0"
+            (self.repo / "unverified.py").write_text("# unverified\n")
+            self.git("add", "unverified.py")
+            self.git("commit", "-q", "-m", "unverified commit after failed done sync")
+            new_head = self.git("rev-parse", "HEAD")
+            second = self.conduct(target="#3")
+            self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
+            self.assertIn("stale head SHA", second.stderr)
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            self.assertEqual(len(self.lines("stale-head", path=log)), 1)
+            self.assertTrue((log.parent / "outbox.jsonl").read_text().strip())
+            state = json.loads((self.tmp / "gh.json").read_text())
+            self.assertTrue(state["pulls"][0]["draft"])
+            self.assertNotEqual(self.pushed(), new_head)
+
+        with self.subTest("failed done sync retry succeeds when head and remote unchanged"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED)
+            self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "state": "open", "draft": True})
+            self.env["FAKE_GITLEAKS"] = "1"
+            first = self.conduct(target="#3")
+            self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+            self.env["FAKE_GITLEAKS"] = "0"
+            second = self.conduct(target="#3")
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            state = json.loads((self.tmp / "gh.json").read_text())
+            self.assertFalse(state["pulls"][0]["draft"])
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            self.assertFalse((log.parent / "sync-context.json").exists())
+            self.assert_gh_clean(log)
+
         with self.subTest("normal build check fix check done with unpushed fix commit"):
             self.setUp()
             self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
@@ -2938,6 +2977,35 @@ class ConductorTests(unittest.TestCase):
             r2 = self.conduct("--answer", "B", target="#3")
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertEqual(json.loads((self.tmp / "gh.json").read_text())["issues"]["3"].get("labels"), [])
+
+        with self.subTest("resumed --answer yes that fails exit 1 leaves gate label untouched"):
+            self.setUp()
+            self.gh_fixture(constraints="- Gate: deploy", checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]],
+                            fail=["live"])
+            r1 = self.conduct("--gate-label", "needs-human", target="#3")
+            self.assertEqual(r1.returncode, 2, r1.stderr)
+            self.assertEqual(json.loads((self.tmp / "gh.json").read_text())["issues"]["3"].get("labels"),
+                             ["needs-human"])
+            before_writes = len(label_writes())
+            r2 = self.conduct("--gate-label", "needs-human", "--answer", "yes", target="#3")
+            self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+            self.assertEqual(len(label_writes()), before_writes)
+            self.assertEqual(json.loads((self.tmp / "gh.json").read_text())["issues"]["3"].get("labels"),
+                             ["needs-human"])
+
+        with self.subTest("resumed --answer B that fails exit 1 leaves gate label untouched"):
+            self.setUp()
+            self.gh_fixture(checks=[["BROKEN", "PROVED"]] * 3 + ALL_PROVED, fail=["done"])
+            r1 = self.conduct("--gate-label", "needs-human", target="#3")
+            self.assertEqual(r1.returncode, 2, r1.stderr)
+            self.assertEqual(json.loads((self.tmp / "gh.json").read_text())["issues"]["3"].get("labels"),
+                             ["needs-human"])
+            before_writes = len(label_writes())
+            r2 = self.conduct("--gate-label", "needs-human", "--answer", "B", target="#3")
+            self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+            self.assertEqual(len(label_writes()), before_writes)
+            self.assertEqual(json.loads((self.tmp / "gh.json").read_text())["issues"]["3"].get("labels"),
+                             ["needs-human"])
 
         with self.subTest("step failure exit 1 makes 0 label writes"):
             self.setUp()
