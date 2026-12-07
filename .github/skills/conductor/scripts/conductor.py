@@ -61,7 +61,9 @@ CODEX_MIN = (0, 169)
 # The sandbox, measured 2026-11-29 on claude 2.1.332, codex 0.172, copilot 1.0.117 and agy 1.5.20. Codex's
 # :workspace lets commands write anywhere in /tmp, so /tmp is read-only and each Codex step gets its own TMPDIR.
 # Codex enforces its domain list only with the network_proxy feature on; with no allow entry it blocks every host.
+SANDBOX_BOOLS = ("enabled", "allow_local_unix_sockets")
 SANDBOX_LISTS = ("allowed_hosts", "allow_write", "deny_read", "allow_unix_sockets")
+LOCAL_SOCKET_DENY = ("/run", "/var/run", "/tmp")
 TRANSPORTS = ("acp", "headless")
 # The ACP servers (measured 2026-12-01, copilot 2026-12-04): npm's @agentclientprotocol/claude-agent-acp 0.113 and
 # codex-acp 2.12, copilot 1.0.121's --acp, and agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
@@ -259,12 +261,13 @@ def load_config(explicit):
 
 def check_sandbox(box, where):
     """Stop on an unknown key or a bad type; paths must be absolute or start with ~/."""
-    for key in set(box) - set(SANDBOX_LISTS) - {"enabled", "repos"}:
-        raise Stop(1, f"{where}.{key} is not a sandbox key; use enabled, {', '.join(SANDBOX_LISTS)} or repos")
+    for key in set(box) - set(SANDBOX_LISTS) - set(SANDBOX_BOOLS) - {"repos"}:
+        raise Stop(1, f"{where}.{key} is not a sandbox key; use {', '.join(SANDBOX_BOOLS + SANDBOX_LISTS)} or repos")
     if not isinstance(box.get("repos", {}), dict):
         raise Stop(1, f"{where}.repos must be an object")
-    if not isinstance(box.get("enabled", True), bool):
-        raise Stop(1, f"{where}.enabled must be true or false")
+    for key in SANDBOX_BOOLS:
+        if key in box and not isinstance(box[key], bool):
+            raise Stop(1, f"{where}.{key} must be true or false")
     for key in SANDBOX_LISTS:
         items = box.get(key, [])
         if not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items):
@@ -286,6 +289,8 @@ def sandbox_policy(config, repo, git_dirs, common_git_dir=None):
         raise Stop(1, f"sandbox allow_write {locked[0]} reaches a folder conductor always denies")
     once = lambda items: list(dict.fromkeys(items))  # a repeated key would make Codex refuse its profile
     return {"enabled": next((e["enabled"] for e in reversed(entries) if "enabled" in e)),
+            "allow_local_unix_sockets": next((e["allow_local_unix_sockets"] for e in reversed(entries)
+                                              if "allow_local_unix_sockets" in e), False),
             "hosts": once(lists["allowed_hosts"]),
             "write": once(git_dirs + lists["allow_write"]), "deny": once(LOCKED + lists["deny_read"]),
             "sockets": once(lists["allow_unix_sockets"]), "git_dirs": git_dirs}
@@ -327,20 +332,30 @@ def codex_profile(box):
     fs, net = {d: "deny" for d in LOCKED}, {"enabled": True}
     fs.update({d: "write" for d in (box["write"] if box["enabled"] else box["git_dirs"])})
     if box["enabled"]:
+        local_sockets = bool(box.get("allow_local_unix_sockets"))
         fs.update({d: "deny" for d in box["deny"][len(LOCKED):]})
-        fs[":slash_tmp"] = "read"
+        if local_sockets:
+            # Codex's bwrap fails on a deny mount over a symlink (/var/run -> ../run on Linux); denying /run covers it.
+            for path in ("/run", "/var/run"):
+                if not os.path.islink(path):
+                    fs[path] = "deny"
+        fs[":slash_tmp"] = "deny" if local_sockets else "read"
         net = {"enabled": True, "allow_local_binding": True, "domains": {h: "allow" for h in box["hosts"]},
-               "unix_sockets": {s: "allow" for s in box["sockets"]}}
+               "unix_sockets": {s: "allow" for s in box["sockets"]},
+               **({"dangerously_allow_all_unix_sockets": True} if local_sockets else {})}
     return {"extends": ":workspace", "network": net, "filesystem": fs}
 
 
 def claude_sandbox(box):
     """Claude Code's sandbox settings, and its Read deny rules: the Read tool runs outside the OS sandbox."""
+    local_sockets = bool(box.get("allow_local_unix_sockets"))
+    deny = list(dict.fromkeys(box["deny"] + (list(LOCAL_SOCKET_DENY) if local_sockets else [])))
+    net = {"allowedDomains": box["hosts"], "strictAllowlist": True, "allowLocalBinding": True,
+           "allowUnixSockets": box["sockets"], **({"allowAllUnixSockets": True} if local_sockets else {})}
     return ({"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
-             "autoAllowBashIfSandboxed": True, "filesystem": {"allowWrite": box["write"], "denyRead": box["deny"]},
-             "network": {"allowedDomains": box["hosts"], "strictAllowlist": True, "allowLocalBinding": True,
-                         "allowUnixSockets": box["sockets"]}},
-            [f"Read({'//' + d[1:] if d.startswith('/') else d}/**)" for d in box["deny"]])
+             "autoAllowBashIfSandboxed": True, "filesystem": {"allowWrite": box["write"], "denyRead": deny},
+             "network": net},
+            [f"Read({'//' + d[1:] if d.startswith('/') else d}/**)" for d in deny])
 
 
 def acp_launch(cli, seat, box):
@@ -557,8 +572,7 @@ class Conductor:
         if box["enabled"] and cli == "claude":
             prompt += CLAUDE_STAGE
         if box["enabled"] and cli == "codex":
-            env["TMPDIR"] = str(self.logs / f"{self.count}-tmp")
-            os.mkdir(env["TMPDIR"])
+            env["TMPDIR"] = codex_tmpdir(self.run, self.logs / f"{self.count}-tmp")
             box = dict(box, write=box["write"] + [env["TMPDIR"]])
         if box["enabled"] and cli == "copilot":
             if box["hosts"] and sys.platform.startswith("linux") and not shutil.which("slirp4netns"):
@@ -971,9 +985,10 @@ class Conductor:
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
         if stop.code == 0:
-            # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone.
-            prefix = f"conductor-{self.run.name}-"
-            prune_logs(lambda d: d.name.startswith(prefix) and "-" not in d.name[len(prefix):])
+            # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone;
+            # SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's log prefix.
+            prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
+            prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
         elif any(self.logs.iterdir()):
             stop.reason += f"\nStep logs: {self.logs}"
         else:
@@ -1071,14 +1086,32 @@ def take_lock(path, slug, repo):
         raise
 
 
+def tmp_tag(run):
+    """Short stable hash of this run's folder so per-step Codex TMPDIRs stay <= 40 chars under /tmp."""
+    return hashlib.sha256(str(run).encode("utf-8")).hexdigest()[:8]
+
+
+def codex_tmpdir(run, fallback):
+    """Private writable TMPDIR for one sandboxed Codex step: under /tmp (<= 40 chars) when /tmp is writable."""
+    try:
+        return tempfile.mkdtemp(prefix=f"conductor-_{tmp_tag(run)}-", dir="/tmp")
+    except OSError:
+        os.mkdir(fallback)
+        return str(fallback)
+
+
 def prune_logs(old):
-    """Delete the conductor-* folders in the temp dir that old() picks; one owned by another user stays."""
-    for d in Path(tempfile.gettempdir()).glob("conductor-*"):
-        try:
-            if d.is_dir() and not d.is_symlink() and old(d):
-                shutil.rmtree(d)
-        except OSError:
-            pass
+    """Delete the conductor-* folders in the temp dir and /tmp that old() picks; one owned by another user stays."""
+    roots = [Path(tempfile.gettempdir())]
+    if Path("/tmp").is_dir() and Path("/tmp").resolve() != roots[0].resolve():
+        roots.append(Path("/tmp"))
+    for root in roots:
+        for d in root.glob("conductor-*"):
+            try:
+                if d.is_dir() and not d.is_symlink() and old(d):
+                    shutil.rmtree(d)
+            except OSError:
+                pass
 
 
 def tail(text, lines=20):

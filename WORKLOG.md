@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-07 · #27 sandbox-chromium-sockets · conductor allows local Unix sockets in Codex and Claude sandboxes and uses a short Codex TMPDIR · gemini-4-neon
+- Added a boolean `sandbox.allow_local_unix_sockets` setting, defaulting to `false`, globally and under `sandbox.repos.<name>`, including linked worktree common-root resolution. When enabled with sandboxing on, Codex sets `dangerously_allow_all_unix_sockets` and Claude Code sets `allowAllUnixSockets`, while denying `/run`, `/var/run` and `/tmp` outside the step's private `TMPDIR` so headless Chromium checks such as `verify-hq` pass without disabling the sandbox. Where `/var/run` symlinks to `/run`, Codex denies `/run` alone because bubblewrap refuses symlink mounts. Sandboxed Codex steps now create a 33-character private `TMPDIR` under `/tmp` with the `conductor-_<tag>-` prefix when `/tmp` is writable, cleaned up on exit 0 and during 7-day pruning, and `SKILL.md` documents the option.
+- Commits: ccd50c9, c92dbf3
+- jflow: 5 sessions · 1 fix rounds · 7 rows · 1 accepted · check 2 defects · net code +33 · tests +158 · docs +9
+
 ## 2026-12-06 · #30 strip-agy-acp-env · conductor strips inherited Antigravity and SSH env vars for agy · gemini-4-neon
 - On every `agy` launch, over ACP or headless, fresh or resumed, with the sandbox on or off, conductor strips `SSH_CONNECTION`, `GEMINI_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, `AGY_ACP_FORCE_FILE_STORAGE`, and `SECURE_KEY_CONTAINER_BACKEND` from the child environment while leaving its own environment, `git`, `jflow.py`, and all other CLIs untouched. Documented the five variables in `SKILL.md`, added regression tests, and cleared outer conductor ACP variables in `ConductorTests.setUp` and `fake_acp.py`.
 - Commits: bfb5f92, e2b9688
