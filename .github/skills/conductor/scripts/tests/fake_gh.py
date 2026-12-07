@@ -26,6 +26,10 @@ if args[:2] == ["auth", "status"]:
     sys.exit(0)
 s = json.load(open(state_path))
 if args[:2] == ["pr", "ready"]:
+    if s.get("fail_pr_ready"):
+        s["fail_pr_ready"] = False
+        json.dump(s, open(state_path, "w"))
+        sys.exit(print("gh: transient pr ready error", file=sys.stderr) or 1)
     next(p for p in s["pulls"] if p["number"] == int(args[2]))["draft"] = False
     json.dump(s, open(state_path, "w"))
     sys.exit(0)

@@ -783,13 +783,15 @@ class Conductor:
                              capture_output=True, text=True)
         return res.returncode == 0
 
-    def check_head_freshness(self, step, phase, pr_info, local_head, expected_remote=None, expected_local=None):
+    def check_head_freshness(self, step, phase, pr_info, local_head, expected_remote=None,
+                             expected_local=None, allow_pushed_local=False):
         remote_sha = pr_info["head_sha"]
         pr_num = pr_info["number"]
         reason = None
         if expected_local is not None and local_head != expected_local:
             reason = f"local HEAD changed during {step} ({expected_local[:12]} -> {local_head[:12]})"
-        elif expected_remote is not None and remote_sha != expected_remote:
+        elif expected_remote is not None and remote_sha != expected_remote and not (
+                allow_pushed_local and expected_local is not None and remote_sha == expected_local):
             reason = f"remote PR #{pr_num} head moved externally ({expected_remote[:12]} -> {(remote_sha or '<missing>')[:12]})"
         elif not self.is_ancestor(remote_sha, local_head):
             reason = f"remote PR #{pr_num} head {remote_sha or '<missing>'} is not an ancestor of local HEAD {local_head}"
@@ -801,12 +803,13 @@ class Conductor:
             left = f"; queued writes remain in {self.outbox}" if self.queued() else ""
             raise Stop(1, f"stale head SHA on PR #{pr_num}: {reason}{left}")
 
-    def save_sync_context(self, step, pr_before, local_head):
+    def save_sync_context(self, step, pr_before, local_head, sync_started=False):
         if pr_before is None:
             return
         self.run.mkdir(parents=True, exist_ok=True)
         payload = {"v": 1, "step": step, "pr": pr_before["number"],
-                   "remote_sha": pr_before["head_sha"], "local_head": local_head}
+                   "remote_sha": pr_before["head_sha"], "local_head": local_head,
+                   "sync_started": sync_started}
         tmp = self.sync_context_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
         os.replace(tmp, self.sync_context_path)
@@ -823,7 +826,7 @@ class Conductor:
     def clear_sync_context(self):
         self.sync_context_path.unlink(missing_ok=True)
 
-    def guard_before_sync(self, step, pr_before=None, head_before=None, retry=False):
+    def guard_before_sync(self, step, pr_before=None, head_before=None, retry=False, allow_pushed_local=False):
         pr_now = self.guard_pr(pr_num=pr_before["number"] if pr_before else None)
         if pr_now is None:
             return
@@ -843,7 +846,8 @@ class Conductor:
                 expected_local = receipt_shas[-1] if receipt_shas else None
             expected_remote = pr_before["head_sha"] if pr_before is not None else None
             self.check_head_freshness(step, "before-sync", pr_now, head_now,
-                                      expected_remote=expected_remote, expected_local=expected_local)
+                                      expected_remote=expected_remote, expected_local=expected_local,
+                                      allow_pushed_local=allow_pushed_local and (has_ready or step == "done"))
 
     def resolve_actor(self):
         if self.actor is not None:
@@ -926,7 +930,11 @@ class Conductor:
         ctx_pr = ({"number": ctx["pr"], "head_sha": ctx.get("remote_sha") or ""}
                   if ctx and isinstance(ctx.get("pr"), int) else None)
         ctx_local = ctx.get("local_head") if ctx and isinstance(ctx.get("local_head"), str) else None
-        self.guard_before_sync(ctx_step, pr_before=ctx_pr, head_before=ctx_local, retry=True)
+        ctx_started = bool(ctx.get("sync_started")) if ctx else False
+        self.guard_before_sync(ctx_step, pr_before=ctx_pr, head_before=ctx_local, retry=True,
+                               allow_pushed_local=ctx_started)
+        if ctx_pr is not None and ctx_local is not None and not ctx_started:
+            self.save_sync_context(ctx_step, ctx_pr, ctx_local, sync_started=True)
         print(f"Syncing the {len(self.queued())} queued writes a failed sync left.", flush=True)
         self.jflow_live("sync")
         self.clear_sync_context()
@@ -1003,11 +1011,12 @@ class Conductor:
               flush=True)
         if self.gh and code == 0:
             sync_local = head_before if n["step"] == "check" else self.git(self.repo, "rev-parse", "HEAD")
-            self.save_sync_context(n["step"], pr_before, sync_local)
+            self.save_sync_context(n["step"], pr_before, sync_local, sync_started=False)
         if code == 0:
             self.usage(n, seat, active, tokens, policy)
         if self.gh and code == 0:
             self.guard_before_sync(n["step"], pr_before, head_before)
+            self.save_sync_context(n["step"], pr_before, sync_local, sync_started=True)
             self.jflow_live("sync")
             self.clear_sync_context()
         elif self.gh and self.queued():

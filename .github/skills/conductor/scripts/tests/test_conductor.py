@@ -2869,6 +2869,46 @@ class ConductorTests(unittest.TestCase):
             self.assertFalse((log.parent / "sync-context.json").exists())
             self.assert_gh_clean(log)
 
+        with self.subTest("retry succeeds after done pushed HEAD and pr ready failed transiently"):
+            self.setUp()
+            self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+            state = json.loads((self.tmp / "gh.json").read_text())
+            state["fail_pr_ready"] = True
+            (self.tmp / "gh.json").write_text(json.dumps(state))
+            first = self.conduct(target="#3")
+            self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+            self.assertIn("transient pr ready error", first.stderr)
+            verified_head = self.git("rev-parse", "HEAD")
+            self.assertEqual(self.pushed(), verified_head)
+            self.assertTrue(json.loads((self.tmp / "gh.json").read_text())["pulls"][0]["draft"])
+            second = self.conduct(target="#3")
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertFalse(json.loads((self.tmp / "gh.json").read_text())["pulls"][0]["draft"])
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            self.assertEqual(self.lines("stale-head", path=log), [])
+            self.assertFalse((log.parent / "sync-context.json").exists())
+            self.assert_gh_clean(log)
+
+        with self.subTest("retry after done pushed HEAD still refuses new unverified local commit"):
+            self.setUp()
+            self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+            state = json.loads((self.tmp / "gh.json").read_text())
+            state["fail_pr_ready"] = True
+            (self.tmp / "gh.json").write_text(json.dumps(state))
+            first = self.conduct(target="#3")
+            self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+            (self.repo / "unverified2.py").write_text("# unverified after push\n")
+            self.git("add", "unverified2.py")
+            self.git("commit", "-q", "-m", "unverified commit after push")
+            new_head = self.git("rev-parse", "HEAD")
+            second = self.conduct(target="#3")
+            self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
+            self.assertIn("stale head SHA", second.stderr)
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            self.assertEqual(len(self.lines("stale-head", path=log)), 1)
+            self.assertTrue(json.loads((self.tmp / "gh.json").read_text())["pulls"][0]["draft"])
+            self.assertNotEqual(self.pushed(), new_head)
+
         with self.subTest("normal build check fix check done with unpushed fix commit"):
             self.setUp()
             self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
