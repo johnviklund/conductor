@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-07 · #28 conductor-preflight · conductor adds a read-only --check preflight check · gemini-4-neon
+- Added `conductor.py --check [slug|#N|issue URL]` to verify conductor config, resolved sandbox and Jev settings, `jflow` mode and seats (including fallbacks and `other_vendor`), working tree cleanliness with `--no-optional-locks`, `gitleaks`, `gh` auth in GitHub mode, `codex` 0.169+, Linux `slirp4netns` for sandboxed Copilot hosts, and deduplicated ACP handshakes or headless binaries without sending `session/prompt` or mutating git or GitHub. Isolated Codex `TMPDIR`, Codex wrappers, `COPILOT_HOME`, and stderr logs in one deleted temp folder, documented `--check` in `SKILL.md`, and added unit tests.
+- Commits: 133019c, 1a5c0da
+- jflow: 4 sessions · 1 fix rounds · 8 rows · 0 accepted · check 3 defects · net code +323 · tests +391 · docs +50
+
 ## 2026-12-07 · #27 sandbox-chromium-sockets · conductor allows local Unix sockets in Codex and Claude sandboxes and uses a short Codex TMPDIR · gemini-4-neon
 - Added a boolean `sandbox.allow_local_unix_sockets` setting, defaulting to `false`, globally and under `sandbox.repos.<name>`, including linked worktree common-root resolution. When enabled with sandboxing on, Codex sets `dangerously_allow_all_unix_sockets` and Claude Code sets `allowAllUnixSockets`, while denying `/run`, `/var/run` and `/tmp` outside the step's private `TMPDIR` so headless Chromium checks such as `verify-hq` pass without disabling the sandbox. Where `/var/run` symlinks to `/run`, Codex denies `/run` alone because bubblewrap refuses symlink mounts. Sandboxed Codex steps now create a 33-character private `TMPDIR` under `/tmp` with the `conductor-_<tag>-` prefix when `/tmp` is writable, cleaned up on exit 0 and during 7-day pruning, and `SKILL.md` documents the option.
 - Commits: ccd50c9, c92dbf3

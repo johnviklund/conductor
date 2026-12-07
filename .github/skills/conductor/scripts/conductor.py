@@ -3,6 +3,7 @@
 
   conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT] [--events json]
                [--lane LANE] [--selection-policy incumbent|challenger|fallback|manual]
+  conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error, and
 130 or 143 after SIGINT or SIGTERM. claude, codex, copilot and agy steps run over ACP, the Agent Client Protocol,
@@ -68,6 +69,7 @@ TRANSPORTS = ("acp", "headless")
 # The ACP servers (measured 2026-12-01, copilot 2026-12-04): npm's @agentclientprotocol/claude-agent-acp 0.113 and
 # codex-acp 2.12, copilot 1.0.121's --acp, and agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
 ACP_BIN = {"claude": "claude-agent-acp", "codex": "codex-acp", "copilot": "copilot", "antigravity": "agy"}
+HEADLESS_BIN = {"claude": "claude", "codex": "codex", "copilot": "copilot", "antigravity": "agy"}
 # Inherited from a T3 Code or SSH Antigravity session, these divert child agy launches away from the user's
 # keyring login and cause ACP error: Authentication required. Strip them only for agy child processes.
 AGY_STRIP_ENV = ("SSH_CONNECTION", "GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR",
@@ -301,11 +303,11 @@ def toml_string(text):
     return '"' + "".join(f"\\u{ord(c):04x}" if c in '"\\' or ord(c) < 32 or ord(c) == 127 else c for c in text) + '"'
 
 
-def github_mode(target, repo):
-    """jflow's rule: #N and issue URLs always; a plain slug when $JFLOW_CONFIG's mode, else git config, says github."""
-    if ISSUE.fullmatch(target):
+def github_mode(target, repo, jflow_config=None):
+    """jflow's rule: #N and issue URLs always; a plain slug or None when $JFLOW_CONFIG's mode, else git config, says github."""
+    if target and ISSUE.fullmatch(target):
         return True
-    mode, path = None, os.environ.get("JFLOW_CONFIG")
+    mode, path = None, jflow_config if jflow_config is not None else os.environ.get("JFLOW_CONFIG")
     if path:
         try:
             mode = json.loads(Path(path).read_text(encoding="utf-8")).get("mode")
@@ -415,10 +417,11 @@ def argv(cli, prompt, seat, session_id, resume, box, usage_file=None):
     return ["codex", "exec", "resume", *opts, session_id, prompt] if resume else ["codex", "exec", *opts, prompt]
 
 
-def copilot_home(run, box):
+def copilot_home(run, box, home=None):
     """A run-scoped COPILOT_HOME, outside every folder a step may write, holding only the sandbox policy. Its
     session state stays for the run's later resumes; the user's ~/.copilot is never read or changed."""
-    home = Path.home() / ".cache" / "conductor" / "copilot" / hashlib.sha256(str(run).encode()).hexdigest()[:16]
+    home = (Path(home) if home is not None else
+            Path.home() / ".cache" / "conductor" / "copilot" / hashlib.sha256(str(run).encode()).hexdigest()[:16])
     home.mkdir(parents=True, exist_ok=True)
     net = {"allowOutbound": bool(box["hosts"]), "allowLocalNetwork": True, **({"allowedHosts": box["hosts"]}
                                                                               if box["hosts"] else {})}
@@ -429,15 +432,28 @@ def copilot_home(run, box):
     return home
 
 
+def codex_version(path=None):
+    """Return (major_minor_tuple, version_str) for codex on PATH, (None, None) if missing, or (None, 'of unknown version')."""
+    exe = shutil.which("codex", path=path)
+    if not exe:
+        return None, None
+    try:
+        res = subprocess.run([exe, "--version"], capture_output=True, text=True)
+    except OSError:
+        return None, "of unknown version"
+    found = re.search(r"(\d+)\.(\d+)\.\d+", res.stdout + "\n" + res.stderr)
+    if res.returncode or not found:
+        return None, "of unknown version"
+    return tuple(map(int, found.groups())), found.group(0)
+
+
 def check_codex():
     """Stop before an old Codex runs a step without the key-folder deny rules; a missing one falls back."""
-    try:
-        out = subprocess.run(["codex", "--version"], capture_output=True, text=True).stdout
-    except FileNotFoundError:
+    ver, text = codex_version()
+    if ver is None and text is None:
         return
-    found = re.search(r"(\d+)\.(\d+)\.\d+", out)
-    if not found or tuple(map(int, found.groups())) < CODEX_MIN:
-        raise Stop(1, f"codex {found.group(0) if found else 'of unknown version'} is too old: conductor needs "
+    if ver is None or ver < CODEX_MIN:
+        raise Stop(1, f"codex {text or 'of unknown version'} is too old: conductor needs "
                       f"codex 0.169 or newer to keep ~/.ssh and ~/.config/gh out of reach. Update codex.")
 
 
@@ -763,30 +779,12 @@ class Conductor:
     def acp_choose(self, client, n, cli, seat, session_id, result, f):
         """Set the seat's model and effort through the session's config options, or the older session/set_model.
         A refusal reads as a rejected model, so the seat falls back; agy offering no model choice is one too."""
-        def by_category(reply):
-            return {o.get("category"): o for o in reply.get("configOptions") or [] if isinstance(o, dict)}
-
-        model = COPILOT_DOTTED.sub(r"\1.\2", seat["model"]) if cli == "copilot" else seat["model"]
-        options = by_category(result)
-        models = result.get("models") if isinstance(result.get("models"), dict) else None
         try:
-            if "model" not in options and models and models.get("currentModelId") != model:
-                options = by_category(client.request("session/set_model",
-                                                     {"sessionId": session_id, "modelId": model})) or options
-            for category, want in (("model", model), ("thought_level", seat["effort"])):
-                # A model change can reset the effort and rename options, so each set reads the options it returns.
-                found = options.get(category)
-                if found and found.get("currentValue") != want:
-                    reply = client.request("session/set_config_option",
-                                           {"sessionId": session_id, "configId": found.get("id"), "value": want})
-                    options = by_category(reply) or options
+            has_effort = acp_select_options(client, cli, seat, session_id, result)
         except AcpError as e:
             f.write(f"invalid model selection over ACP: {seat['model']} at {seat['effort']}: {e}\n")
             raise
-        if cli == "antigravity" and "model" not in options and not models:
-            f.write(f"invalid model selection over ACP: agy offers no model choice for {seat['model']}\n")
-            raise AcpError("agy offers no model choice")
-        if cli in ("antigravity", "copilot") and "thought_level" not in options:
+        if cli in ("antigravity", "copilot") and not has_effort:
             self.log("no-effort", model=seat["model"], **{"for": n["step"]})
             name = "agy" if cli == "antigravity" else seat["model"]
             print(f"{name} offers no reasoning effort over ACP; {n['step']} runs at its default.", flush=True)
@@ -1169,15 +1167,314 @@ def copilot_tokens(path):
                     if isinstance(models, dict) else [], ["cached_input", "cache_write_input"])
 
 
+def acp_select_options(client, cli, seat, session_id, result):
+    """Set the seat's model and effort through the session's config options, or the older session/set_model.
+    Return whether thought_level was offered in the final options."""
+    def by_category(reply):
+        return {o.get("category"): o for o in reply.get("configOptions") or [] if isinstance(o, dict)}
+
+    model = COPILOT_DOTTED.sub(r"\1.\2", seat["model"]) if cli == "copilot" else seat["model"]
+    options = by_category(result)
+    models = result.get("models") if isinstance(result.get("models"), dict) else None
+    if "model" not in options and models and models.get("currentModelId") != model:
+        options = by_category(client.request("session/set_model",
+                                             {"sessionId": session_id, "modelId": model})) or options
+    for category, want in (("model", model), ("thought_level", seat["effort"])):
+        # A model change can reset the effort and rename options, so each set reads the options it returns.
+        found = options.get(category)
+        if found and found.get("currentValue") != want:
+            reply = client.request("session/set_config_option",
+                                   {"sessionId": session_id, "configId": found.get("id"), "value": want})
+            options = by_category(reply) or options
+    if cli == "antigravity" and "model" not in options and not models:
+        raise AcpError("agy offers no model choice")
+    return "thought_level" in options
+
+
+def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root):
+    """Run a read-only ACP handshake for one seat (initialize, session/new, Codex mode check, model and
+    thought_level selection) and close without session/prompt. Return (ok, detail, has_effort)."""
+    env = dict(base_env)
+    if gh:
+        env["JFLOW_GH_LOCAL"] = "1"
+    if cli == "antigravity":
+        for key in AGY_STRIP_ENV:
+            env.pop(key, None)
+    probe_box = box
+    if cli == "codex":
+        codex = shutil.which("codex", path=env.get("PATH"))
+        if not codex:
+            return False, "codex is not found on PATH", False
+        ctmp = tmp_root / f"probe-{idx}-tmp"
+        ctmp.mkdir()
+        env["TMPDIR"] = str(ctmp)
+        if box["enabled"]:
+            probe_box = dict(box, write=box["write"] + [env["TMPDIR"]])
+    elif cli == "copilot":
+        chome = tmp_root / f"probe-{idx}-copilot"
+        if box["enabled"]:
+            copilot_home(None, box, home=chome)
+        else:
+            chome.mkdir(parents=True, exist_ok=True)
+        env["COPILOT_HOME"] = str(chome)
+    args, meta, extra = acp_launch(cli, seat, probe_box)
+    env.update(extra)
+    if cli == "codex":
+        env["CODEX_PATH"] = codex_wrapper(tmp_root / f"probe-{idx}.codex.sh", codex, probe_box)
+    errors = tmp_root / f"probe-{idx}.stderr.log"
+
+    def handle(method, params):
+        if method == "session/request_permission":
+            return {"outcome": {"outcome": "cancelled"}}
+        return None
+
+    with open(errors, "wb") as err:
+        try:
+            client = Acp(args, repo, env, err, handle)
+        except FileNotFoundError:
+            return False, f"{ACP_BIN[cli]} is not found on PATH", False
+        except OSError as e:
+            return False, f"cannot run {ACP_BIN[cli]}: {e.strerror or e}", False
+        try:
+            client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
+                "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
+            params = {"cwd": str(repo), "mcpServers": [], **({"_meta": meta} if meta else {})}
+            result = client.request("session/new", params)
+            session_id = result.get("sessionId")
+            if not session_id:
+                raise AcpError("session/new returned no sessionId")
+            mode = next((o.get("currentValue") for o in result.get("configOptions") or []
+                         if isinstance(o, dict) and o.get("category") == "mode"), None)
+            if cli == "codex" and mode != CODEX_MODE:
+                raise AcpError(f"codex-acp runs in mode {mode}, not {CODEX_MODE}, so the step would run outside "
+                               "conductor's sandbox")
+            has_effort = acp_select_options(client, cli, seat, session_id, result)
+            return True, "ok", has_effort
+        except AcpError as e:
+            detail = str(e)
+        finally:
+            client.close()
+    stderr_text = errors.read_text(encoding="utf-8", errors="replace").strip()
+    if stderr_text:
+        detail = f"{detail} ({stderr_text.splitlines()[-1]})"
+    return False, detail, False
+
+
+def preflight(a):
+    """Read-only preflight check: config, jflow mode and seats, git tree, tools, and ACP handshakes or binaries."""
+    if a.slug and not ISSUE.fullmatch(a.slug) and not SLUG.match(a.slug):
+        raise Stop(1, f"bad slug: {a.slug}")
+    try:
+        repo = Path(Conductor.git(a.repo, "rev-parse", "--show-toplevel"))
+    except subprocess.CalledProcessError:
+        raise Stop(1, f"{a.repo} is not a git repository")
+    git_dir, common = Conductor.git(repo, "rev-parse", "--path-format=absolute", "--git-dir",
+                                    "--git-common-dir").splitlines()
+    env = dict(os.environ)
+    if env.get("JFLOW_CONFIG"):
+        # Anchor relative $JFLOW_CONFIG to the caller's cwd before reading or launching children in the repo.
+        env["JFLOW_CONFIG"] = os.path.join(os.getcwd(), env["JFLOW_CONFIG"])
+    jflow = find_jflow(a.jflow)
+    config = load_config(a.config)
+    box = sandbox_policy(config, repo, sorted({git_dir, common}), common if common != git_dir else None)
+    gh = github_mode(a.slug, repo, env.get("JFLOW_CONFIG"))
+
+    def jflow_seat(step, *extra):
+        res = subprocess.run([sys.executable, str(jflow), "seat", step, "--repo", str(repo), *extra],
+                             capture_output=True, text=True, env=env)
+        if res.returncode:
+            raise Stop(1, f"jflow.py seat {step} failed: {res.stderr.strip() or res.stdout.strip()}")
+        return json.loads(res.stdout)
+
+    build_seat = jflow_seat("build")
+    check_seat = jflow_seat("check")
+    done_seat = jflow_seat("done")
+    raw_check = jflow_seat("check", "--builder-vendor", "__none__")
+    swapped_check = jflow_seat("check", "--builder-vendor", raw_check["vendor"])
+    different_vendors = swapped_check["vendor"] != raw_check["vendor"]
+    other_active = different_vendors and raw_check["vendor"] == build_seat["vendor"]
+
+    def walk_seat(label, root, primary):
+        items, cur, depth = [], root, 0
+        while cur is not None:
+            name = label if depth == 0 else (f"{label} fallback" if depth == 1 else f"{label} fallback {depth}")
+            items.append({"label": name, "primary": primary and depth == 0,
+                          "model": cur["model"], "vendor": cur["vendor"], "effort": cur["effort"],
+                          "cli": config["clis"].get(cur["vendor"])})
+            cur, depth = cur["fallback"], depth + 1
+        return items
+
+    entries = (walk_seat("build", build_seat, True)
+               + walk_seat("check", check_seat, True)
+               + walk_seat("done", done_seat, True))
+    if different_vendors and not other_active:
+        entries += walk_seat("other_vendor", swapped_check, False)
+
+    probes = {}
+    for e in entries:
+        if e["cli"] is None:
+            continue
+        key = (e["cli"], e["model"], e["effort"])
+        if key not in probes:
+            probes[key] = {"cli": e["cli"], "model": e["model"], "effort": e["effort"],
+                           "labels": [], "primary": False}
+        probes[key]["labels"].append(e["label"])
+        probes[key]["primary"] = probes[key]["primary"] or e["primary"]
+
+    fmt = lambda items: ", ".join(items) if items else "(none)"
+    jev = config["jev"]
+    print(f"Conductor preflight: {repo}")
+    print("\nConfig:")
+    print(f"  transport: {config['transport']}")
+    print(f"  sandbox.enabled: {str(box['enabled']).lower()}")
+    print(f"  sandbox.allow_local_unix_sockets: {str(box['allow_local_unix_sockets']).lower()}")
+    print(f"  sandbox.allowed_hosts: {fmt(box['hosts'])}")
+    print(f"  sandbox.allow_write: {fmt(box['write'])}")
+    print(f"  sandbox.deny_read: {fmt(box['deny'])}")
+    print(f"  sandbox.allow_unix_sockets: {fmt(box['sockets'])}")
+    print(f"  jev: {'enabled' if jev['enabled'] else 'disabled'} (model {jev['model']}, act_above {jev['act_above']})")
+    print("\njflow:")
+    print(f"  mode: {'github' if gh else 'file'}")
+    print(f"  different_vendors: {str(different_vendors).lower()}")
+    print("  seats:")
+    for e in entries:
+        role = ("primary, other_vendor" if e["label"] == "check" and other_active else
+                "primary" if e["primary"] else
+                "inactive" if e["label"] == "other_vendor" else "fallback")
+        print(f"    {e['label']} ({role}): {e['model']} ({e['vendor']}, {e['effort']}) -> {e['cli'] or '<unmapped>'}")
+    print("\nChecks:")
+
+    warnings, blockers = [], []
+
+    def record(level, text):
+        print(f"  {level:<4}  {text}")
+        if level == "WARN":
+            warnings.append(text)
+        elif level == "FAIL":
+            blockers.append(text)
+
+    if not box["enabled"]:
+        record("WARN", "sandbox: sandbox.enabled is false for this repo; steps run with auto-approved permissions without a sandbox")
+    if jev["enabled"] and not env.get("TYPESAFE_API_KEY", "").strip():
+        record("WARN", "jev: jev.enabled is true but TYPESAFE_API_KEY is unset")
+    for e in entries:
+        if e["cli"] is None:
+            record("FAIL" if e["primary"] else "WARN",
+                   f"seat {e['label']}: vendor {e['vendor']} has no mapped CLI in conductor config")
+
+    dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), "status", "--porcelain",
+                            "--untracked-files=all"], check=True, capture_output=True, text=True).stdout.splitlines()
+    if dirty:
+        shown = ", ".join(l[3:] for l in dirty[:5]) + (", ..." if len(dirty) > 5 else "")
+        record("WARN", f"working tree: dirty ({len(dirty)} path{'s' if len(dirty) != 1 else ''}: {shown})")
+    else:
+        record("OK", "working tree: clean")
+
+    gitleaks = shutil.which("gitleaks", path=env.get("PATH"))
+    if gitleaks:
+        record("OK", f"gitleaks: {gitleaks}")
+    else:
+        record("FAIL", "gitleaks: not found on PATH")
+
+    if gh:
+        gh_bin = shutil.which("gh", path=env.get("PATH"))
+        if not gh_bin:
+            record("FAIL", "gh auth: gh is not found on PATH")
+        else:
+            try:
+                res = subprocess.run([gh_bin, "auth", "status"], capture_output=True, text=True, env=env)
+            except OSError as e:
+                record("FAIL", f"gh auth: cannot run gh ({e.strerror or e})")
+            else:
+                if res.returncode == 0:
+                    record("OK", "gh auth: logged in")
+                else:
+                    detail = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}").splitlines()[0]
+                    record("FAIL", f"gh auth: not logged in ({detail})")
+
+    codex_probes = [p for p in probes.values() if p["cli"] == "codex"]
+    codex_ok, codex_err = True, None
+    if codex_probes:
+        codex_primary = any(p["primary"] for p in codex_probes)
+        ver, ver_str = codex_version(env.get("PATH"))
+        if ver is None and ver_str is None:
+            codex_ok, codex_err = False, "codex is not found on PATH"
+            record("FAIL" if codex_primary else "WARN", f"codex: {codex_err}")
+        elif ver is None or ver < CODEX_MIN:
+            codex_ok = False
+            codex_err = f"codex {ver_str} is too old (needs 0.169 or newer)"
+            record("FAIL" if codex_primary else "WARN", f"codex: {codex_err}")
+        else:
+            record("OK", f"codex: {ver_str}")
+
+    copilot_probes = [p for p in probes.values() if p["cli"] == "copilot"]
+    slirp_ok, slirp_err = True, None
+    if copilot_probes and box["enabled"] and box["hosts"] and sys.platform.startswith("linux"):
+        copilot_primary = any(p["primary"] for p in copilot_probes)
+        slirp = shutil.which("slirp4netns", path=env.get("PATH"))
+        if slirp:
+            record("OK", f"slirp4netns: {slirp}")
+        else:
+            slirp_ok = False
+            slirp_err = f"slirp4netns is not found on PATH (needed for copilot sandbox allowed_hosts: {', '.join(box['hosts'])})"
+            record("FAIL" if copilot_primary else "WARN", f"slirp4netns: {slirp_err}")
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="conductor-check-"))
+    try:
+        for idx, probe in enumerate(probes.values(), 1):
+            cli, model, effort = probe["cli"], probe["model"], probe["effort"]
+            tag = f"probe {cli} / {model} / {effort} [{', '.join(probe['labels'])}]"
+            fail_level = "FAIL" if probe["primary"] else "WARN"
+            if config["transport"] == "headless":
+                bin_name = HEADLESS_BIN[cli]
+                found = shutil.which(bin_name, path=env.get("PATH"))
+                if not found:
+                    record(fail_level, f"{tag}: {bin_name} is not found on PATH")
+                elif cli == "codex" and not codex_ok:
+                    record(fail_level, f"{tag}: {codex_err}")
+                elif cli == "copilot" and not slirp_ok:
+                    record(fail_level, f"{tag}: {slirp_err}")
+                else:
+                    record("OK", f"{tag}: headless binary {found}")
+            else:
+                if cli == "codex" and not codex_ok:
+                    record(fail_level, f"{tag}: skipped ACP probe ({codex_err})")
+                    continue
+                if cli == "copilot" and not slirp_ok:
+                    record(fail_level, f"{tag}: skipped ACP probe ({slirp_err})")
+                    continue
+                ok, detail, has_effort = probe_acp_seat(idx, cli, probe, repo, box, env, gh, tmp_root)
+                if not ok:
+                    record(fail_level, f"{tag}: {detail}")
+                elif not has_effort:
+                    record("WARN", f"{tag}: ACP handshake ok, no thought_level option offered (runs at default effort)")
+                else:
+                    record("OK", f"{tag}: ACP handshake ok")
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    if blockers:
+        print(f"\nPreflight failed: {len(blockers)} blocker(s), {len(warnings)} warning(s).")
+        return 1
+    if warnings:
+        print(f"\nPreflight passed with {len(warnings)} warning(s).")
+        return 0
+    print("\nPreflight passed.")
+    return 0
+
+
 def main(argv_=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("slug", help="a .jflow/ slug, or #N or an issue URL for GitHub issue and pull request mode")
+    parser.add_argument("slug", nargs="?",
+                        help="a .jflow/ slug, or #N or an issue URL for GitHub issue and pull request mode")
+    parser.add_argument("--check", action="store_true",
+                        help="read-only preflight check of config, tools and seat adapters without running a step")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--config", help="conductor config; default $CONDUCTOR_CONFIG, then the skill's config.json")
     parser.add_argument("--jflow", help="path to jflow's scripts/jflow.py")
     parser.add_argument("--answer", help="at a wait point, yes or y clears it and any other answer stops; "
                         "at any other human stop, the reply conductor sends to the builder session")
-    parser.add_argument("--events", choices=("plain", "json"), default="plain",
+    parser.add_argument("--events", choices=("plain", "json"), default=None,
                         help="json: one JSON object per line on stdout for each step, tool call, permission and "
                         "cancel, and every other line on stderr")
     parser.add_argument("--lane", help="the lane each step's usage record names, one non-empty line")
@@ -1185,6 +1482,32 @@ def main(argv_=None):
                         help="how this run's seats were chosen, for each step's usage record; a step on a fallback "
                         "seat records fallback")
     a = parser.parse_args(argv_)
+    if a.check:
+        disallowed = [flag for flag, val in (("--answer", a.answer), ("--lane", a.lane),
+                                             ("--selection-policy", a.selection_policy), ("--events", a.events))
+                      if val is not None]
+        if disallowed:
+            print(f"--check cannot be used with {', '.join(disallowed)}", file=sys.stderr)
+            return 1
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        for signum in handlers:
+            signal.signal(signum, interrupt)
+        try:
+            return preflight(a)
+        except Stop as stop:
+            print(stop.reason, file=sys.stderr)
+            return stop.code
+        except KeyboardInterrupt as e:
+            signum = getattr(e, "signum", signal.SIGINT)
+            print(f"interrupted by {signal.Signals(signum).name}", file=sys.stderr)
+            return 128 + signum
+        finally:
+            INTERRUPTS.clear()
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+    if a.slug is None:
+        parser.error("the following arguments are required: slug")
+    a.events = a.events or "plain"
     # jflow.py usage's rules, checked before any step: exit 1, and never echo a value that may be a secret.
     bad = None
     if a.lane is not None and (not a.lane.strip() or a.lane.splitlines() != [a.lane]):

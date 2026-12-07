@@ -53,6 +53,56 @@ Two optional flags label each step's usage record, as *Usage* under *How each st
 A bad value for either flag exits 1 before any step runs. The error never repeats a secret-like
 `--lane`.
 
+## Preflight check
+
+Run `--check` before the first unattended run on a repo or host to catch setup mistakes without
+sending a prompt:
+
+```bash
+python3 <this skill's folder>/scripts/conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE]
+```
+
+`--check` is read-only. It never sends `session/prompt`, writes to GitHub, edits repo or git files,
+takes `conductor.lock`, or writes `conductor.jsonl` or `run.jsonl`. It places temporary Codex
+wrappers, Codex `TMPDIR` folders, isolated `COPILOT_HOME` folders, and stderr logs in one temp
+folder and deletes that folder before exit. It never touches `~/.copilot`,
+`~/.cache/conductor/copilot/`, or `COPILOT_CACHE_HOME`. One external side effect remains because
+`agy acp` creates one empty conversation database under `~/.gemini/antigravity-cli/conversations/`
+during `session/new`.
+
+A `#N` or issue URL target forces GitHub mode. Without a target, `--check` reads `$JFLOW_CONFIG`
+anchored to the caller's working directory first, and then falls back to `git config jflow.mode`.
+Pairing `--check` with run-only flags such as `--answer`, `--lane`, `--selection-policy`, or
+`--events` exits 1 before probing.
+
+The report prints:
+
+- Effective conductor config: `transport`, resolved `sandbox` settings for the target repo, and
+  `jev`.
+- Resolved `jflow` mode and seats for `build`, `check`, `done`, their fallbacks, and
+  `other_vendor` when `different_vendors` is true, with each mapped CLI.
+- Working tree cleanliness from `git status --porcelain --untracked-files=all`.
+- Tool checks: `gitleaks` on `PATH`, `gh` auth status in GitHub mode, `codex` version `0.169` or
+  newer when a probed seat uses `codex`, and `slirp4netns` on Linux when a probed seat uses
+  `copilot` with `sandbox.enabled: true` and non-empty `allowed_hosts`.
+- Deduplicated seat probes keyed by `(cli, model, effort)`. In `acp` mode, each probe runs an ACP
+  handshake: `initialize`, `session/new`, Codex's `permission-profile:conductor` mode check, and
+  model and `thought_level` selection. Each ACP probe uses the same sandbox settings, `CODEX_PATH`
+  wrapper, isolated `COPILOT_HOME`, and `AGY_STRIP_ENV` stripping as a real step, then closes. In
+  `headless` mode, each probe checks that the mapped CLI binary is on `PATH` and checks the `codex`
+  version.
+
+Exit codes:
+
+- **Exit 0.** Every hard check passed. Warnings still exit 0. Warnings cover `sandbox.enabled:
+  false`, a dirty working tree, `jev.enabled: true` with `TYPESAFE_API_KEY` unset, an ACP seat
+  offering no `thought_level` option, and failures on a fallback or inactive `other_vendor` seat.
+- **Exit 1.** At least one hard blocker failed. Hard blockers cover a non-git repo, missing
+  `jflow.py`, invalid conductor or jflow config, `sandbox.allow_write` reaching `~/.ssh` or
+  `~/.config/gh`, missing `gitleaks`, and missing or logged-out `gh` in GitHub mode. On the
+  primary `build`, `check`, or `done` seats, hard blockers also cover an unmapped vendor, missing
+  binary, outdated `codex`, missing `slirp4netns`, or a failed ACP handshake, mode, or model check.
+
 ## Is it running?
 
 Each conductor holds a lock on `<git-dir>/jflow/<id>/conductor.lock` for as long as it runs, in both

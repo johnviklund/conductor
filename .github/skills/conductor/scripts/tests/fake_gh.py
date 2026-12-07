@@ -10,10 +10,19 @@ import os
 import re
 import sys
 
+from pathlib import Path
+
 state_path, args = os.environ["GH_STATE"], sys.argv[1:]
 if os.environ.get("GH_LOG"):
     with open(os.environ["GH_LOG"], "a") as f:
         f.write(json.dumps([args, os.environ.get("JFLOW_GH_LOCAL")]) + "\n")
+if args[:2] == ["auth", "status"]:
+    failed = os.environ.get("FAKE_GH_AUTH_FAIL") or (
+        Path(state_path).exists() and json.loads(Path(state_path).read_text()).get("auth_fail"))
+    if failed:
+        sys.exit(print("You are not logged into any GitHub hosts. To log in, run: gh auth login", file=sys.stderr) or 1)
+    print("github.com\n  Logged in to github.com account me")
+    sys.exit(0)
 s = json.load(open(state_path))
 if args[:2] == ["pr", "ready"]:
     next(p for p in s["pulls"] if p["number"] == int(args[2]))["draft"] = False

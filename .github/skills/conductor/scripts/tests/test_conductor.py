@@ -2310,5 +2310,385 @@ class ConductorTests(unittest.TestCase):
             self.setUp()
         self.assertEqual(set(self.env) & set(outer), set())
 
+    def preflight_path(self, *tools):
+        """An isolated PATH holding only git/env/python3 plus the named fake tools, never picking up host tools."""
+        iso = Path(tempfile.mkdtemp(dir=self.tmp, prefix="iso-bin-"))
+        for sys_tool, target in (("git", shutil.which("git")), ("env", shutil.which("env")),
+                                 ("python3", sys.executable)):
+            if target:
+                (iso / sys_tool).symlink_to(target)
+        for name in tools:
+            if name in ("gitleaks", "slirp4netns"):
+                p = iso / name
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            elif name == "gh":
+                (iso / "gh").symlink_to(HERE / "fake_gh.py")
+            else:
+                (iso / name).symlink_to(HERE / "fake_cli.py")
+        self.env["PATH"] = str(iso)
+        return iso
+
+    def run_check(self, *args, cwd=None):
+        cmd = [sys.executable, str(HERE.parent / "conductor.py"), "--check", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL, cwd=cwd)
+
+    def test_preflight_clean_github_acp(self):
+        """#28 Row 1: clean GitHub-mode ACP preflight reports config, mode, seats, tools, and handshakes read-only."""
+        self.acp_config()
+        self.fixture(checks=ALL_PROVED)
+        self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks")
+        self.env["GH_LOG"] = str(self.tmp / "gh.jsonl")
+        # Check-1 defect 1: changing a tracked file's mtime must not make preflight rewrite .git/index.
+        readme = self.repo / "README.md"
+        os.utime(readme, (readme.stat().st_atime + 5, readme.stat().st_mtime + 5))
+        index_path = self.repo / ".git/index"
+        index_before = (index_path.read_bytes(), index_path.stat().st_mtime_ns)
+        head_before = self.git("rev-parse", "HEAD")
+        res = self.run_check("#3", "--repo", str(self.repo))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((index_path.read_bytes(), index_path.stat().st_mtime_ns), index_before)
+        out = res.stdout
+        for want in ("transport: acp", "sandbox.enabled: true", "sandbox.allow_local_unix_sockets: false",
+                     "mode: github", "working tree: clean", "gh auth: logged in", "gitleaks:", "codex: 0.169.0",
+                     "build (primary):", "check (primary):", "check fallback", "done (primary):",
+                     "other_vendor (inactive):", "ACP handshake ok", "Preflight passed."):
+            self.assertIn(want, out)
+        # Zero session/prompt calls; initialize and session/new ran.
+        acp = self.acp_calls()
+        self.assertTrue(any(l.get("method") == "initialize" for l in acp))
+        self.assertTrue(any(l.get("method") == "session/new" for l in acp))
+        self.assertEqual(self.acp_calls("session/prompt"), [])
+        # gh was only called for auth status (read-only).
+        gh_calls = [json.loads(l)[0] for l in (self.tmp / "gh.jsonl").read_text().splitlines()]
+        self.assertEqual(gh_calls, [["auth", "status"]])
+        # Codex wrapper and TMPDIR lived inside the temporary preflight folder and were deleted on exit.
+        codex_starts = [l for l in acp if l.get("bin") == "codex-acp" and "env" in l]
+        self.assertTrue(codex_starts)
+        for st in codex_starts:
+            self.assertIn("permissions.conductor=", st["wrapper"])
+            self.assertFalse(Path(st["env"]["CODEX_PATH"]).exists())
+            self.assertFalse(Path(st["env"]["TMPDIR"]).exists())
+            self.assertEqual(Path(st["env"]["TMPDIR"]).parent, Path(st["env"]["CODEX_PATH"]).parent)
+        # Read-only: no repo mutation, no lock/log under .git/jflow/ or .jflow/, no leftover temp dirs.
+        self.assertEqual(self.git("rev-parse", "HEAD"), head_before)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+        self.assertFalse((self.repo / ".git/jflow").exists())
+        self.assertFalse((self.repo / ".jflow" / SLUG / "run.jsonl").exists())
+        self.assertEqual([p.name for p in self.temp.iterdir() if p.name.startswith("conductor-check-")], [])
+
+    def test_preflight_warnings_exit_zero(self):
+        """#28 Row 2: disabled sandbox, dirty tree, jev without key, missing thought_level, and failing fallback or
+        inactive other_vendor warn and still exit 0 when all primary seats pass."""
+        self.acp_config(sandbox={"enabled": False}, jev={"enabled": True, "model": "jev-1.13.0", "act_above": 0.7})
+        (self.tmp / "jflow.json").write_text(json.dumps({
+            "schema_version": 1,
+            "different_vendors": True,
+            "seats": {
+                "build": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": {
+                    "model": "gpt-6-astra", "vendor": "openai", "effort": "low", "fallback": None}},
+                "check": {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high", "fallback": None},
+                "done": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": None},
+            },
+            "other_vendor": {"model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None},
+        }))
+        self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+        self.fixture(checks=ALL_PROVED, no_effort=[CLAUDE], new_reject=["gpt-6-astra"])
+        (self.repo / "README.md").write_text("modified\n")
+        (self.repo / "untracked.txt").write_text("dirty\n")
+        self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gitleaks")
+        res = self.run_check("--repo", str(self.repo))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        out = res.stdout
+        self.assertIn("WARN  sandbox: sandbox.enabled is false", out)
+        self.assertIn("WARN  working tree: dirty", out)
+        self.assertIn("README.md", out)
+        self.assertIn("untracked.txt", out)
+        self.assertIn("WARN  jev: jev.enabled is true but TYPESAFE_API_KEY is unset", out)
+        self.assertIn("no thought_level option offered", out)
+        self.assertIn("WARN  seat other_vendor: vendor google has no mapped CLI", out)
+        self.assertIn("WARN  probe codex / gpt-6-astra / low [build fallback]:", out)
+        self.assertIn("Preflight passed with", out)
+        # Check-1 defect 2: even with sandbox disabled, Codex probes isolate TMPDIR in the deleted preflight folder.
+        codex_starts = [l for l in self.acp_calls() if l.get("bin") == "codex-acp" and "env" in l]
+        self.assertTrue(codex_starts)
+        for st in codex_starts:
+            self.assertIn("conductor-check-", st["env"]["TMPDIR"])
+            self.assertFalse(Path(st["env"]["TMPDIR"]).exists())
+        # Check-1 defect 3: a non-executable fallback adapter warns and exits 0 without aborting primary probes.
+        with self.subTest("non-executable fallback adapter"):
+            self.setUp()
+            self.acp_config(clis={"anthropic": "claude", "openai": "codex", "google": "antigravity"})
+            (self.tmp / "jflow.json").write_text(json.dumps({
+                "schema_version": 1, "different_vendors": True,
+                "seats": {
+                    "build": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": {
+                        "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}},
+                    "check": {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high", "fallback": None},
+                    "done": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": None},
+                },
+                "other_vendor": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": None},
+            }))
+            self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+            self.fixture(checks=ALL_PROVED)
+            iso = self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gitleaks")
+            bad_agy = iso / "agy"
+            bad_agy.write_text("#!/bin/sh\nexit 0\n")
+            bad_agy.chmod(0o644)
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("WARN  probe antigravity / gemini-4-neon / high [build fallback]: cannot run agy:", res.stdout)
+            self.assertIn("OK    probe codex / gpt-6.1-sol / high [check]: ACP handshake ok", res.stdout)
+
+    def test_preflight_tools_and_prereq_failures(self):
+        """#28 Row 3 & Goal 4: missing gitleaks, missing/logged-out gh in GitHub mode, old codex on primary seat,
+        missing slirp4netns on primary copilot with allowed_hosts, and invalid repo/config fail with exit 1;
+        file mode without gh passes."""
+        cases = (
+            ("missing gitleaks", (), ["claude-agent-acp", "codex-acp", "codex"], {}, 1, "gitleaks"),
+            ("github logged-out gh", ("#3",), ["claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks"],
+             {"FAKE_GH_AUTH_FAIL": "1"}, 1, "gh auth: not logged in"),
+            ("github missing gh", ("#3",), ["claude-agent-acp", "codex-acp", "codex", "gitleaks"],
+             {}, 1, "gh is not found on PATH"),
+            ("old codex 0.168.0", (), ["claude-agent-acp", "codex-acp", "codex", "gitleaks"],
+             {"CODEX_VER": "0.168.0"}, 1, "0.168.0"),
+            ("file mode without gh", (), ["claude-agent-acp", "codex-acp", "codex", "gitleaks"],
+             {}, 0, "Preflight passed."),
+        )
+        for name, extra_args, tools, extra_env, want_code, want_text in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.acp_config()
+                scenario = {"checks": ALL_PROVED}
+                if "CODEX_VER" in extra_env:
+                    scenario["codex_version"] = extra_env["CODEX_VER"]
+                self.fixture(**scenario)
+                self.preflight_path(*tools)
+                for k, v in extra_env.items():
+                    if k != "CODEX_VER":
+                        self.env[k] = v
+                res = self.run_check(*extra_args, "--repo", str(self.repo))
+                self.assertEqual(res.returncode, want_code, res.stdout + res.stderr)
+                self.assertIn(want_text, res.stdout + res.stderr)
+                if name == "old codex 0.168.0":
+                    self.assertEqual([l for l in self.acp_calls() if l.get("bin") == "codex-acp"], [])
+        # Prerequisite hard blockers: non-git repo, allow_write reaching ~/.ssh, bad jflow config, missing slirp4netns.
+        with self.subTest("non-git repo"):
+            self.setUp()
+            plain_dir = self.tmp / "not-a-repo"
+            plain_dir.mkdir()
+            res = self.run_check("--repo", str(plain_dir))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("not a git repository", res.stderr)
+        with self.subTest("allow_write locked dir"):
+            self.setUp()
+            self.fixture(checks=ALL_PROVED)
+            cfg = self.sandbox_config(allow_write=["~/.ssh/keys"])
+            res = self.run_check("--repo", str(self.repo), "--config", str(cfg))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("always denies", res.stderr)
+        with self.subTest("invalid jflow config"):
+            self.setUp()
+            self.fixture(checks=ALL_PROVED)
+            bad_jflow = self.tmp / "bad-jflow.json"
+            bad_jflow.write_text('{"schema_version": 99}')
+            self.env["JFLOW_CONFIG"] = str(bad_jflow)
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("jflow.py seat", res.stderr)
+        if sys.platform.startswith("linux"):
+            with self.subTest("missing slirp4netns for primary copilot"):
+                self.setUp()
+                self.acp_config(clis={"anthropic": "copilot", "openai": "copilot"},
+                                sandbox={"enabled": True, "allowed_hosts": ["example.com"]})
+                self.fixture(checks=ALL_PROVED)
+                self.preflight_path("copilot", "gitleaks")
+                res = self.run_check("--repo", str(self.repo))
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("slirp4netns", res.stdout)
+
+    def test_preflight_acp_failures_and_agy_env(self):
+        """#28 Row 4: primary ACP failures exit 1 with zero session/prompt calls, and agy probes strip AGY_STRIP_ENV
+        while non-agy CLIs and jflow.py keep them."""
+        cases = (
+            ("missing adapter", ["codex-acp", "codex", "gitleaks"], {}, None, "claude-agent-acp is not found"),
+            ("codex ignore_profile", ["claude-agent-acp", "codex-acp", "codex", "gitleaks"],
+             {"ignore_profile": True}, None, "permission-profile:conductor"),
+            ("new_reject", ["claude-agent-acp", "codex-acp", "codex", "gitleaks"],
+             {"new_reject": ["gpt-6.1-sol"]}, None, "Invalid model"),
+            ("reject model", ["agy", "codex-acp", "codex", "gitleaks"],
+             {"reject": ["gemini-4-neon"]}, "google", "is not available"),
+            ("reject effort", ["agy", "codex-acp", "codex", "gitleaks"],
+             {"reject_effort": ["high"]}, "google", "effort high is not available"),
+            ("agy no_options", ["agy", "codex-acp", "codex", "gitleaks"],
+             {"no_options": True}, "google", "agy offers no model choice"),
+        )
+        for name, tools, scenario, build_vendor, want_text in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.acp_config(clis={"anthropic": "claude", "openai": "codex", "google": "antigravity"})
+                if build_vendor == "google":
+                    (self.tmp / "jflow.json").write_text(json.dumps({
+                        "schema_version": 1, "different_vendors": False,
+                        "seats": {"build": {"model": "gemini-4-neon", "vendor": "google", "effort": "high",
+                                            "fallback": None}}}))
+                    self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+                self.fixture(checks=ALL_PROVED, **scenario)
+                self.preflight_path(*tools)
+                res = self.run_check("--repo", str(self.repo))
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn(want_text, res.stdout)
+                self.assertEqual(self.acp_calls("session/prompt"), [])
+        with self.subTest("agy strips AGY_STRIP_ENV, non-agy keeps them"):
+            self.setUp()
+            record_keys = [*self.AGY_POISON_ENV, "KEEP_ME"]
+            self.env.update(self.AGY_POISON_ENV, KEEP_ME="1")
+            self.acp_config(clis={"anthropic": "claude", "openai": "codex", "google": "antigravity"})
+            (self.tmp / "jflow.json").write_text(json.dumps({
+                "schema_version": 1, "different_vendors": False,
+                "seats": {"build": {"model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None},
+                          "done": {"model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}}}))
+            self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+            self.fixture(checks=ALL_PROVED, record_env=record_keys)
+            self.preflight_path("agy", "codex-acp", "codex", "gitleaks")
+            wrapper, jflow_log = self.jflow_recording_env(record_keys)
+            res = self.run_check("--repo", str(self.repo), "--jflow", wrapper)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            entries = self.recorded_env()
+            agy = [e for e in entries if e["bin"] == "agy"]
+            non_agy = [e for e in entries if e["bin"] != "agy"]
+            self.assertEqual(len(agy), 1)
+            self.assertTrue(non_agy)
+            self.assertEqual(set(agy[0]["env"]) & set(self.AGY_POISON_ENV), set())
+            self.assertEqual(agy[0]["env"].get("KEEP_ME"), "1")
+            jflow_entries = [json.loads(l) for l in jflow_log.read_text().splitlines()]
+            for entry in non_agy + jflow_entries:
+                self.assertEqual({k: entry["env"].get(k) for k in self.AGY_POISON_ENV}, self.AGY_POISON_ENV)
+
+    def test_preflight_headless_and_copilot_isolation(self):
+        """#28 Row 5: headless checks binaries and codex version without spawning ACP; ACP Copilot isolates
+        COPILOT_HOME in a deleted temp folder without touching HOME/.copilot or HOME/.cache/conductor/copilot/."""
+        with self.subTest("headless pass"):
+            self.setUp()
+            self.fixture(checks=ALL_PROVED)
+            self.preflight_path("claude", "codex", "gitleaks")
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("transport: headless", res.stdout)
+            self.assertEqual(self.acp_calls(), [])
+            self.assertEqual(self.calls(), [])
+        with self.subTest("headless missing primary binary"):
+            self.setUp()
+            self.fixture(checks=ALL_PROVED)
+            self.preflight_path("codex", "gitleaks")
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("claude is not found on PATH", res.stdout)
+            self.assertEqual(self.acp_calls(), [])
+        for sandbox_on in (True, False):
+            with self.subTest(f"copilot ACP isolation sandbox={sandbox_on}"):
+                self.setUp()
+                self.acp_config(clis={"anthropic": "copilot", "openai": "copilot"},
+                                sandbox={"enabled": sandbox_on})
+                self.fixture(checks=ALL_PROVED)
+                self.preflight_path("copilot", "gitleaks")
+                home = Path(self.env["HOME"])
+                res = self.run_check("--repo", str(self.repo))
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                starts = [l for l in self.acp_calls() if l.get("bin") == "copilot" and "env" in l]
+                self.assertTrue(starts)
+                for st in starts:
+                    chome = st["env"]["COPILOT_HOME"]
+                    self.assertIsNotNone(chome)
+                    self.assertIn("conductor-check-", chome)
+                    self.assertFalse(Path(chome).exists())
+                self.assertFalse((home / ".copilot").exists())
+                self.assertFalse((home / ".cache/conductor/copilot").exists())
+                self.assertEqual([p.name for p in self.temp.iterdir() if p.name.startswith("conductor-check-")], [])
+
+    def test_preflight_mode_dedup_and_flag_refusal(self):
+        """#28 Row 6: mode detection from git config jflow.mode or relative $JFLOW_CONFIG (including symlink/..),
+        deduplication by (cli, model, effort), and refusal of run-only flags."""
+        with self.subTest("git config jflow.mode github"):
+            self.setUp()
+            self.acp_config()
+            self.fixture(checks=ALL_PROVED)
+            self.git("config", "jflow.mode", "github")
+            self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks")
+            self.env["GH_LOG"] = str(self.tmp / "gh.jsonl")
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("mode: github", res.stdout)
+            self.assertIn("gh auth: logged in", res.stdout)
+        with self.subTest("relative JFLOW_CONFIG with symlink/.."):
+            self.setUp()
+            self.acp_config()
+            self.fixture(checks=ALL_PROVED)
+            caller = self.tmp / "caller"
+            real_base = self.tmp / "real-base"
+            real_sub = real_base / "sub"
+            caller.mkdir()
+            real_sub.mkdir(parents=True)
+            (real_base / "gh.json").write_text(json.dumps({"schema_version": 1, "mode": "github"}))
+            (caller / "link").symlink_to(real_sub)
+            self.env["JFLOW_CONFIG"] = "link/../gh.json"
+            self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks")
+            res = self.run_check("--repo", str(self.repo), cwd=caller)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("mode: github", res.stdout)
+            self.assertIn("gh auth: logged in", res.stdout)
+        with self.subTest("seat deduplication"):
+            self.setUp()
+            self.acp_config()
+            same = {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": None}
+            (self.tmp / "jflow.json").write_text(json.dumps({
+                "schema_version": 1, "different_vendors": True,
+                "seats": {
+                    "build": same,
+                    "check": {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high", "fallback": same},
+                    "done": same,
+                },
+                "other_vendor": same,
+            }))
+            self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+            self.fixture(checks=ALL_PROVED)
+            self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gitleaks")
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            claude_inits = [l for l in self.acp_calls("initialize") if l["bin"] == "claude-agent-acp"]
+            codex_inits = [l for l in self.acp_calls("initialize") if l["bin"] == "codex-acp"]
+            self.assertEqual(len(claude_inits), 1)
+            self.assertEqual(len(codex_inits), 1)
+            self.assertIn("[build, check fallback, done, other_vendor]", res.stdout)
+        with self.subTest("run-only flags refused"):
+            self.setUp()
+            self.acp_config()
+            self.fixture(checks=ALL_PROVED)
+            self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks")
+            secret = "sk-ant-1234567890123456789012345"
+            for flag_args in (("--answer", "yes"), ("--lane", "jflow"), ("--lane", secret),
+                              ("--selection-policy", "incumbent"), ("--events", "json"), ("--events", "plain")):
+                res = self.run_check("--repo", str(self.repo), *flag_args)
+                self.assertEqual(res.returncode, 1, flag_args)
+                self.assertIn("--check cannot be used with", res.stderr)
+                self.assertNotIn(secret, res.stdout + res.stderr)
+            self.assertEqual(self.acp_calls(), [])
+            self.assertEqual(self.calls(), [])
+        with self.subTest("issue URL forces github mode"):
+            self.setUp()
+            self.acp_config()
+            self.fixture(checks=ALL_PROVED)
+            self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks")
+            res = self.run_check("https://github.com/o/r/issues/3", "--repo", str(self.repo))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("mode: github", res.stdout)
+            self.assertIn("gh auth: logged in", res.stdout)
+        # #28 Row 7: SKILL.md documents --check, exit codes, tools, ACP handshake, and agy conversation DB side effect.
+        skill_doc = (conductor.SKILL / "SKILL.md").read_text(encoding="utf-8")
+        for want in ("--check", "Exit 0", "Exit 1", "gitleaks", "gh", "ACP handshake",
+                     "~/.gemini/antigravity-cli/conversations/"):
+            self.assertIn(want, skill_doc)
+
+
 if __name__ == "__main__":
     unittest.main()
