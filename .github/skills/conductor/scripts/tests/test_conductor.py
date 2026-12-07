@@ -2339,9 +2339,15 @@ class ConductorTests(unittest.TestCase):
         self.fixture(checks=ALL_PROVED)
         self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks")
         self.env["GH_LOG"] = str(self.tmp / "gh.jsonl")
+        # Check-1 defect 1: changing a tracked file's mtime must not make preflight rewrite .git/index.
+        readme = self.repo / "README.md"
+        os.utime(readme, (readme.stat().st_atime + 5, readme.stat().st_mtime + 5))
+        index_path = self.repo / ".git/index"
+        index_before = (index_path.read_bytes(), index_path.stat().st_mtime_ns)
         head_before = self.git("rev-parse", "HEAD")
         res = self.run_check("#3", "--repo", str(self.repo))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((index_path.read_bytes(), index_path.stat().st_mtime_ns), index_before)
         out = res.stdout
         for want in ("transport: acp", "sandbox.enabled: true", "sandbox.allow_local_unix_sockets: false",
                      "mode: github", "working tree: clean", "gh auth: logged in", "gitleaks:", "codex: 0.169.0",
@@ -2403,6 +2409,36 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("WARN  seat other_vendor: vendor google has no mapped CLI", out)
         self.assertIn("WARN  probe codex / gpt-6-astra / low [build fallback]:", out)
         self.assertIn("Preflight passed with", out)
+        # Check-1 defect 2: even with sandbox disabled, Codex probes isolate TMPDIR in the deleted preflight folder.
+        codex_starts = [l for l in self.acp_calls() if l.get("bin") == "codex-acp" and "env" in l]
+        self.assertTrue(codex_starts)
+        for st in codex_starts:
+            self.assertIn("conductor-check-", st["env"]["TMPDIR"])
+            self.assertFalse(Path(st["env"]["TMPDIR"]).exists())
+        # Check-1 defect 3: a non-executable fallback adapter warns and exits 0 without aborting primary probes.
+        with self.subTest("non-executable fallback adapter"):
+            self.setUp()
+            self.acp_config(clis={"anthropic": "claude", "openai": "codex", "google": "antigravity"})
+            (self.tmp / "jflow.json").write_text(json.dumps({
+                "schema_version": 1, "different_vendors": True,
+                "seats": {
+                    "build": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": {
+                        "model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}},
+                    "check": {"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high", "fallback": None},
+                    "done": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": None},
+                },
+                "other_vendor": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium", "fallback": None},
+            }))
+            self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+            self.fixture(checks=ALL_PROVED)
+            iso = self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gitleaks")
+            bad_agy = iso / "agy"
+            bad_agy.write_text("#!/bin/sh\nexit 0\n")
+            bad_agy.chmod(0o644)
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("WARN  probe antigravity / gemini-4-neon / high [build fallback]: cannot run agy:", res.stdout)
+            self.assertIn("OK    probe codex / gpt-6.1-sol / high [check]: ACP handshake ok", res.stdout)
 
     def test_preflight_tools_and_prereq_failures(self):
         """#28 Row 3 & Goal 4: missing gitleaks, missing/logged-out gh in GitHub mode, old codex on primary seat,

@@ -1205,10 +1205,10 @@ def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root):
         codex = shutil.which("codex", path=env.get("PATH"))
         if not codex:
             return False, "codex is not found on PATH", False
+        ctmp = tmp_root / f"probe-{idx}-tmp"
+        ctmp.mkdir()
+        env["TMPDIR"] = str(ctmp)
         if box["enabled"]:
-            ctmp = tmp_root / f"probe-{idx}-tmp"
-            ctmp.mkdir()
-            env["TMPDIR"] = str(ctmp)
             probe_box = dict(box, write=box["write"] + [env["TMPDIR"]])
     elif cli == "copilot":
         chome = tmp_root / f"probe-{idx}-copilot"
@@ -1233,6 +1233,8 @@ def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root):
             client = Acp(args, repo, env, err, handle)
         except FileNotFoundError:
             return False, f"{ACP_BIN[cli]} is not found on PATH", False
+        except OSError as e:
+            return False, f"cannot run {ACP_BIN[cli]}: {e.strerror or e}", False
         try:
             client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
                 "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
@@ -1360,8 +1362,8 @@ def preflight(a):
             record("FAIL" if e["primary"] else "WARN",
                    f"seat {e['label']}: vendor {e['vendor']} has no mapped CLI in conductor config")
 
-    dirty = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"],
-                           check=True, capture_output=True, text=True).stdout.splitlines()
+    dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), "status", "--porcelain",
+                            "--untracked-files=all"], check=True, capture_output=True, text=True).stdout.splitlines()
     if dirty:
         shown = ", ".join(l[3:] for l in dirty[:5]) + (", ..." if len(dirty) > 5 else "")
         record("WARN", f"working tree: dirty ({len(dirty)} path{'s' if len(dirty) != 1 else ''}: {shown})")
@@ -1379,12 +1381,16 @@ def preflight(a):
         if not gh_bin:
             record("FAIL", "gh auth: gh is not found on PATH")
         else:
-            res = subprocess.run([gh_bin, "auth", "status"], capture_output=True, text=True, env=env)
-            if res.returncode == 0:
-                record("OK", "gh auth: logged in")
+            try:
+                res = subprocess.run([gh_bin, "auth", "status"], capture_output=True, text=True, env=env)
+            except OSError as e:
+                record("FAIL", f"gh auth: cannot run gh ({e.strerror or e})")
             else:
-                detail = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}").splitlines()[0]
-                record("FAIL", f"gh auth: not logged in ({detail})")
+                if res.returncode == 0:
+                    record("OK", "gh auth: logged in")
+                else:
+                    detail = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}").splitlines()[0]
+                    record("FAIL", f"gh auth: not logged in ({detail})")
 
     codex_probes = [p for p in probes.values() if p["cli"] == "codex"]
     codex_ok, codex_err = True, None
