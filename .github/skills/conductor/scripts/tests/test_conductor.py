@@ -1520,7 +1520,8 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(profile["network"]["domains"], {"example.com": "allow"})
         self.assertEqual([k for k, v in profile["filesystem"].items() if v == "deny"], denied)
         self.assertEqual(profile["filesystem"][env["TMPDIR"]], "write")
-        self.assertTrue(env["TMPDIR"].startswith(str(self.temp)))
+        self.assertTrue(env["TMPDIR"].startswith("/tmp/"), env["TMPDIR"])
+        self.assertLessEqual(len(env["TMPDIR"]), 40, env["TMPDIR"])
         # Check-1 follow-up: codex-acp lists only the profiles its app-server starts with, so CODEX_PATH adds them.
         wrapper = starts["codex-acp"]["wrapper"]
         self.assertTrue(wrapper.startswith(f"#!/bin/sh\nexec {self.bin / 'codex'} \"$@\" -c "), wrapper)
@@ -2141,6 +2142,129 @@ class ConductorTests(unittest.TestCase):
                 for entry in entries + jflow_entries:
                     self.assertEqual({k: entry["env"].get(k) for k in self.AGY_POISON_ENV}, self.AGY_POISON_ENV)
                     self.assertEqual(entry["env"].get("KEEP_ME"), "1")
+
+    def test_allow_local_unix_sockets_policy_and_launch(self):
+        """#27 rows 3, 4 and 7: default/false keeps AF_UNIX off and /run, /var/run, /tmp out of deny rules; true
+        enables local Unix sockets and denies host socket dirs on both ACP and headless paths; global, per-repo,
+        repo-false override and linked-worktree resolution work; non-booleans and relative socket paths exit 1."""
+        seat = {"model": "m", "effort": "high"}
+        # Row 3 & Row 4: resolution cases (name, sandbox config, repo path, common_git_dir, want_local, want_enabled).
+        main_root = self.tmp / "hq"
+        worktree = self.tmp / "worktrees" / "hq" / "192"
+        cases = (
+            ("default omitted", {}, self.tmp / "repo", None, False, True),
+            ("explicit false", {"allow_local_unix_sockets": False}, self.tmp / "repo", None, False, True),
+            ("global true", {"allow_local_unix_sockets": True}, self.tmp / "repo", None, True, True),
+            ("per-repo true", {"repos": {"repo": {"allow_local_unix_sockets": True}}}, self.tmp / "repo", None, True, True),
+            ("repo false overrides global true",
+             {"allow_local_unix_sockets": True, "repos": {"repo": {"allow_local_unix_sockets": False}}},
+             self.tmp / "repo", None, False, True),
+            ("linked worktree inherits common repo root",
+             {"repos": {"hq": {"allow_local_unix_sockets": True}}}, worktree, str(main_root / ".git"), True, True),
+            ("sandbox disabled ignores local sockets",
+             {"enabled": False, "allow_local_unix_sockets": True}, self.tmp / "repo", None, True, False),
+        )
+        for name, sandbox, repo_path, common_dir, want_local, want_enabled in cases:
+            with self.subTest(name):
+                config = conductor.load_config(str(self.sandbox_config(**sandbox)))
+                box = conductor.sandbox_policy(config, repo_path, ["/r/.git"], common_dir)
+                self.assertEqual(box["allow_local_unix_sockets"], want_local)
+                self.assertEqual(box["deny"], ["~/.ssh", "~/.config/gh"])
+                active = want_local and want_enabled
+                # Codex: codex_profile, headless argv, and ACP launch.
+                profile = conductor.codex_profile(box)
+                _, _, codex_acp_env = conductor.acp_launch("codex", seat, box)
+                codex_acp_profile = json.loads(codex_acp_env["CODEX_CONFIG"])["permissions"]["conductor"]
+                self.assertEqual(codex_acp_profile, profile)
+                codex_argv = conductor.argv("codex", "p", seat, "", False, box)
+                if active:
+                    self.assertTrue(profile["network"].get("dangerously_allow_all_unix_sockets"))
+                    self.assertEqual(profile["filesystem"][":slash_tmp"], "deny")
+                    self.assertEqual(profile["filesystem"]["/run"], "deny")
+                    self.assertEqual("/var/run" in profile["filesystem"], not os.path.islink("/var/run"))
+                    self.assertIn("dangerously_allow_all_unix_sockets=true", codex_argv[-2])
+                else:
+                    self.assertNotIn("dangerously_allow_all_unix_sockets", profile["network"])
+                    self.assertNotIn("/run", profile["filesystem"])
+                    self.assertNotIn("/var/run", profile["filesystem"])
+                    self.assertNotIn("dangerously_allow_all_unix_sockets", codex_argv[-2])
+                    if want_enabled:
+                        self.assertEqual(profile["filesystem"][":slash_tmp"], "read")
+                # Claude: claude_sandbox, headless argv, and ACP launch.
+                claude_box, claude_deny = conductor.claude_sandbox(box)
+                _, claude_meta, _ = conductor.acp_launch("claude", seat, box)
+                claude_argv = conductor.argv("claude", "p", seat, "s", False, box)
+                if want_enabled:
+                    self.assertEqual(claude_meta["claudeCode"]["options"]["sandbox"], claude_box)
+                    self.assertEqual(claude_meta["claudeCode"]["options"]["disallowedTools"], claude_deny)
+                    argv_settings = json.loads(claude_argv[claude_argv.index("--settings") + 1])
+                    self.assertEqual(argv_settings["sandbox"], claude_box)
+                    self.assertEqual(argv_settings["permissions"]["deny"], claude_deny)
+                else:
+                    self.assertNotIn("sandbox", claude_meta["claudeCode"]["options"])
+                    self.assertNotIn("--settings", claude_argv)
+                if want_local:
+                    self.assertTrue(claude_box["network"].get("allowAllUnixSockets"))
+                    self.assertEqual(claude_box["filesystem"]["denyRead"],
+                                     ["~/.ssh", "~/.config/gh", "/run", "/var/run", "/tmp"])
+                    self.assertEqual(claude_deny, [
+                        "Read(~/.ssh/**)", "Read(~/.config/gh/**)",
+                        "Read(//run/**)", "Read(//var/run/**)", "Read(//tmp/**)"])
+                else:
+                    self.assertNotIn("allowAllUnixSockets", claude_box["network"])
+                    self.assertEqual(claude_box["filesystem"]["denyRead"], ["~/.ssh", "~/.config/gh"])
+                    self.assertEqual(claude_deny, ["Read(~/.ssh/**)", "Read(~/.config/gh/**)"])
+        # Row 7: allow_unix_sockets mapping preserved alongside allow_local_unix_sockets, and relative path rejected.
+        sock_box = conductor.sandbox_policy(
+            conductor.load_config(str(self.sandbox_config(allow_unix_sockets=["/tmp/a.sock"],
+                                                          allow_local_unix_sockets=True))),
+            self.tmp / "repo", ["/r/.git"])
+        self.assertEqual(conductor.codex_profile(sock_box)["network"]["unix_sockets"], {"/tmp/a.sock": "allow"})
+        self.assertEqual(conductor.claude_sandbox(sock_box)[0]["network"]["allowUnixSockets"], ["/tmp/a.sock"])
+        # Row 4 & Row 7: invalid non-booleans and relative allow_unix_sockets exit 1 before any CLI starts.
+        self.fixture(checks=ALL_PROVED)
+        bad_configs = (
+            ({"allow_local_unix_sockets": "yes"}, "sandbox.allow_local_unix_sockets must be true or false"),
+            ({"allow_local_unix_sockets": 1}, "sandbox.allow_local_unix_sockets must be true or false"),
+            ({"allow_local_unix_sockets": []}, "sandbox.allow_local_unix_sockets must be true or false"),
+            ({"repos": {"repo": {"allow_local_unix_sockets": "yes"}}},
+             "sandbox.repos.repo.allow_local_unix_sockets must be true or false"),
+            ({"allow_unix_sockets": ["rel.sock"]}, "neither absolute nor under ~/"),
+        )
+        for sandbox, message in bad_configs:
+            with self.subTest(bad=sandbox):
+                result = self.conduct("--config", str(self.sandbox_config(**sandbox)))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_codex_short_tmpdir_and_cleanup(self):
+        """#27 row 5: a sandboxed Codex step gets a writable TMPDIR under /tmp of at most 40 chars even when caller
+        TMPDIR exceeds 60 chars, deletes it on exit 0, and prunes stale conductor-t-* folders older than 7 days."""
+        long_tmp = self.tmp / ("x" * 70)
+        long_tmp.mkdir()
+        self.assertGreater(len(str(long_tmp)), 60)
+        self.env["TMPDIR"] = str(long_tmp)
+        stale = Path(tempfile.mkdtemp(prefix="conductor-t-stale000-", dir="/tmp"))
+        other = Path(tempfile.mkdtemp(prefix="conductor-t-fresh000-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, stale, True)
+        self.addCleanup(shutil.rmtree, other, True)
+        old_time = time.time() - 8 * 86400
+        os.utime(stale, (old_time, old_time))
+        self.fixture(checks=ALL_PROVED, record_env=["TMPDIR"])
+        result = self.conduct()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        codex_envs = [e for e in self.recorded_env() if e["bin"] == "codex"]
+        self.assertEqual(len(codex_envs), 1)
+        step_tmp = codex_envs[0]["env"]["TMPDIR"]
+        self.assertEqual(Path(step_tmp).parent, Path("/tmp"))
+        self.assertLessEqual(len(step_tmp), 40)
+        codex_call = next(c for c in self.calls() if c[0] == "codex")
+        profile = next(a for a in codex_call if a.startswith("permissions.conductor="))
+        self.assertIn(f'"{step_tmp}"="write"', profile)
+        self.assertFalse(Path(step_tmp).exists(), f"{step_tmp} was not deleted on exit 0")
+        self.assertFalse(stale.exists(), f"stale {stale} was not pruned")
+        self.assertTrue(other.exists(), f"unrelated fresh {other} should stay")
 
     def test_setup_strips_outer_conductor_env(self):
         """Check-1 Row 5: outer conductor ACP env vars (such as CODEX_CONFIG in a Codex checker) do not leak into

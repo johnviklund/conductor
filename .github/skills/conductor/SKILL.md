@@ -285,10 +285,10 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   posts it to the pull request. A failed or interrupted step records no usage. When `jflow.py usage`
   itself fails, conductor stops with exit 1 and its error. In GitHub mode that happens before the
   sync, so a rerun sends the step's queued writes first, as after a failed sync.
-- **Log folder cleanup.** On exit 0 conductor deletes its log folder and the older
-  `conductor-<id>-*` folders of the same run. On any other exit it keeps a folder that holds a file
+- **Log folder cleanup.** On exit 0 conductor deletes its log folder, the older
+  `conductor-<id>-*` folders of the same run, and that run's short Codex `TMPDIR` folders in `/tmp`. On any other exit it keeps a folder that holds a file
   and prints its path last as `Step logs: PATH`; an empty folder goes. Every run also deletes any
-  `conductor-*` folder older than 7 days, whichever run made it.
+  `conductor-*` folder older than 7 days in the system temp folder and `/tmp`, whichever run made it.
 - **Permissions.** Over ACP, conductor allows each permission request itself, as *ACP* says.
   Headless, Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a permission
   profile that extends `:workspace`, and Antigravity with `--mode auto`. On an account without auto
@@ -306,7 +306,7 @@ Conductor builds no sandbox of its own.
 | CLI | How conductor sandboxes it |
 |---|---|
 | `claude` | `sandbox` and Read deny rules as `disallowedTools` in `session/new`'s `_meta.claudeCode.options`, or headless per-session `--settings`: OS sandbox on, fail if it cannot start, no unsandboxed escape, strict host allowlist, local binding, git folders writable, key folders denied to Bash and to the Read tool |
-| `codex` | over ACP, in `CODEX_CONFIG` with `INITIAL_AGENT_MODE=permission-profile:conductor`, and as `-c` flags in the `CODEX_PATH` script; headless, as `-c` flags: `features.network_proxy` on and the `conductor` profile: a domain allowlist, local binding, writable git folders, denied key folders, and `/tmp` read-only with a private `TMPDIR` per step |
+| `codex` | over ACP, in `CODEX_CONFIG` with `INITIAL_AGENT_MODE=permission-profile:conductor`, and as `-c` flags in the `CODEX_PATH` script; headless, as `-c` flags: `features.network_proxy` on and the `conductor` profile: a domain allowlist, local binding, writable git folders, denied key folders, and a short private `TMPDIR` under `/tmp` per step, with `/tmp` read-only by default or denied under `allow_local_unix_sockets` |
 | `copilot` | `--sandbox` and a run-scoped `COPILOT_HOME` in `~/.cache/conductor/copilot/`, holding only the policy: no bypass, the same folder rules, loopback, and no outbound network unless hosts are listed |
 | `agy` | `agy acp --sandbox`, with no `--settings`, which `agy acp` rejects; headless, `--sandbox` and `--settings` with `enableTerminalSandbox: true` and `allowNonWorkspaceAccess: false` |
 
@@ -331,6 +331,7 @@ The skill's `config.json` holds the defaults. A `sandbox` block in the `--config
   "allow_write": ["~/.cache/pip"],
   "deny_read": ["~/.aws"],
   "allow_unix_sockets": [],
+  "allow_local_unix_sockets": false,
   "repos": {"my-app": {"allowed_hosts": ["registry.npmjs.org"]}, "/home/me/legacy": {"enabled": false}}
 }}
 ```
@@ -339,8 +340,16 @@ The skill's `config.json` holds the defaults. A `sandbox` block in the `--config
   but loopback. A local app answers only the command that started it, so conductor tells check to
   start and drive the app in one command.
 - `allow_write`, `deny_read` and `allow_unix_sockets` take absolute paths or paths under `~/`.
+- `allow_local_unix_sockets` is `false` by default and works globally or under `repos`. On Linux,
+  Codex and Claude Code block `socket(AF_UNIX)` in seccomp before a path exists, so
+  `allow_unix_sockets` path lists do not apply there. When `true` with the sandbox on, Codex enables
+  `dangerously_allow_all_unix_sockets` and Claude Code enables `allowAllUnixSockets`, letting
+  headless Chromium use sockets in `TMPDIR`. Conductor also denies `/run`, `/var/run` and `/tmp`
+  outside the step's private `TMPDIR` so host sockets stay unreachable. Where `/var/run` symlinks to
+  `/run`, Codex denies `/run` alone because bubblewrap refuses symlink mounts, and each sandbox
+  isolates host abstract sockets.
 - `repos` keys a repo by its folder name, its resolved path, or for a linked worktree its common repo root. A repo's lists add to the global
-  ones, and its `enabled` wins.
+  ones, and its `enabled` and `allow_local_unix_sockets` values win.
 - `enabled: false` drops the sandbox flags from Claude, Copilot and `agy`, and leaves Codex on its
   baseline profile with an open network.
 - `~/.ssh` and `~/.config/gh` are always denied, in both modes. An `allow_write` path inside
