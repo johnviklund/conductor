@@ -2689,6 +2689,353 @@ class ConductorTests(unittest.TestCase):
                      "~/.gemini/antigravity-cli/conversations/"):
             self.assertIn(want, skill_doc)
 
+    def gh_add_code_and_pr(self, pr_entry, timeline_ref=False, push=True):
+        """Commit one code change past Base, optionally push jflow/3, and seed gh.json with pr_entry."""
+        (self.repo / "app.py").write_text("# code\n")
+        self.git("add", "app.py")
+        self.git("commit", "-q", "-m", "code commit")
+        head = self.git("rev-parse", "HEAD")
+        if push:
+            self.git("push", "-q", "origin", "HEAD:refs/heads/jflow/3")
+        state = json.loads((self.tmp / "gh.json").read_text())
+        state["pulls"].append(pr_entry)
+        if timeline_ref:
+            state.setdefault("timeline", {})["3"] = [{
+                "event": "cross-referenced",
+                "source": {"issue": {"number": pr_entry["number"], "pull_request": {},
+                                     "repository": {"full_name": state["nwo"]}}},
+            }]
+        (self.tmp / "gh.json").write_text(json.dumps(state))
+        return head
+
+    def test_github_pr_state_and_fork_guard(self):
+        """#2 Row 1: refuse closed, merged, fork, and non-jflow/<N> draft PRs before stepping or syncing; allow open
+        same-repo draft jflow/<N> PRs."""
+        refused_cases = [
+            ("closed PR", {"number": 7, "head": "jflow/3", "state": "closed", "draft": True}, False, "closed PR #7"),
+            ("merged PR", {"number": 7, "head": "jflow/3", "state": "closed", "merged": True, "draft": False}, False, "merged PR #7"),
+            ("fork PR different repo", {"number": 7, "head": "jflow/3", "head_repo": "forker/r", "state": "open", "draft": True}, True, "fork PR #7"),
+            ("fork PR missing head.repo", {"number": 7, "head": "jflow/3", "head_repo": None, "state": "open", "draft": True}, True, "fork PR #7"),
+            ("draft PR other branch via timeline", {"number": 7, "head": "feature/other", "body": "Closes #3", "state": "open", "draft": True}, True, "draft PR #7"),
+            ("draft PR other branch via pulls", {"number": 7, "head": "feature/other", "match_head_query": True, "state": "open", "draft": True}, False, "draft PR #7"),
+        ]
+        for name, pr_entry, timeline_ref, expected in refused_cases:
+            with self.subTest(name):
+                self.setUp()
+                self.gh_fixture(checks=ALL_PROVED)
+                if name.endswith("via timeline"):
+                    # Keep code at Base so jflow next returns build (no linked PR to jflow, only timeline cross-ref).
+                    state = json.loads((self.tmp / "gh.json").read_text())
+                    state["pulls"].append(pr_entry)
+                    state.setdefault("timeline", {})["3"] = [{
+                        "event": "cross-referenced",
+                        "source": {"issue": {"number": 7, "pull_request": {}, "repository": {"full_name": "o/r"}}},
+                    }]
+                    (self.tmp / "gh.json").write_text(json.dumps(state))
+                else:
+                    self.gh_add_code_and_pr(pr_entry, timeline_ref=timeline_ref)
+                res = self.conduct(target="#3")
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn(expected, res.stderr)
+                self.assertEqual(self.calls(), [])
+                self.assertEqual([c for c, _ in self.gh_calls() if "-X" in c or c[0] == "pr"], [])
+
+        with self.subTest("queued outbox refused before sync when PR closed"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED)
+            head = self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "state": "closed", "draft": True})
+            run_dir = self.repo / ".git/jflow/3"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "conductor.jsonl").write_text(json.dumps({
+                "v": 1, "step": "conductor", "event": "end", "for": "build", "exit": 0, "role": "builder"}) + "\n")
+            outbox = run_dir / "outbox.jsonl"
+            queued = json.dumps({"op": "api", "path": "repos/o/r/issues/7/comments",
+                                 "body": {"body": f"<!-- jflow:notes v1 sha={head} -->\nnote\n"},
+                                 "missing": False, "method": None}) + "\n"
+            outbox.write_text(queued)
+            res = self.conduct(target="#3")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("closed PR #7", res.stderr)
+            self.assertEqual(outbox.read_text(), queued)
+            self.assertEqual(self.calls(), [])
+            self.assertEqual([c for c, _ in self.gh_calls() if "-X" in c or c[0] == "pr"], [])
+
+        with self.subTest("open same-repo draft jflow/3 PR allowed"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED)
+            self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "state": "open", "draft": True})
+            res = self.conduct(target="#3")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual([s["step"] for s in self.steps_seen()], ["check", "done"])
+            self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")
+
+    def test_github_head_sha_freshness(self):
+        """#2 Row 2: check head-SHA freshness before check and right before sync for check/pr ready, while allowing
+        unpushed local fix commits ahead of the remote PR head."""
+        external_sha = "a" * 40
+        with self.subTest("remote PR head not ancestor before check"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED)
+            self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "head_sha": external_sha,
+                                     "state": "open", "draft": True})
+            res = self.conduct(target="#3")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("stale head SHA", res.stderr)
+            self.assertEqual(self.calls(), [])
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            stale = self.lines("stale-head", path=log)
+            self.assertEqual(len(stale), 1)
+            self.assertEqual(stale[0]["phase"], "before-check")
+            outbox = log.parent / "outbox.jsonl"
+            self.assertFalse(outbox.exists() and outbox.read_text().strip())
+
+        with self.subTest("remote PR head advances while check runs"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED, advance_pr_head={"check": external_sha})
+            self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "state": "open", "draft": True})
+            res = self.conduct(target="#3")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("stale head SHA", res.stderr)
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            stale = self.lines("stale-head", path=log)
+            self.assertEqual(len(stale), 1)
+            self.assertEqual(stale[0]["phase"], "before-sync")
+            outbox = log.parent / "outbox.jsonl"
+            self.assertTrue(outbox.exists() and outbox.read_text().strip())
+            state = json.loads((self.tmp / "gh.json").read_text())
+            self.assertEqual(state["comments"].get("7", []), [])
+
+        with self.subTest("local HEAD changes during check"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED, commit_during_check=True)
+            self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "state": "open", "draft": True})
+            res = self.conduct(target="#3")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("stale head SHA", res.stderr)
+            self.assertIn("local HEAD changed", res.stderr)
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            self.assertEqual(len(self.lines("stale-head", path=log)), 1)
+            self.assertTrue((log.parent / "outbox.jsonl").read_text().strip())
+
+        with self.subTest("remote PR head advances while done runs before pr ready"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED, advance_pr_head={"done": external_sha})
+            self.gh_add_code_and_pr({"number": 7, "head": "jflow/3", "state": "open", "draft": True})
+            res = self.conduct(target="#3")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("stale head SHA", res.stderr)
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            self.assertEqual(len(self.lines("stale-head", path=log)), 1)
+            self.assertTrue((log.parent / "outbox.jsonl").read_text().strip())
+            state = json.loads((self.tmp / "gh.json").read_text())
+            self.assertTrue(state["pulls"][0]["draft"])
+
+        with self.subTest("normal build check fix check done with unpushed fix commit"):
+            self.setUp()
+            self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+            res = self.conduct(target="#3")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual([s["step"] for s in self.steps_seen()], ["build", "check", "fix", "check", "done"])
+            log = self.repo / ".git/jflow/3/conductor.jsonl"
+            self.assertEqual(self.lines("stale-head", path=log), [])
+            self.assert_gh_clean(log)
+
+    def test_steering_starter_guard_on_answer(self):
+        """#2 Row 3: persist starter on first start and enforce starter-only steering on --answer."""
+        cfg = self.tmp / "steering.json"
+        cfg.write_text(json.dumps({
+            "schema_version": 1, "transport": "headless",
+            "steering": {"service_accounts": ["svc-foreman"]},
+        }))
+        self.env["CONDUCTOR_CONFIG"] = str(cfg)
+        self.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- check it\n",
+                     checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
+        res = self.conduct("--actor", "alice")
+        self.assertEqual(res.returncode, 2, res.stderr)
+        starter_path = self.repo / ".git/jflow" / SLUG / "starter.json"
+        self.assertTrue(starter_path.exists())
+        self.assertEqual(json.loads(starter_path.read_text())["actor"], "alice")
+
+        # 1-4: bob, bot patterns, empty --actor "", and allowlisted service account with JFLOW_GH_LOCAL=1 all fail.
+        calls_before = self.calls()
+        for label, extra_args, extra_env, expected in [
+            ("non-starter bob", ("--actor", "bob"), {}, "bob"),
+            ("bot [bot]", ("--actor", "dependabot[bot]"), {}, "bot"),
+            ("bot app/", ("--actor", "app/github-actions"), {}, "bot"),
+            ("empty --actor", ("--actor", ""), {}, "--actor"),
+            ("service account under JFLOW_GH_LOCAL=1", ("--actor", "svc-foreman"), {"JFLOW_GH_LOCAL": "1"}, "JFLOW_GH_LOCAL"),
+        ]:
+            with self.subTest(label):
+                saved = dict(self.env)
+                try:
+                    self.env.update(extra_env)
+                    r = self.conduct("--answer", "yes", *extra_args)
+                finally:
+                    self.env = saved
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(expected, r.stderr)
+                self.assertNotIn("Yes:", self.notes())
+                self.assertEqual(self.calls(), calls_before)
+                self.assertEqual(self.lines("answer"), [])
+
+        # 5: clean allowlisted service account advances past gate to done wait point.
+        r = self.conduct("--answer", "yes", "--actor", "svc-foreman")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("Yes: gate", self.notes())
+        self.assertIn("Yes: done", r.stdout)
+
+        # 6: recorded starter alice advances past done to exit 0.
+        r = self.conduct("--answer", "yes", "--actor", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Yes: done", self.notes())
+
+        # Unidentified GitHub actor (gh api user returns {}) is rejected before answering.
+        with self.subTest("unidentified gh user rejected"):
+            self.setUp()
+            self.env["CONDUCTOR_CONFIG"] = str(cfg)
+            self.gh_fixture(constraints="- Gate: deploy", checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
+            self.assertEqual(self.conduct("--actor", "alice", target="#3").returncode, 2)
+            state = json.loads((self.tmp / "gh.json").read_text())
+            state["user"] = ""
+            (self.tmp / "gh.json").write_text(json.dumps(state))
+            r = self.conduct("--answer", "yes", target="#3")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("could not be identified", r.stderr)
+            self.assertEqual(self.notes_posted(), [])
+
+    def test_github_gate_label_sync(self):
+        """#2 Row 4: add gate label on exit 2 in GitHub mode, remove on cleared --answer resume and exit 0, and
+        make zero label writes on exit 1, when unset, or in file mode."""
+        def label_writes():
+            return [c for c, _ in self.gh_calls()
+                    if len(c) >= 2 and c[0] == "api" and "/labels" in c[1] and "-X" in c]
+
+        with self.subTest("flag --gate-label exit 2 add then --answer yes remove and exit 0"):
+            self.setUp()
+            self.gh_fixture(constraints="- Gate: deploy", checks=[["PROVED", "WAITING"], ["PROVED", "PROVED"]])
+            r1 = self.conduct("--gate-label", "needs-human", target="#3")
+            self.assertEqual(r1.returncode, 2, r1.stderr)
+            state = json.loads((self.tmp / "gh.json").read_text())
+            self.assertEqual(state["issues"]["3"].get("labels"), ["needs-human"])
+            self.assertTrue(any("POST" in c for c in label_writes()))
+            r2 = self.conduct("--gate-label", "needs-human", "--answer", "yes", target="#3")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            state = json.loads((self.tmp / "gh.json").read_text())
+            self.assertEqual(state["issues"]["3"].get("labels"), [])
+            self.assertTrue(any("DELETE" in c for c in label_writes()))
+
+        with self.subTest("config labels.gate_label on check-cap stop and --answer B clear"):
+            self.setUp()
+            cfg = self.tmp / "labels.json"
+            cfg.write_text(json.dumps({"schema_version": 1, "transport": "headless",
+                                       "labels": {"gate_label": "needs-human"}}))
+            self.env["CONDUCTOR_CONFIG"] = str(cfg)
+            self.gh_fixture(checks=[["BROKEN", "PROVED"]] * 3 + ALL_PROVED)
+            r1 = self.conduct(target="#3")
+            self.assertEqual(r1.returncode, 2, r1.stderr)
+            self.assertEqual(json.loads((self.tmp / "gh.json").read_text())["issues"]["3"].get("labels"),
+                             ["needs-human"])
+            r2 = self.conduct("--answer", "B", target="#3")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(json.loads((self.tmp / "gh.json").read_text())["issues"]["3"].get("labels"), [])
+
+        with self.subTest("step failure exit 1 makes 0 label writes"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED, fail=["build"])
+            r = self.conduct("--gate-label", "needs-human", target="#3")
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(label_writes(), [])
+
+        with self.subTest("exit 2 without gate label makes 0 label writes"):
+            self.setUp()
+            self.gh_fixture(constraints="- Gate: deploy", checks=[["PROVED", "WAITING"]])
+            r = self.conduct(target="#3")
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertEqual(label_writes(), [])
+
+        with self.subTest("file mode exit 2 makes 0 label writes"):
+            self.setUp()
+            self.env["GH_LOG"] = str(self.tmp / "gh.jsonl")
+            self.fixture(constraints="- Gate: deploy", checks=[["PROVED", "WAITING"]])
+            r = self.conduct("--gate-label", "needs-human")
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertEqual(self.gh_calls(), [])
+
+    def test_foreman_config_and_cli_validation(self):
+        """#2 Row 5: invalid labels/steering config, bad/secret-like --actor/--gate-label, and pairing --check with
+        --actor or --gate-label all exit 1 before any step or probe without echoing secrets."""
+        secret = "sk-ant-" + "12345" * 5
+        gh_secret = "ghp_" + "123456" * 6
+        self.acp_config()
+        self.fixture(checks=ALL_PROVED)
+        self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gh", "gitleaks")
+
+        bad_configs = [
+            ({"labels": []}, "labels"),
+            ({"labels": {"unknown": "x"}}, "labels.unknown"),
+            ({"labels": {"gate_label": 123}}, "labels.gate_label"),
+            ({"labels": {"gate_label": ""}}, "labels.gate_label"),
+            ({"labels": {"gate_label": "a\nb"}}, "labels.gate_label"),
+            ({"labels": {"gate_label": secret}}, "labels.gate_label"),
+            ({"steering": []}, "steering"),
+            ({"steering": {"unknown": []}}, "steering.unknown"),
+            ({"steering": {"service_accounts": "alice"}}, "steering.service_accounts"),
+            ({"steering": {"service_accounts": [123]}}, "steering.service_accounts"),
+            ({"steering": {"service_accounts": [""]}}, "steering.service_accounts"),
+            ({"steering": {"service_accounts": ["a\nb"]}}, "steering.service_accounts"),
+            ({"steering": {"service_accounts": [gh_secret]}}, "steering.service_accounts"),
+        ]
+        for override, expected in bad_configs:
+            with self.subTest(config=override):
+                cfg = self.tmp / "bad.json"
+                cfg.write_text(json.dumps({"schema_version": 1, "transport": "headless", **override}))
+                r = self.conduct("--config", str(cfg))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(expected, r.stderr)
+                self.assertNotIn(secret, r.stdout + r.stderr)
+                self.assertNotIn(gh_secret, r.stdout + r.stderr)
+
+        bad_flags = [
+            (("--actor", ""), "--actor"),
+            (("--actor", "   "), "--actor"),
+            (("--actor", "alice\nbob"), "--actor"),
+            (("--actor", secret), "--actor"),
+            (("--gate-label", ""), "--gate-label"),
+            (("--gate-label", "a\nb"), "--gate-label"),
+            (("--gate-label", gh_secret), "--gate-label"),
+        ]
+        for flags, expected in bad_flags:
+            with self.subTest(flags=flags):
+                r = self.conduct(*flags)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(expected, r.stderr)
+                self.assertNotIn(secret, r.stdout + r.stderr)
+                self.assertNotIn(gh_secret, r.stdout + r.stderr)
+
+        for flags in (("--actor", "alice"), ("--actor", secret),
+                      ("--gate-label", "needs-human"), ("--gate-label", gh_secret)):
+            with self.subTest(check_flags=flags):
+                r = self.run_check("--repo", str(self.repo), *flags)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("--check cannot be used with", r.stderr)
+                self.assertIn(flags[0], r.stderr)
+                self.assertNotIn(secret, r.stdout + r.stderr)
+                self.assertNotIn(gh_secret, r.stdout + r.stderr)
+
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.acp_calls(), [])
+
+    def test_foreman_config_defaults_and_skill_docs(self):
+        """#2 Row 6: config.json ships disabled defaults for labels and steering, and SKILL.md documents every new
+        guard, flag, and config key."""
+        cfg = json.loads((conductor.SKILL / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["labels"], {"gate_label": None})
+        self.assertEqual(cfg["steering"], {"service_accounts": []})
+        skill_doc = (conductor.SKILL / "SKILL.md").read_text(encoding="utf-8")
+        for want in ("--actor", "--gate-label", "service_accounts", "gate_label", "fork pull request",
+                     "Head-SHA freshness", "stale-head", "starter.json"):
+            self.assertIn(want, skill_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

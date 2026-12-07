@@ -42,16 +42,20 @@ Done when the script exits. Report its last line to the human as it stands:
 From a terminal, alias the script as `conductor`. Only one conductor runs on a run at a time, as
 *Is it running?* below says.
 
-Two optional flags label each step's usage record, as *Usage* under *How each step runs* says:
+Four optional flags control usage metadata, steering identity, and Kanban gate labels:
 
 - `--lane LANE` names the lane the run belongs to, such as `jflow`. It must be one non-empty line
   that does not look like a secret. Without it, the records have no `lane`.
 - `--selection-policy POLICY` says how the seats were chosen: `incumbent`, `challenger`, `fallback`
   or `manual`. A step that fell back from its primary seat records `fallback` whatever the flag
   says. Without the flag, only such a step has a `selection_policy`.
+- `--actor ACTOR` names the caller for starter persistence and `--answer` steering checks, as
+  *Steering guard* below says. It must be one non-empty line that does not look like a secret.
+- `--gate-label LABEL` names the GitHub issue label synced on exit 2 human stops, overriding
+  `labels.gate_label`. It must be one non-empty line that does not look like a secret.
 
-A bad value for either flag exits 1 before any step runs. The error never repeats a secret-like
-`--lane`.
+A bad value for any of these flags exits 1 before any step runs. The error never repeats a
+secret-like value.
 
 ## Preflight check
 
@@ -72,13 +76,13 @@ during `session/new`.
 
 A `#N` or issue URL target forces GitHub mode. Without a target, `--check` reads `$JFLOW_CONFIG`
 anchored to the caller's working directory first, and then falls back to `git config jflow.mode`.
-Pairing `--check` with run-only flags such as `--answer`, `--lane`, `--selection-policy`, or
-`--events` exits 1 before probing.
+Pairing `--check` with run-only flags such as `--answer`, `--lane`, `--selection-policy`,
+`--events`, `--actor`, or `--gate-label` exits 1 before probing.
 
 The report prints:
 
-- Effective conductor config: `transport`, resolved `sandbox` settings for the target repo, and
-  `jev`.
+- Effective conductor config: `transport`, resolved `sandbox` settings for the target repo, `jev`,
+  `labels.gate_label`, and `steering.service_accounts`.
 - Resolved `jflow` mode and seats for `build`, `check`, `done`, their fallbacks, and
   `other_vendor` when `different_vendors` is true, with each mapped CLI.
 - Working tree cleanliness from `git status --porcelain --untracked-files=all`.
@@ -167,6 +171,27 @@ In jflow's issue and pull request mode the run lives in GitHub comments, and the
   once, without `--confirmed`. Sync posts the comments, opens, edits or readies the pull request,
   and pushes `jflow/<issue>` after a `gitleaks` scan. On a repo that sets `confirm_public_writes`,
   sync stops on a public repo, and so does conductor.
+- **Pull request and fork guard.** Before running any step against an existing linked pull request,
+  before posting a `Yes:` note, and before syncing queued writes, conductor inspects the pull
+  request live via `gh`. It refuses closed or merged pull requests, fork pull requests where
+  `head.repo` is missing or differs from the base repository, and draft pull requests whose head
+  branch is not `jflow/<issue>`, exiting 1 without running the step or syncing `outbox.jsonl`. It
+  allows the run's own open same-repo draft `jflow/<issue>` pull request during `build`, `check`,
+  `fix`, and `done`.
+- **Head-SHA freshness.** Before `check` runs on a linked pull request, conductor checks via `gh`
+  and `git` that the remote head SHA equals or is an ancestor of local `HEAD`, refusing diverged or
+  externally advanced remote heads with exit 1. Right before `jflow.py sync` after `check`, and
+  before syncing `pr ready` at `done` or queued receipts on a rerun, it re-checks live remote head
+  SHA and local `HEAD`. If the remote head moved externally or local `HEAD` changed during `check`,
+  it refuses to sync, logs a `"event": "stale-head"` line in `conductor.jsonl`, leaves
+  `outbox.jsonl` unsent, and exits 1. Normal `build`, `check`, `fix`, `check`, `done` cycles where
+  `fix` adds unpushed local commits on top of the remote pull request head stay allowed.
+- **Kanban gate-label sync.** Off by default: the skill's `config.json` ships
+  `"labels": {"gate_label": null}`. Set `labels.gate_label` in `--config` or `$CONDUCTOR_CONFIG`,
+  or pass `--gate-label LABEL`, to opt in. In GitHub mode when set, conductor adds the label to the
+  issue on exit 2 human stops, removes it when `--answer` clears the stop and on exit 0, and leaves
+  labels untouched on exit 1 errors, when unset, and in file mode. Unknown keys, non-string or
+  multiline values, or secret-like values in `labels` exit 1 before any step or probe.
 - **Failures.** A failed `stage` stops with exit 1 before the step starts. A failed `sync` stops
   with exit 1, prints the error and how many writes remain queued, and keeps `outbox.jsonl`. Fix
   the cause and rerun: conductor sees the queued writes after a step that exited 0 and syncs them
@@ -210,6 +235,25 @@ there. The builder writes the line the reply stands for, such as a `## Accepted`
 on. The reply counts once: if the stop is still there after the builder ends, conductor stops with
 exit 2 again. A blank `--answer`, or an `--answer` when `jflow.py next` is not stopped for the human,
 exits 1 and starts no session. Jev is never asked at these stops.
+
+## Steering guard
+
+Conductor persists the run's starter identity in `<git-dir>/jflow/<id>/starter.json` on first start
+from `--actor`, or else the authenticated `gh` user in GitHub mode or the local OS user in file
+mode. On `--answer`, it resolves the caller actor the same way and exits 1 before recording or
+sending the answer if any of these hold:
+
+- The caller actor is empty or cannot be identified.
+- The actor matches a bot pattern such as `*[bot]`, `app/*`, `bot/*`, or `bot`.
+- The process runs under sandbox or system markers such as `JFLOW_GH_LOCAL=1`, `CONDUCTOR_SANDBOX`,
+  `CODEX_SANDBOX`, `CLAUDE_SANDBOX`, `COPILOT_SANDBOX`, or `INITIAL_AGENT_MODE=permission-profile:conductor`.
+- The actor matches neither the recorded starter nor an allowlisted non-sandbox account in
+  `steering.service_accounts`.
+
+The skill's `config.json` ships `"steering": {"service_accounts": []}`. Add clean non-bot service
+accounts under `steering.service_accounts` in `--config` or `$CONDUCTOR_CONFIG` when an outer
+automation legitimately forwards human replies. Unknown keys, non-list or non-string entries,
+multiline entries, or secret-like values in `steering` exit 1 before any step or probe.
 
 ## Let Jev approve a wait point
 

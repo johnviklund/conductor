@@ -3,6 +3,7 @@
 
   conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT] [--events json]
                [--lane LANE] [--selection-policy incumbent|challenger|fallback|manual]
+               [--actor ACTOR] [--gate-label LABEL]
   conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error, and
@@ -33,9 +34,14 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+try:
+    import pwd
+except ImportError:  # non-POSIX
+    pwd = None
 
 SKILL = Path(__file__).resolve().parents[1]
 CLIS = ("claude", "codex", "copilot", "antigravity")
@@ -44,6 +50,10 @@ LOG_DAYS = 7
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # jflow's GitHub mode targets: #N, or an issue URL, as jflow_gh.py reads them.
 ISSUE = re.compile(r"#(\d+)|https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)/?")
+ISSUE_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)/?")
+SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+RECEIPT_SHA_RE = re.compile(r"<!--\s*jflow:receipt\b[^>]*\bsha=([0-9a-fA-F]{7,40})\b")
+SANDBOX_ENV_MARKERS = ("JFLOW_GH_LOCAL", "CONDUCTOR_SANDBOX", "CODEX_SANDBOX", "CLAUDE_SANDBOX", "COPILOT_SANDBOX")
 # What claude, codex, copilot and agy print when the model is unknown or not allowed for this account.
 REJECTED = re.compile(r"invalid model selection|unrecognized_model|issue with the selected model|model is not supported"
                       r"|model_not_found|\bmodel\b[^\n]{0,80}\bnot available", re.I)
@@ -228,18 +238,59 @@ def find_jflow(explicit):
     raise Stop(1, "cannot find jflow's scripts/jflow.py; pass --jflow or set CONDUCTOR_JFLOW")
 
 
+def validate_single_line(label, value):
+    """Return an error message when value is not one non-empty non-secret line, else None; never echoes secrets."""
+    if not isinstance(value, str) or not value.strip() or value.splitlines() != [value]:
+        return f"{label} must be one non-empty line"
+    if SECRET.search(value):
+        return f"{label} looks like a secret, so it is refused"
+    return None
+
+
+def is_bot_actor(actor):
+    low = actor.strip().lower()
+    return low == "bot" or low.endswith("[bot]") or low.startswith(("app/", "bot/"))
+
+
+def sandbox_context_marker(env=None):
+    env = os.environ if env is None else env
+    for key in SANDBOX_ENV_MARKERS:
+        val = env.get(key, "").strip()
+        if val and val.lower() not in ("0", "false", "no"):
+            return f"{key}={val}"
+    if env.get("INITIAL_AGENT_MODE") == CODEX_MODE:
+        return f"INITIAL_AGENT_MODE={CODEX_MODE}"
+    return None
+
+
+def local_os_user():
+    for key in ("USER", "LOGNAME"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    if pwd is not None:
+        try:
+            return pwd.getpwuid(os.getuid()).pw_name.strip()
+        except (KeyError, OSError):
+            pass
+    return ""
+
+
 def load_config(explicit):
     config = json.loads((SKILL / "config.json").read_text(encoding="utf-8"))
+    config.setdefault("labels", {"gate_label": None})
+    config.setdefault("steering", {"service_accounts": []})
     path = explicit or os.environ.get("CONDUCTOR_CONFIG")
     if path:
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise Stop(1, f"{path}: cannot read valid config JSON")
-        if (not isinstance(data, dict) or data.get("schema_version") != 1
-                or not all(isinstance(data.get(k, {}), dict) for k in ("clis", "jev", "sandbox"))):
-            raise Stop(1, f"{path}: needs schema_version 1, an object of clis and, if given, objects jev and sandbox")
-        for key in ("clis", "jev", "sandbox"):
+        if not isinstance(data, dict) or data.get("schema_version") != 1:
+            raise Stop(1, f"{path}: needs schema_version 1")
+        for key in ("clis", "jev", "sandbox", "labels", "steering"):
+            if key in data and not isinstance(data[key], dict):
+                raise Stop(1, f"{path}: {key} must be an object")
             config[key].update(data.get(key, {}))
         config["transport"] = data.get("transport", config["transport"])
     if config["transport"] not in TRANSPORTS:
@@ -258,6 +309,26 @@ def load_config(explicit):
             or not isinstance(jev["model"], str) or not jev["model"]
             or isinstance(act, bool) or not isinstance(act, (int, float)) or not 0 <= act <= 1):
         raise Stop(1, "jev config needs exactly enabled (true or false), model (a name) and act_above (0 to 1)")
+    labels = config["labels"]
+    bad_labels = sorted(set(labels) - {"gate_label"})
+    if bad_labels:
+        raise Stop(1, f"labels.{bad_labels[0]} is not a labels key; use gate_label")
+    gate_label = labels.get("gate_label")
+    if gate_label is not None:
+        err = validate_single_line("labels.gate_label", gate_label)
+        if err:
+            raise Stop(1, err)
+    steering = config["steering"]
+    bad_steering = sorted(set(steering) - {"service_accounts"})
+    if bad_steering:
+        raise Stop(1, f"steering.{bad_steering[0]} is not a steering key; use service_accounts")
+    accounts = steering.get("service_accounts")
+    if not isinstance(accounts, list):
+        raise Stop(1, "steering.service_accounts must be a list of non-empty strings")
+    for item in accounts:
+        err = validate_single_line("steering.service_accounts", item)
+        if err:
+            raise Stop(1, err)
     return config
 
 
@@ -468,6 +539,7 @@ class Conductor:
             raise Stop(1, f"{a.repo} is not a git repository")
         self.slug, self.answer = a.slug, a.answer
         self.lane, self.policy = a.lane, a.selection_policy
+        self.actor = getattr(a, "actor", None)
         self.events, self.event_out = getattr(a, "events", "plain"), sys.stdout
         if os.environ.get("JFLOW_CONFIG"):
             # Steps run in the repo, so a path relative to here must reach them absolute, or they lose its mode.
@@ -479,11 +551,18 @@ class Conductor:
         # GitHub mode keeps no .jflow/ files on the branch: the log sits in the git dir, beside jflow's drive.py.
         # #03 and #3 are one issue to jflow, so they share one folder and one lock.
         state = Path(git_dir) / "jflow" / (str(int(issue[1] or issue[2])) if issue else a.slug)
+        self.state = state
+        self.starter_path = state / "starter.json"
         self.run = state if self.gh else self.repo / ".jflow" / a.slug
         # First of all the run's writes, so a refused second conductor changes nothing.
         self.lock = take_lock(state / "conductor.lock", a.slug, self.repo)
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
+        gate_label = getattr(a, "gate_label", None)
+        if gate_label is None:
+            gate_label = self.config["labels"]["gate_label"]
+        self.gate_label = gate_label.strip() if gate_label is not None else None
+        self._gh_target = None
         # The git dir and the common dir are the same folder outside a linked worktree.
         self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}),
                                   common if common != git_dir else None)
@@ -550,6 +629,259 @@ class Conductor:
     def queued(self):
         return [l for l in self.outbox.read_text(encoding="utf-8").splitlines() if l.strip()] if self.outbox.exists() else []
 
+    def outbox_items(self):
+        items = []
+        for line in self.queued():
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                items.append(item)
+        return items
+
+    def gh_api(self, path, body=None, method=None, missing=False):
+        """Run gh api with conductor's own GitHub access and parse its JSON response."""
+        if body is not None:
+            write = ["-X", method or "POST", "--input", "-"]
+        elif method:
+            write = ["-X", method]
+        else:
+            write = ["--paginate"]
+        try:
+            res = subprocess.run(["gh", "api", path, *write], capture_output=True, text=True, cwd=self.repo,
+                                 input=None if body is None else json.dumps(body))
+        except OSError:
+            raise Stop(1, "gh is not found on PATH")
+        if res.returncode:
+            if missing and re.search(r"HTTP 40[34]|Not Found", res.stderr, re.I):
+                return None
+            detail = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}").splitlines()[0]
+            raise Stop(1, f"gh api {path} failed: {detail}")
+        pages, out, idx = [], res.stdout.strip(), 0
+        try:
+            while idx < len(out):
+                page, idx = json.JSONDecoder().raw_decode(out, idx)
+                pages.append(page)
+                idx = len(out) - len(out[idx:].lstrip())
+        except ValueError:
+            raise Stop(1, f"gh api {path}: response is not valid JSON")
+        return [x for p in pages for x in p] if pages and isinstance(pages[0], list) else (pages or [{}])[0]
+
+    def read_snapshot(self):
+        path = self.run / "snapshot.json"
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def snapshot_pr(self):
+        snap = self.read_snapshot()
+        pr = snap.get("pr") if snap else None
+        return pr if isinstance(pr, int) else None
+
+    def gh_target(self):
+        """Resolve and cache (nwo, issue_number) in GitHub mode."""
+        if self._gh_target is not None:
+            return self._gh_target
+        snap = self.read_snapshot()
+        if snap and snap.get("nwo") and isinstance(snap.get("issue"), int):
+            self._gh_target = (snap["nwo"], snap["issue"])
+            return self._gh_target
+        url = ISSUE_URL.fullmatch(self.slug)
+        if url:
+            info = self.gh_api(f"repos/{url.group(1)}")
+            nwo = (info.get("full_name") if isinstance(info, dict) else None) or url.group(1)
+            self._gh_target = (nwo, int(url.group(2)))
+            return self._gh_target
+        info = self.gh_api("repos/{owner}/{repo}")
+        nwo = info.get("full_name") if isinstance(info, dict) else None
+        if not nwo:
+            raise Stop(1, "gh api repos/{owner}/{repo} returned no full_name")
+        m = ISSUE.fullmatch(self.slug)
+        if m:
+            issue = int(m[1] or m[2])
+        else:
+            issues = self.gh_api(f"repos/{nwo}/issues?state=all&per_page=100") or []
+            issue = min((i["number"] for i in issues if isinstance(i, dict)
+                         and i.get("title") == f"jflow: {self.slug}" and "pull_request" not in i), default=None)
+        self._gh_target = (nwo, issue)
+        return self._gh_target
+
+    def find_linked_pr(self, nwo, issue):
+        """Find the linked pull request number for issue, matching jflow's lookup plus cross-referenced draft PRs."""
+        snap_pr = self.snapshot_pr()
+        if snap_pr is not None:
+            return snap_pr
+        head = f"jflow/{issue}"
+        owner = nwo.split("/")[0]
+        found = self.gh_api(f"repos/{nwo}/pulls?state=all&per_page=100&head={owner}:{head}") or []
+        if not any(isinstance(p, dict) and p.get("state") == "open" for p in found):
+            timeline = self.gh_api(f"repos/{nwo}/issues/{issue}/timeline?per_page=100") or []
+            for e in timeline:
+                if not isinstance(e, dict):
+                    continue
+                source = (e.get("source") or {}).get("issue") or {}
+                if (e.get("event") == "cross-referenced" and "pull_request" in source
+                        and (source.get("repository") or {}).get("full_name", nwo).lower() == nwo.lower()):
+                    pr = self.gh_api(f"repos/{nwo}/pulls/{source['number']}")
+                    if not isinstance(pr, dict) or not pr.get("number"):
+                        continue
+                    pr_head = pr.get("head")
+                    pr_ref = pr_head.get("ref") if isinstance(pr_head, dict) else pr_head
+                    pr_body = pr.get("body") or ""
+                    closes_issue = bool(re.search(rf"\bcloses\s+#{issue}\b", pr_body, re.I))
+                    if pr_ref == head or (pr.get("draft") and pr.get("state") == "open" and closes_issue):
+                        found.append(pr)
+        valid = [p for p in found if isinstance(p, dict) and isinstance(p.get("number"), int)]
+        if not valid:
+            return None
+        return max(valid, key=lambda p: (p.get("state") == "open", p["number"]))["number"]
+
+    def guard_pr(self, pr_num=None):
+        """Inspect a linked GitHub PR live and refuse closed, merged, fork, or wrong-branch PRs."""
+        nwo, issue = self.gh_target()
+        if not nwo or not issue:
+            return None
+        pr_num = pr_num if pr_num is not None else self.find_linked_pr(nwo, issue)
+        if pr_num is None:
+            return None
+        pr = self.gh_api(f"repos/{nwo}/pulls/{pr_num}")
+        if not isinstance(pr, dict):
+            raise Stop(1, f"refusing PR #{pr_num}: unexpected pull request response")
+        merged = bool(pr.get("merged")) or bool(pr.get("merged_at"))
+        state = (pr.get("state") or "").lower()
+        if merged:
+            raise Stop(1, f"refusing merged PR #{pr_num}: pull request is already merged")
+        if state != "open":
+            raise Stop(1, f"refusing closed PR #{pr_num}: pull request state is {state or 'unknown'}")
+        head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+        head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else None
+        head_full = (head_repo.get("full_name") if head_repo else None) or ""
+        base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+        base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else None
+        base_full = (base_repo.get("full_name") if base_repo else None) or nwo
+        if not head_full or head_full.lower() != base_full.lower() or head_full.lower() != nwo.lower():
+            raise Stop(1, f"refusing fork PR #{pr_num}: head repo {head_full or '<missing>'} differs from {base_full}")
+        expected_ref = f"jflow/{issue}"
+        head_ref = head.get("ref") or ""
+        if head_ref != expected_ref:
+            kind = "draft PR" if pr.get("draft") else "PR"
+            raise Stop(1, f"refusing {kind} #{pr_num}: head branch {head_ref or '<missing>'} is not {expected_ref}")
+        return {"number": pr_num, "nwo": nwo, "issue": issue,
+                "head_sha": head.get("sha") or "", "draft": bool(pr.get("draft"))}
+
+    def is_ancestor(self, ancestor, descendant):
+        if not ancestor or not SHA_RE.fullmatch(ancestor):
+            return False
+        res = subprocess.run(["git", "-C", str(self.repo), "merge-base", "--is-ancestor", ancestor, descendant],
+                             capture_output=True, text=True)
+        return res.returncode == 0
+
+    def check_head_freshness(self, step, phase, pr_info, local_head, expected_remote=None, expected_local=None):
+        remote_sha = pr_info["head_sha"]
+        pr_num = pr_info["number"]
+        reason = None
+        if expected_local is not None and local_head != expected_local:
+            reason = f"local HEAD changed during {step} ({expected_local[:12]} -> {local_head[:12]})"
+        elif expected_remote is not None and remote_sha != expected_remote:
+            reason = f"remote PR #{pr_num} head moved externally ({expected_remote[:12]} -> {(remote_sha or '<missing>')[:12]})"
+        elif not self.is_ancestor(remote_sha, local_head):
+            reason = f"remote PR #{pr_num} head {remote_sha or '<missing>'} is not an ancestor of local HEAD {local_head}"
+        if reason:
+            self.log("stale-head", phase=phase, pr=pr_num, remote_sha=remote_sha or None, local_head=local_head,
+                     **({"expected_remote_sha": expected_remote} if expected_remote is not None else {}),
+                     **({"expected_local_head": expected_local} if expected_local is not None else {}),
+                     **{"for": step})
+            left = f"; queued writes remain in {self.outbox}" if self.queued() else ""
+            raise Stop(1, f"stale head SHA on PR #{pr_num}: {reason}{left}")
+
+    def guard_before_sync(self, step, pr_before=None, head_before=None):
+        pr_now = self.guard_pr(pr_num=pr_before["number"] if pr_before else None)
+        if pr_now is None:
+            return
+        items = self.outbox_items()
+        receipt_shas = [m.group(1) for it in items if it.get("op") == "api"
+                        for m in [RECEIPT_SHA_RE.search(((it.get("body") or {}).get("body") or ""))] if m]
+        has_ready = any(it.get("op") == "pr" and it.get("do") == "ready" for it in items)
+        if step == "check" or receipt_shas or has_ready:
+            head_now = self.git(self.repo, "rev-parse", "HEAD")
+            expected_local = head_before if step == "check" else (receipt_shas[-1] if receipt_shas else None)
+            expected_remote = pr_before["head_sha"] if pr_before is not None else None
+            self.check_head_freshness(step, "before-sync", pr_now, head_now,
+                                      expected_remote=expected_remote, expected_local=expected_local)
+
+    def resolve_actor(self):
+        if self.actor is not None:
+            return self.actor.strip()
+        if self.gh:
+            try:
+                data = self.gh_api("user", missing=True)
+            except Stop:
+                return ""
+            return (data.get("login") or "").strip() if isinstance(data, dict) else ""
+        return local_os_user()
+
+    def read_starter(self):
+        if not self.starter_path.exists():
+            return None
+        try:
+            data = json.loads(self.starter_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        actor = data.get("actor") if isinstance(data, dict) else None
+        return actor.strip() if isinstance(actor, str) and actor.strip() else None
+
+    def record_starter(self):
+        if self.read_starter():
+            return
+        actor = self.resolve_actor()
+        if not actor:
+            return
+        self.state.mkdir(parents=True, exist_ok=True)
+        payload = {"v": 1, "actor": actor,
+                   "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+        tmp = self.starter_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        os.replace(tmp, self.starter_path)
+
+    def check_steering_guard(self, require_starter=True):
+        marker = sandbox_context_marker()
+        if marker:
+            raise Stop(1, f"refusing --answer: steering is blocked in sandbox or system context ({marker})")
+        actor = self.resolve_actor()
+        if not actor:
+            raise Stop(1, "refusing --answer: caller actor could not be identified")
+        if is_bot_actor(actor):
+            raise Stop(1, f"refusing --answer: bot actor {actor!r} cannot steer a run")
+        allow = {s.strip().lower() for s in self.config["steering"]["service_accounts"]}
+        if actor.lower() in allow:
+            return actor
+        starter = self.read_starter()
+        if starter is None:
+            if not require_starter:
+                return None
+            raise Stop(1, f"refusing --answer: actor {actor!r} has no recorded starter and is not in steering.service_accounts")
+        if actor.lower() != starter.lower():
+            raise Stop(1, f"refusing --answer: actor {actor!r} is not starter {starter!r} or an allowlisted service account")
+        return actor
+
+    def sync_gate_label(self, add):
+        """In GitHub mode with a gate label configured, add or remove that label on the issue."""
+        if not (self.gh and self.gate_label):
+            return
+        nwo, issue = self.gh_target()
+        if not nwo or not issue:
+            return
+        if add:
+            self.gh_api(f"repos/{nwo}/issues/{issue}/labels", body={"labels": [self.gate_label]}, method="POST")
+        else:
+            encoded = urllib.parse.quote(self.gate_label, safe="")
+            self.gh_api(f"repos/{nwo}/issues/{issue}/labels/{encoded}", method="DELETE", missing=True)
+
     def unsynced(self):
         """A rerun's first look at the outbox: a step that exited 0 left it for a sync that failed, so sync it now;
         a failed step's writes are never sent. So are an interrupted one's: its start has no end after it."""
@@ -558,6 +890,7 @@ class Conductor:
         steps = [l for l in self.lines() if l.get("event") in ("start", "end")]
         if not steps or steps[-1]["event"] != "end" or steps[-1].get("exit") != 0:
             raise Stop(1, f"a failed step left queued GitHub writes in {self.outbox}; {KEPT}")
+        self.guard_before_sync("sync")
         print(f"Syncing the {len(self.queued())} queued writes a failed sync left.", flush=True)
         self.jflow_live("sync")
 
@@ -571,8 +904,20 @@ class Conductor:
         session_id = session_id or (None if acp or cli in ("codex", "antigravity") else str(uuid.uuid4()))
         fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
                   **{k: seat[k] for k in ("model", "vendor", "effort")}, "transport": "acp" if acp else "headless"}
+        pr_before, head_before = None, None
         if self.gh:
+            pr_before = self.guard_pr()
+            if pr_before and n["step"] == "check":
+                head_before = self.git(self.repo, "rev-parse", "HEAD")
+                self.check_head_freshness(n["step"], "before-check", pr_before, head_before)
             self.jflow_live("stage")  # before every step, so its snapshot is fresh
+            if pr_before is None:
+                snap_pr = self.snapshot_pr()
+                if snap_pr is not None:
+                    pr_before = self.guard_pr(pr_num=snap_pr)
+                    if n["step"] == "check":
+                        head_before = self.git(self.repo, "rev-parse", "HEAD")
+                        self.check_head_freshness(n["step"], "before-check", pr_before, head_before)
         self.log("start", session="resume" if resume else "fresh", **fields)
         self.emit("step_start", n, cli=cli, model=seat["model"], effort=seat["effort"], session_id=session_id)
         print(f"Start {n['step']}: {cli}{' over ACP' if acp else ''}, {seat['model']} at {seat['effort']}, "
@@ -622,6 +967,7 @@ class Conductor:
         if code == 0:
             self.usage(n, seat, active, tokens, policy)
         if self.gh and code == 0:
+            self.guard_before_sync(n["step"], pr_before, head_before)
             self.jflow_live("sync")
         elif self.gh and self.queued():
             raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
@@ -856,6 +1202,7 @@ class Conductor:
         words = " ".join(words.split())
         line = f'Yes: {point} · "{words}" · {dt.date.today().isoformat()}'
         if self.gh:
+            self.guard_pr()
             # The human's yes at this prompt, which says it posts to GitHub, is the approval a public repo needs.
             with tempfile.NamedTemporaryFile("w", suffix=".md", dir=self.logs, delete=False, encoding="utf-8") as f:
                 f.write(line + "\n")
@@ -925,7 +1272,11 @@ class Conductor:
         return None
 
     def drive(self):
-        before, first = None, True
+        before, first, answered_blocker = None, True, False
+        if self.answer is not None:
+            self.check_steering_guard(require_starter=False)
+        else:
+            self.record_starter()
         if self.gh:
             self.unsynced()
         while True:
@@ -933,8 +1284,13 @@ class Conductor:
             point = n.get("wait_point")
             if first and self.answer is not None and not n["blocker"]:
                 raise Stop(1, "--answer given, but jflow next is not stopped for the human")
+            if answered_blocker and not n["blocker"]:
+                self.sync_gate_label(add=False)
+                answered_blocker = False
             if n["blocker"]:
                 words = self.answer if first else None
+                if words is not None:
+                    self.check_steering_guard(require_starter=True)
                 # --answer stands for the whole invocation: Jev stays out of every later stop too.
                 approved = self.jev(point, n["blocker"]) if point and self.answer is None else None
                 if approved:
@@ -952,6 +1308,7 @@ class Conductor:
                     self.log("answer", point=None, words=words.strip())
                     self.step({"step": "accept", "n": None, "role": "builder", "session": "builder",
                                "command": ANSWER.format(slug=self.slug, blocker=n["blocker"], words=words.strip())})
+                    answered_blocker = True
                     before, first = None, False
                     continue
                 if words is None and point and sys.stdin.isatty():
@@ -966,6 +1323,8 @@ class Conductor:
                     if words.strip().lower() not in ("yes", "y"):
                         raise Stop(2, f"Not approved: the answer was not yes, so nothing was recorded. {ask}")
                     self.yes(point, words.strip())
+                    if self.answer is not None:
+                        self.sync_gate_label(add=False)
                     before, first = None, False
                     continue
                 raise Stop(2, ask)
@@ -982,6 +1341,11 @@ class Conductor:
 
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
+        if self.gh and self.gate_label and stop.code in (0, 2):
+            try:
+                self.sync_gate_label(add=stop.code == 2)
+            except Stop as failed:
+                return failed
         if stop.code == 0:
             # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone;
             # SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's log prefix.
@@ -1333,6 +1697,8 @@ def preflight(a):
     print(f"  sandbox.deny_read: {fmt(box['deny'])}")
     print(f"  sandbox.allow_unix_sockets: {fmt(box['sockets'])}")
     print(f"  jev: {'enabled' if jev['enabled'] else 'disabled'} (model {jev['model']}, act_above {jev['act_above']})")
+    print(f"  labels.gate_label: {config['labels']['gate_label'] or '(none)'}")
+    print(f"  steering.service_accounts: {fmt(config['steering']['service_accounts'])}")
     print("\njflow:")
     print(f"  mode: {'github' if gh else 'file'}")
     print(f"  different_vendors: {str(different_vendors).lower()}")
@@ -1481,10 +1847,15 @@ def main(argv_=None):
     parser.add_argument("--selection-policy", metavar="|".join(POLICIES),
                         help="how this run's seats were chosen, for each step's usage record; a step on a fallback "
                         "seat records fallback")
+    parser.add_argument("--actor", help="the caller identity for starter persistence and --answer steering checks, "
+                        "one non-empty line")
+    parser.add_argument("--gate-label", help="GitHub issue label added on exit 2 human stops and removed on "
+                        "cleared --answer resumes and exit 0")
     a = parser.parse_args(argv_)
     if a.check:
         disallowed = [flag for flag, val in (("--answer", a.answer), ("--lane", a.lane),
-                                             ("--selection-policy", a.selection_policy), ("--events", a.events))
+                                             ("--selection-policy", a.selection_policy), ("--events", a.events),
+                                             ("--actor", a.actor), ("--gate-label", a.gate_label))
                       if val is not None]
         if disallowed:
             print(f"--check cannot be used with {', '.join(disallowed)}", file=sys.stderr)
@@ -1508,13 +1879,14 @@ def main(argv_=None):
     if a.slug is None:
         parser.error("the following arguments are required: slug")
     a.events = a.events or "plain"
-    # jflow.py usage's rules, checked before any step: exit 1, and never echo a value that may be a secret.
+    # Checked before any step: exit 1, and never echo a value that may be a secret.
     bad = None
-    if a.lane is not None and (not a.lane.strip() or a.lane.splitlines() != [a.lane]):
-        bad = "--lane must be one non-empty line"
-    elif a.lane is not None and SECRET.search(a.lane):
-        bad = "--lane looks like a secret, so it is refused"
-    elif a.selection_policy is not None and a.selection_policy not in POLICIES:
+    for flag, val in (("--lane", a.lane), ("--actor", a.actor), ("--gate-label", a.gate_label)):
+        if val is not None:
+            bad = validate_single_line(flag, val)
+            if bad:
+                break
+    if not bad and a.selection_policy is not None and a.selection_policy not in POLICIES:
         bad = f"--selection-policy must be one of {', '.join(POLICIES)}"
     if bad:
         print(bad, file=sys.stderr)
