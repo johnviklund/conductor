@@ -141,6 +141,8 @@ for raw in sys.stdin:
     elif method == "session/set_config_option":
         if params["configId"] == "model" and params["value"] in scenario.get("reject", []):
             send({"id": rid, "error": {"code": -32602, "message": f"model {params['value']} is not available"}})
+        elif params["configId"] == "effort" and params["value"] in scenario.get("reject_effort", []):
+            send({"id": rid, "error": {"code": -32602, "message": f"effort {params['value']} is not available"}})
         else:
             session["model" if params["configId"] == "model" else "effort"] = params["value"]
             if params["configId"] == "model" and scenario.get("effort_reset"):
