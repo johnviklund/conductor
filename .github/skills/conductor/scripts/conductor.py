@@ -985,8 +985,9 @@ class Conductor:
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
         if stop.code == 0:
-            # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone.
-            prefixes = (f"conductor-{self.run.name}-", f"conductor-t-{tmp_tag(self.run)}-")
+            # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone;
+            # SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's log prefix.
+            prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
             prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
         elif any(self.logs.iterdir()):
             stop.reason += f"\nStep logs: {self.logs}"
@@ -1093,7 +1094,7 @@ def tmp_tag(run):
 def codex_tmpdir(run, fallback):
     """Private writable TMPDIR for one sandboxed Codex step: under /tmp (<= 40 chars) when /tmp is writable."""
     try:
-        return tempfile.mkdtemp(prefix=f"conductor-t-{tmp_tag(run)}-", dir="/tmp")
+        return tempfile.mkdtemp(prefix=f"conductor-_{tmp_tag(run)}-", dir="/tmp")
     except OSError:
         os.mkdir(fallback)
         return str(fallback)

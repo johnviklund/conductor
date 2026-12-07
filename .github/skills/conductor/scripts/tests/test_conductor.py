@@ -1520,8 +1520,11 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(profile["network"]["domains"], {"example.com": "allow"})
         self.assertEqual([k for k, v in profile["filesystem"].items() if v == "deny"], denied)
         self.assertEqual(profile["filesystem"][env["TMPDIR"]], "write")
-        self.assertTrue(env["TMPDIR"].startswith("/tmp/"), env["TMPDIR"])
-        self.assertLessEqual(len(env["TMPDIR"]), 40, env["TMPDIR"])
+        if self.slash_tmp_writable():
+            self.assertTrue(env["TMPDIR"].startswith("/tmp/"), env["TMPDIR"])
+            self.assertLessEqual(len(env["TMPDIR"]), 40, env["TMPDIR"])
+        else:
+            self.assertTrue(env["TMPDIR"].startswith(str(self.temp)), env["TMPDIR"])
         # Check-1 follow-up: codex-acp lists only the profiles its app-server starts with, so CODEX_PATH adds them.
         wrapper = starts["codex-acp"]["wrapper"]
         self.assertTrue(wrapper.startswith(f"#!/bin/sh\nexec {self.bin / 'codex'} \"$@\" -c "), wrapper)
@@ -2238,15 +2241,32 @@ class ConductorTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.calls(), [])
 
+    @staticmethod
+    def slash_tmp_writable():
+        try:
+            probe = tempfile.mkdtemp(prefix="conductor-probe-", dir="/tmp")
+        except OSError:
+            return False
+        os.rmdir(probe)
+        return True
+
     def test_codex_short_tmpdir_and_cleanup(self):
-        """#27 row 5: a sandboxed Codex step gets a writable TMPDIR under /tmp of at most 40 chars even when caller
-        TMPDIR exceeds 60 chars, deletes it on exit 0, and prunes stale conductor-t-* folders older than 7 days."""
+        """#27 row 5 and check-1 defects 1 & 2: a sandboxed Codex step gets a writable TMPDIR under /tmp of at most 40
+        chars when /tmp is writable (falling back to the log folder when /tmp is read-only), deletes it on exit 0,
+        prunes stale conductor-* folders older than 7 days, and leaves other runs' active TMPDIRs intact."""
+        # Check-1 defect 1: fallback works when /tmp is read-only.
+        fallback = self.tmp / "ro-fallback"
+        with unittest.mock.patch("conductor.tempfile.mkdtemp", side_effect=OSError(30, "Read-only file system")):
+            self.assertEqual(conductor.codex_tmpdir(self.repo / ".jflow" / SLUG, fallback), str(fallback))
+        self.assertTrue(fallback.is_dir())
         long_tmp = self.tmp / ("x" * 70)
         long_tmp.mkdir()
         self.assertGreater(len(str(long_tmp)), 60)
         self.env["TMPDIR"] = str(long_tmp)
-        stale = Path(tempfile.mkdtemp(prefix="conductor-t-stale000-", dir="/tmp"))
-        other = Path(tempfile.mkdtemp(prefix="conductor-t-fresh000-", dir="/tmp"))
+        writable_tmp = self.slash_tmp_writable()
+        prune_dir = Path("/tmp") if writable_tmp else long_tmp
+        stale = Path(tempfile.mkdtemp(prefix="conductor-_stale000-", dir=str(prune_dir)))
+        other = Path(tempfile.mkdtemp(prefix="conductor-_fresh000-", dir=str(prune_dir)))
         self.addCleanup(shutil.rmtree, stale, True)
         self.addCleanup(shutil.rmtree, other, True)
         old_time = time.time() - 8 * 86400
@@ -2257,14 +2277,28 @@ class ConductorTests(unittest.TestCase):
         codex_envs = [e for e in self.recorded_env() if e["bin"] == "codex"]
         self.assertEqual(len(codex_envs), 1)
         step_tmp = codex_envs[0]["env"]["TMPDIR"]
-        self.assertEqual(Path(step_tmp).parent, Path("/tmp"))
-        self.assertLessEqual(len(step_tmp), 40)
+        if writable_tmp:
+            self.assertEqual(Path(step_tmp).parent, Path("/tmp"))
+            self.assertLessEqual(len(step_tmp), 40)
+        else:
+            self.assertTrue(Path(step_tmp).is_relative_to(long_tmp), step_tmp)
         codex_call = next(c for c in self.calls() if c[0] == "codex")
         profile = next(a for a in codex_call if a.startswith("permissions.conductor="))
         self.assertIn(f'"{step_tmp}"="write"', profile)
         self.assertFalse(Path(step_tmp).exists(), f"{step_tmp} was not deleted on exit 0")
         self.assertFalse(stale.exists(), f"stale {stale} was not pruned")
         self.assertTrue(other.exists(), f"unrelated fresh {other} should stay")
+        # Check-1 defect 2: another run whose slug is t-<tag> or <tag> cannot collide with an active Codex TMPDIR.
+        if writable_tmp:
+            run_a = self.tmp / "a" / "demo"
+            active = Path(conductor.codex_tmpdir(run_a, self.tmp / "unused"))
+            self.addCleanup(shutil.rmtree, active, True)
+            for slug in (f"t-{conductor.tmp_tag(run_a)}", conductor.tmp_tag(run_a)):
+                obj = conductor.Conductor.__new__(conductor.Conductor)
+                obj.run, obj.gh, obj.log_path = self.tmp / "b" / slug, True, self.tmp / "no-log"
+                obj.log = lambda *a, **kw: None
+                obj.close(conductor.Stop(0, "finished other run"))
+                self.assertTrue(active.exists(), f"run {slug} exit 0 deleted another run's active TMPDIR {active}")
 
     def test_setup_strips_outer_conductor_env(self):
         """Check-1 Row 5: outer conductor ACP env vars (such as CODEX_CONFIG in a Codex checker) do not leak into
