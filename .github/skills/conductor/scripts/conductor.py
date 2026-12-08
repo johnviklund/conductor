@@ -1385,7 +1385,7 @@ class Conductor:
 
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
-        if self.gh and self.gate_label and stop.code in (0, 2):
+        if self.gh and getattr(self, "gate_label", None) and stop.code in (0, 2):
             try:
                 self.sync_gate_label(add=stop.code == 2)
             except Stop as failed:
