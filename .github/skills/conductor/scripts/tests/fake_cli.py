@@ -220,6 +220,10 @@ if gh:
         rows = "".join(f"| {i} | {v} | evidence |\n" for i, v in enumerate(scenario["checks"][n - 1], 1))
         post(f"# check-{n} @ {git('rev-parse', 'HEAD')} · {model} {effort}\n| # | Verdict | Evidence |\n"
              f"|---|---|---|\n{rows}\n## Defects\n- None.\n\n## Maybes\n- None.\n", *record)
+        if scenario.get("commit_during_check"):
+            Path("stray.txt").write_text("oops\n")
+            git("add", "stray.txt")
+            git("commit", "-q", "-m", "stray commit during check")
     elif step == "live":
         post(f"Live done: {dt.date.today()}\n", "note", slug)
     elif step == "done" and scenario.get("propose") and "Yes: edits" not in notes:
@@ -230,6 +234,14 @@ if gh:
             jflow("pr", slug, "edit", "--body-file", str(Path(os.environ["FAKE_LOG"]).with_name("body.md")))
             jflow("pr", slug, "ready")
         jflow(*record)
+    advance = (scenario.get("advance_pr_head") or {}).get(step)
+    if advance and os.environ.get("GH_STATE"):
+        gh_path = Path(os.environ["GH_STATE"])
+        gh_state = json.loads(gh_path.read_text())
+        for p in gh_state.get("pulls", []):
+            if p.get("number") == snapshot["pr"]:
+                p["head_sha"] = advance
+        gh_path.write_text(json.dumps(gh_state))
     result(f"{step} done")
     sys.exit(0)
 if step in ("build", "fix"):

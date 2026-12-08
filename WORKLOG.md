@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-08 · #2 foreman · conductor adds PR/fork guards, head-SHA freshness, starter steering, and gate-label sync · gemini-4-neon
+- Added live GitHub PR state, fork, and `jflow/<issue>` branch refusal before steps, notes, and syncs, plus head-SHA freshness checks before `check` and before syncing `check` receipts or `pr ready` with `sync-context.json` retry preservation. Added `<git-dir>/jflow/<id>/starter.json` starter persistence and starter-only `--answer` steering checks (`--actor`, `steering.service_accounts`, bot and sandbox blocks), opt-in `--gate-label` and `labels.gate_label` sync on exit 2 and exit 0, config and CLI validation without echoing secrets, disabled defaults in `config.json`, documentation in `SKILL.md`, and unit tests.
+- Commits: f8c77fa, feb1968, fcca65b, bdb9187
+- jflow: 6 sessions · 3 fix rounds · 7 rows · 0 accepted · check 3 defects · net code +416 · tests +539 · docs +46
+
 ## 2026-12-07 · #28 conductor-preflight · conductor adds a read-only --check preflight check · gemini-4-neon
 - Added `conductor.py --check [slug|#N|issue URL]` to verify conductor config, resolved sandbox and Jev settings, `jflow` mode and seats (including fallbacks and `other_vendor`), working tree cleanliness with `--no-optional-locks`, `gitleaks`, `gh` auth in GitHub mode, `codex` 0.169+, Linux `slirp4netns` for sandboxed Copilot hosts, and deduplicated ACP handshakes or headless binaries without sending `session/prompt` or mutating git or GitHub. Isolated Codex `TMPDIR`, Codex wrappers, `COPILOT_HOME`, and stderr logs in one deleted temp folder, documented `--check` in `SKILL.md`, and added unit tests.
 - Commits: 133019c, 1a5c0da
