@@ -399,6 +399,13 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   after. Any other failure in a resumed step stops the run. A headless `agy` warns that it cannot
   find a conversation and then runs the prompt in a new one, so conductor kills it on that warning
   before the turn starts, and the takeover follows.
+- **HQ documents.** `hq` writes the run's HQ to `<git-dir>/jflow/<id>/hq-context.json` before
+  conductor starts. In a linked worktree that is the worktree's own git dir, so each worktree
+  reads its own run's file. Conductor tells the build, check and fix steps to read each path in
+  its `docs` map, listed one per line as a JSON string. No other field of the file reaches a
+  prompt, and the spec, live, accept, done and answer steps get no HQ paths. A missing or blank
+  file, or an empty `docs` map, leaves every prompt as it was. A file that is not JSON, or whose
+  `docs` is not a map of names to paths, stops conductor with exit 1 before any step runs.
 - **Log.** Each start, end, fallback, failed resume, permission, interruption, Jev call, answer and stop is a `"step": "conductor"`
   line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a
   `conductor-<id>-*` folder in the system temp folder, and the script prints each log's path.

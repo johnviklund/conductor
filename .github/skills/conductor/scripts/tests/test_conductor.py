@@ -848,6 +848,71 @@ class ConductorTests(unittest.TestCase):
                                  ["build", "check", "done"])
                 self.assertEqual(list((self.tmp / "repo/.git").rglob("conductor.jsonl")), [log])
 
+    def hq_context(self, git_dir, docs, **fields):
+        """Write the run's hq-context.json as hq does, into <git_dir>/jflow/3/."""
+        path = git_dir / "jflow/3" / conductor.HQ_CONTEXT
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(fields, docs=docs)))
+
+    def prompts(self):
+        """Each step's prompt, as the fake CLIs received it."""
+        return [c[2] if c[0] == "claude" else c[-1] for c in self.calls()]
+
+    def test_hq_docs_in_build_and_check(self):
+        hq = self.tmp / "hq org"
+        docs = {"BRAND.md": str(hq / "BRAND.md"), "policies dir/Review rules.md": str(hq / "policies dir/Review rules.md")}
+        for path in [*docs.values(), str(hq / "MAIN.md")]:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text("BODY-MARKER\n")
+        before = {p: p.read_bytes() for p in hq.rglob("*") if p.is_file()}
+        self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]])
+        self.git("worktree", "add", "-qb", "linked", str(self.tmp / "linked"))
+        # The main checkout's run of the same issue has its own HQ; the linked run must not read it.
+        self.hq_context(self.repo / ".git", {"MAIN.md": str(hq / "MAIN.md")})
+        self.hq_context(self.repo / ".git/worktrees/linked", docs, path=str(hq), name="NAME-MARKER",
+                        owners=["OWNER-MARKER"], source="SOURCE-MARKER", vault=["VAULT_MARKER"])
+        self.repo = self.tmp / "linked"
+        result = self.conduct(target="https://github.com/o/r/issues/3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        *work, done = self.prompts()
+        self.assertEqual([p.split(" ", 1)[0] for p in work], ["jflow", "jflow", "Fix", "jflow"])
+        for prompt in work:
+            self.assertIn(conductor.HQ_DOCS, prompt)
+            for path in docs.values():
+                self.assertIn(f"\n- {json.dumps(path)}", prompt)
+        for prompt in self.prompts():
+            self.assertNotIn("MAIN.md", prompt)
+            self.assertNotIn("MARKER", prompt)
+        self.assertNotIn(str(hq), done)
+        self.assertEqual({p: p.read_bytes() for p in hq.rglob("*") if p.is_file()}, before)
+
+    def test_no_hq_docs_keeps_prompts(self):
+        seen = []
+        for content in (None, "", "{}", json.dumps({"docs": {}})):
+            with self.subTest(content=content):
+                self.setUp()
+                self.gh_fixture(checks=ALL_PROVED)
+                if content is not None:
+                    (self.repo / ".git/jflow/3").mkdir(parents=True)
+                    (self.repo / ".git/jflow/3" / conductor.HQ_CONTEXT).write_text(content)
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                seen.append(self.prompts())
+        self.assertEqual(len(seen[0]), 3)
+        self.assertNotIn("HQ", "".join(seen[0]))
+        self.assertEqual(seen, [seen[0]] * len(seen))
+        # A context hq did not write stops the run before any step, so no HQ policy is dropped silently.
+        for content in ("{", json.dumps({"docs": ["BRAND.md"]}), json.dumps({"docs": {"BRAND.md": None}})):
+            with self.subTest(content=content):
+                self.setUp()
+                self.gh_fixture(checks=ALL_PROVED)
+                (self.repo / ".git/jflow/3").mkdir(parents=True)
+                (self.repo / ".git/jflow/3" / conductor.HQ_CONTEXT).write_text(content)
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(conductor.HQ_CONTEXT, result.stderr)
+                self.assertEqual(self.calls(), [])
+
     def test_github_resume_and_takeover(self):
         for fail_resume in (False, True):
             with self.subTest(fail_resume=fail_resume):
