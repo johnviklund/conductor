@@ -3322,7 +3322,7 @@ class ConductorTests(unittest.TestCase):
                 result = self.conduct(target=target)
                 self.assertEqual(result.returncode, 1)
                 action = "check it" if log else "report the run complete"
-                self.assertIn(f"Unknown authorship: 1 code commit since Base came from no step conductor ran: "
+                self.assertIn(f"Unknown authorship: 1 commit since Base came from no step conductor ran: "
                               f"{sha[:12]}", result.stderr)
                 self.assertIn(f"conductor will not {action}", result.stderr)
                 self.assertEqual(len(self.calls()), calls)
@@ -3333,6 +3333,40 @@ class ConductorTests(unittest.TestCase):
                     self.git(*command.split()[1:])
                 result = self.conduct(target=target)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_failed_finding_step_not_resent(self):
+        """#40 check-1 defect 1: a finding's builder commits its fix, then exits 3; the restart does not send the
+        finding again."""
+        checks = [["PROVED", "WAITING"]] * 4
+        self.fixture(constraints="- Gate: deploy to staging", checks=checks)
+        self.assertEqual(self.conduct().returncode, 2)
+        (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks, "exit": {"fix": {
+            "commit": True, "text": "connection failed after committing"}}}))
+        self.assertEqual(self.conduct("--finding", self.finding("Fix the date parser.\n")).returncode, 1)
+        (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks}))
+        self.assertEqual(self.conduct().returncode, 2)
+        self.assertEqual(len(self.delivered()), 1)
+        self.assertEqual(self.git("log", "--format=%s").splitlines().count("fake fix"), 1)
+
+    def test_outside_commit_during_step_stops(self):
+        """#40 check-1 defect 2: a commit made in the checkout while the build runs is not the build's; conductor
+        stops after the build, before its sync pushes anything, and no check starts."""
+        self.gh_fixture(checks=ALL_PROVED, hold=["build"])
+        proc = self.popen(target="#3")
+        self.held_step()
+        (self.repo / "external.py").write_text("# an outside correction\n")
+        self.git("add", "external.py")
+        self.git("commit", "-q", "-m", "outside correction")
+        outside = self.git("rev-parse", "HEAD")
+        (self.tmp / "release").write_text("")
+        out, err = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 1, out + err)
+        self.assertIn(f"Unknown authorship: 1 commit since Base came from no step conductor ran: {outside[:12]}", err)
+        self.assertIn("conductor will not go on after build", err)
+        self.assertEqual([s["step"] for s in self.steps_seen()], ["build"])
+        self.assertEqual(self.pushed(), "")
+        log = self.repo / ".git/jflow/3/conductor.jsonl"
+        self.assertEqual(self.lines("unknown-authorship", path=log)[0]["commits"], [outside])
 
     def jflow_config(self, **config):
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, **config}))

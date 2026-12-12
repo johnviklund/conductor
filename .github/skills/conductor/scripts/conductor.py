@@ -696,14 +696,27 @@ class Conductor:
                                                  "actor": (self.actor or local_os_user()).strip()})
         return f"Queued finding {fid}."
 
-    def record_contribution(self, fields, head_before, session_id):
-        """Write the commits a step left on the branch to the trusted ledger, with the seat that ran it: the only
-        record conductor accepts of who wrote a commit."""
+    def record_contribution(self, fields, head_before, session_id, mark):
+        """Write the commits the step made to the trusted ledger, with the seat that ran it: the only record conductor
+        accepts of who wrote a commit. A step's git writes mark in HEAD's reflog, as GIT_REFLOG_ACTION; return the
+        new commits without it, which someone else made while the step ran."""
         head = self.git(self.repo, "rev-parse", "HEAD")
-        commits = self.git(self.repo, "rev-list", head, f"^{head_before}").split() if head != head_before else []
-        if commits:
+        if head == head_before:
+            return []
+        commits = self.git(self.repo, "rev-list", head, f"^{head_before}").split()
+        ours = {line[:40] for line in self.git(self.repo, "log", "-g", "--format=%H %gs", "HEAD").splitlines()
+                if line[41:].startswith(mark)}
+        made = [c for c in commits if c in ours]
+        if made:
             guards.append_jsonl(self.contributions_path, dict(fields, session_id=session_id, head_before=head_before,
-                                                              head_after=head, commits=commits))
+                                                              head_after=head, commits=made))
+        return [c for c in commits if c not in ours]
+
+    def mark_delivered(self, n):
+        """A finding counts as delivered once a session ran its prompt, whatever the step's exit."""
+        if n.get("finding"):
+            guards.append_jsonl(self.findings_path, {"event": "delivered", "id": n["finding"], "session_id": self.session})
+            self.log("finding", id=n["finding"], delivered=True, session_id=self.session)
 
     def authorship(self, base):
         """The vendors that wrote the code commits since base, and the code commits no step of this run made, oldest
@@ -732,16 +745,21 @@ class Conductor:
             return set()
         vendors, unknown = self.authorship(base)
         if unknown:
-            self.log("unknown-authorship", commits=unknown, **{"for": action})
-            first = unknown[0]
-            raise Stop(1, f"Unknown authorship: {len(unknown)} code commit{'s' * (len(unknown) > 1)} since Base came "
+            raise self.unknown_authorship(unknown, action)
+        return vendors
+
+    def unknown_authorship(self, unknown, action):
+        """The stop for commits no step of this run made, oldest first, with how to recover."""
+        self.log("unknown-authorship", commits=unknown, **{"for": action})
+        first = unknown[0]
+        return Stop(1, f"Unknown authorship: {len(unknown)} commit{'s' * (len(unknown) > 1)} since Base came "
                           f"from no step conductor ran: {', '.join(s[:12] for s in unknown)}. Commit authors and "
                           f"trailers cannot say which vendor wrote them, so conductor will not {action}. To recover, keep "
                           f"them on another branch and take them off this one, for example git branch "
                           f"keep-{first[:7]} HEAD && git reset --keep {first[:12]}^, then send what they change as a "
                           f"finding with conductor.py {self.slug} --finding FILE, so the builder makes it, and rerun "
-                          "conductor.")
-        return vendors
+                          "conductor." + (f" Delete the step's queued writes in {self.outbox} first." if self.gh
+                                          and self.queued() else ""))
 
     def check_seat(self, meta):
         """jflow's check seat chain with every vendor that wrote code in this run left out, whether its first seat is a
@@ -1398,6 +1416,8 @@ class Conductor:
         env.pop("JFLOW_TRUSTED_DECISIONS", None)
         if self.gh:
             env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
+        # Git puts GIT_REFLOG_ACTION in HEAD's reflog for each commit, amend, rebase pick or merge of the step's own.
+        mark = env["GIT_REFLOG_ACTION"] = f"conductor-step-{uuid.uuid4().hex}"
         if cli == "antigravity":
             for key in AGY_STRIP_ENV:
                 env.pop(key, None)
@@ -1423,20 +1443,23 @@ class Conductor:
         except KeyboardInterrupt as e:
             # No end line: a start with no end tells a rerun this step's queued writes are never sent.
             self.log("interrupted", signal=str(e) or "SIGINT", session_id=self.session, **fields)
-            self.record_contribution(fields, head_at_start, self.session)
+            self.record_contribution(fields, head_at_start, self.session, mark)
+            self.mark_delivered(n)
             raise
         active = round(time.monotonic() - started, 2)
         if cli in ("codex", "antigravity") and not resume and not acp:
             key = "thread_id" if cli == "codex" else "conversation_id"
             found = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
             session_id = found.group(1) if found else None
-        self.record_contribution(fields, head_at_start, session_id)
+        self.session = session_id
+        foreign = self.record_contribution(fields, head_at_start, session_id, mark)
         policy = "fallback" if fallback else self.policy
         self.log("end", exit=code, session_id=session_id, active_seconds=active, **({"tokens": tokens} if tokens else {}),
                  **({"selection_policy": policy} if policy else {}), **fields)
-        if code == 0 and n.get("finding"):
-            guards.append_jsonl(self.findings_path, {"event": "delivered", "id": n["finding"], "session_id": session_id})
-            self.log("finding", id=n["finding"], delivered=True, session_id=session_id)
+        if code == 0 or foreign:
+            self.mark_delivered(n)
+        if foreign:  # before any sync, so the outside commits are never pushed
+            raise self.unknown_authorship(foreign, f"go on after {n['step']}")
         self.emit("step_end", n, code=code, session_id=session_id)
         print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
               flush=True)
@@ -1673,6 +1696,7 @@ class Conductor:
                     said = lines[-1] if prev["cli"] == "antigravity" else lines[0]
                     can_takeover = code is None or (not before[1] and self.tree() == before and bool(NO_SESSION.match(said)))
                 if not can_takeover:
+                    self.mark_delivered(n)
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
@@ -1689,6 +1713,7 @@ class Conductor:
             if code == 0:
                 return
             if code is not None and not REJECTED.search(text):
+                self.mark_delivered(n)
                 raise Stop(1, f"{n['step']} failed on {cli} {seat['model']}, exit {code}:\n{tail(text)}")
             why = f"{self.binary(cli)} is not installed" if code is None else f"{cli} rejected {seat['model']}"
             if seat["fallback"] is None:

@@ -300,8 +300,9 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
 - **Delivery.** When a conductor already runs on the run, the submission exits 0 and that conductor
   sends the finding after its current step. Otherwise this invocation takes the run and sends it.
   Once a build has run, conductor sends each queued finding, oldest first, to the builder session as
-  a `fix` step before it acts on `jflow.py next`. A finding counts as delivered when that step exits
-  0, so a restart never sends it again; a failed or interrupted delivery is sent on the next run.
+  a `fix` step before it acts on `jflow.py next`. A finding counts as delivered once a session has run
+  its prompt, whatever that session's exit, so a restart never sends it again. Only a delivery that no
+  seat would start, a missing CLI or a refused model on every seat, is sent on the next run.
 - **No authority.** A finding approves no wait point, raises no check limit, accepts nothing and
   changes no spec, and its prompt tells the builder so. When the builder still writes a `Yes:`,
   `Checks allowed:` or `Live done:` line or changes `spec.md` after a finding, conductor stops with
@@ -313,9 +314,17 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
 
 ## Who wrote the code
 
-After each step, conductor records the commits it left on the branch, with the step's vendor, model
-and session, in `contributions.jsonl` in its trusted state folder. Conductor trusts no other record
-of authorship: git author names and commit trailers never establish a vendor.
+Each step runs with its own `GIT_REFLOG_ACTION`, a marker no outside process has, and git writes it
+into HEAD's reflog for every commit, amend, rebase pick or merge the step makes.
+After the step, conductor records the new commits that carry the marker, with the step's vendor,
+model and session, in `contributions.jsonl` in its trusted state folder. Conductor trusts no other
+record of authorship: git author names and commit trailers never establish a vendor.
+
+- **Outside commits during a step.** A new commit without the step's marker came from someone else
+  working in the checkout while the step ran. Conductor stops with exit 1 right after that step,
+  before it syncs or pushes anything, as for unknown authorship below. A CLI that drops
+  `GIT_REFLOG_ACTION` from its commands' environment makes every commit it writes look outside, so
+  its steps stop the same way.
 
 - **Unknown authorship.** Before each check and before it reports a run complete, conductor lists
   the commits since the spec's `Base` that change code, which is any path outside the `.jflow/` run
