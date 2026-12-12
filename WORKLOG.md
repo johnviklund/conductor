@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-12 · #40 · conductor takes coordinator findings and keeps every contributing vendor from checking · claude-opus-5-5
+- Each step's git runs a `post-commit` hook that records only the commits it creates, in a trusted ledger outside the repo. A code commit with no record stops the run before any check or completion, and the checker skips every vendor that wrote code, fallbacks and `other_vendor` included. `conductor.py SLUG --finding FILE` queues a coordinator's finding and hands it to the builder session exactly once, with no power to approve, raise the check limit or change the spec.
+- Commits: 2840c87, 20af58b, a9db7b7, 87f48e1, 80d33d0
+- jflow: 6 sessions · 3 fix rounds · 9 rows · 0 accepted · check 5 defects · net code +261 · tests +265 · docs +69
+
 ## 2026-12-12 · #37 · conductor passes HQ steering doc paths into build, check and fix prompts · claude-opus-5-5
 - Conductor reads the `docs` map from the checkout's own `<git-dir>/jflow/<id>/hq-context.json` and lists each path as a JSON string in the build, check and fix prompts, so unattended builders and checkers read the HQ's steering documents. No other HQ field reaches a prompt, a missing or empty context changes nothing, and a malformed file, including a `docs` value that is not a map, stops before any step. Documented in `SKILL.md`, with two regression tests.
 - Commits: ca1a3bb, d78b70c
