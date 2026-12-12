@@ -121,6 +121,12 @@ TAKEOVER = ("\n\nThe builder session could not be resumed, so you are a fresh se
 TAKEOVER_GH = ("\n\nThe builder session could not be resumed, so you are a fresh session on the builder's model. "
                "Take the branch, the spec on the issue, the jflow notes and the open receipt on the pull request, "
                "say so in a note posted with jflow.py note, and record your steps with --session fresh.")
+# hq writes the run's HQ into <git-dir>/jflow/<id>/ before conductor starts. Of it, only the steering documents' paths
+# reach a prompt, and only the builder's and checker's: done proves the run, not HQ policy.
+HQ_CONTEXT = "hq-context.json"
+HQ_STEPS = ("build", "check", "fix")
+HQ_DOCS = ("\n\nThis run's HQ steering documents apply to your work. Read each one before you start; "
+           "each path is a JSON string:")
 # The selection policies jflow.py usage takes.
 POLICIES = ("incumbent", "challenger", "fallback", "manual")
 # Token counter names -> jflow.py usage's: ACP's session/prompt result.usage, Copilot's --usage-output-file per-model
@@ -240,6 +246,26 @@ def find_jflow(explicit):
         if path and Path(path).is_file():
             return Path(path)
     raise Stop(1, "cannot find jflow's scripts/jflow.py; pass --jflow or set CONDUCTOR_JFLOW")
+
+
+def hq_docs(state):
+    """The steering document paths in this checkout's hq-context.json, in hq's order; none when the file is missing or
+    empty, or lists none."""
+    path = state / HQ_CONTEXT
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    if not text.strip():
+        return []
+    try:
+        ctx = json.loads(text)
+    except ValueError as e:
+        raise Stop(1, f"{path} is not JSON: {e}")
+    docs = ctx.get("docs", {}) if isinstance(ctx, dict) else None
+    if not isinstance(docs, dict) or not all(isinstance(p, str) and p.strip() for p in docs.values()):
+        raise Stop(1, f"{path}: docs must map each document name to its path")
+    return list(docs.values())
 
 
 def validate_single_line(label, value):
@@ -558,6 +584,8 @@ class Conductor:
         # #03 and #3 are one issue to jflow, so they share one folder and one lock.
         state = Path(git_dir) / "jflow" / self.target_id
         self.state = state
+        # The git dir, not the common one: each linked worktree runs with its own HQ.
+        self.hq_docs = hq_docs(state)
         self.trust_dir = guards.run_trust_dir(self.common_git_dir, self.target_id, self.gh)
         self.decisions_path = self.trust_dir / "decisions.jsonl"
         self.pending_path = self.trust_dir / "pending.json"
@@ -1506,6 +1534,8 @@ class Conductor:
         prompt, before = n["command"] + (UNATTENDED if n["step"] == "done" else ""), self.tree()
         prompt += (GH_LOCAL if self.gh else NO_PUSH if n["step"] == "done" else "") + (
             LOCAL_APP if n["step"] == "check" and self.box["enabled"] else "")
+        if self.hq_docs and n["step"] in HQ_STEPS:
+            prompt += HQ_DOCS + "".join(f"\n- {json.dumps(d, ensure_ascii=False)}" for d in self.hq_docs)
         seat = self.jflow_json("seat", n["step"])
         prev = self.builder() if n["session"] == "builder" else None
         fallback = False

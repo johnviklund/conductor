@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-12 · #37 · conductor passes HQ steering doc paths into build, check and fix prompts · claude-opus-5-5
+- Conductor reads the `docs` map from the checkout's own `<git-dir>/jflow/<id>/hq-context.json` and lists each path as a JSON string in the build, check and fix prompts, so unattended builders and checkers read the HQ's steering documents. No other HQ field reaches a prompt, a missing or empty context changes nothing, and a malformed file, including a `docs` value that is not a map, stops before any step. Documented in `SKILL.md`, with two regression tests.
+- Commits: ca1a3bb, d78b70c
+- jflow: 5 sessions · 1 fix rounds · 4 rows · 0 accepted · check 1 defects · net code +30 · tests +66 · docs +12
+
 ## 2026-12-08 · #2 foreman · conductor adds PR/fork guards, head-SHA freshness, starter steering, and gate-label sync · gemini-4-neon
 - Added live GitHub PR state, fork, and `jflow/<issue>` branch refusal before steps, notes, and syncs, plus head-SHA freshness checks before `check` and before syncing `check` receipts or `pr ready` with `sync-context.json` retry preservation. Added `<git-dir>/jflow/<id>/starter.json` starter persistence and starter-only `--answer` steering checks (`--actor`, `steering.service_accounts`, bot and sandbox blocks), opt-in `--gate-label` and `labels.gate_label` sync on exit 2 and exit 0, config and CLI validation without echoing secrets, disabled defaults in `config.json`, documentation in `SKILL.md`, and unit tests.
 - Commits: f8c77fa, feb1968, fcca65b, bdb9187
