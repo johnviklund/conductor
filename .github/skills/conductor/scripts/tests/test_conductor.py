@@ -2758,11 +2758,16 @@ class ConductorTests(unittest.TestCase):
             self.assertIn(want, skill_doc)
 
     def gh_add_code_and_pr(self, pr_entry, timeline_ref=False, push=True):
-        """Commit one code change past Base, optionally push jflow/3, and seed gh.json with pr_entry."""
+        """Commit one code change past Base as a recorded Claude build, optionally push jflow/3, and seed gh.json with
+        pr_entry."""
         (self.repo / "app.py").write_text("# code\n")
         self.git("add", "app.py")
         self.git("commit", "-q", "-m", "code commit")
         head = self.git("rev-parse", "HEAD")
+        with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
+            common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir")
+            conductor.guards.append_jsonl(conductor.guards.run_trust_dir(common, "3", True) / "contributions.jsonl",
+                                          {"for": "build", "vendor": "anthropic", "commits": [head]})
         if push:
             self.git("push", "-q", "origin", "HEAD:refs/heads/jflow/3")
         state = json.loads((self.tmp / "gh.json").read_text())
