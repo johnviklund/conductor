@@ -902,7 +902,8 @@ class ConductorTests(unittest.TestCase):
         self.assertNotIn("HQ", "".join(seen[0]))
         self.assertEqual(seen, [seen[0]] * len(seen))
         # A context hq did not write stops the run before any step, so no HQ policy is dropped silently.
-        for content in ("{", json.dumps({"docs": ["BRAND.md"]}), json.dumps({"docs": {"BRAND.md": None}})):
+        invalid_docs = (False, 0, "", [], None, ["BRAND.md"], {"BRAND.md": None})
+        for content in ["{", *(json.dumps({"docs": docs}) for docs in invalid_docs)]:
             with self.subTest(content=content):
                 self.setUp()
                 self.gh_fixture(checks=ALL_PROVED)

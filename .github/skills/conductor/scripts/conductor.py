@@ -262,7 +262,7 @@ def hq_docs(state):
         ctx = json.loads(text)
     except ValueError as e:
         raise Stop(1, f"{path} is not JSON: {e}")
-    docs = (ctx.get("docs") or {}) if isinstance(ctx, dict) else None
+    docs = ctx.get("docs", {}) if isinstance(ctx, dict) else None
     if not isinstance(docs, dict) or not all(isinstance(p, str) and p.strip() for p in docs.values()):
         raise Stop(1, f"{path}: docs must map each document name to its path")
     return list(docs.values())
