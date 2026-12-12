@@ -169,14 +169,14 @@ def git(*a):
     return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def jflow(*a):
-    subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], *a, "--confirmed"], check=True, capture_output=True)
+def jflow(*a, check=True):
+    return subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], *a, "--confirmed"], check=check, capture_output=True, text=True)
 
 
-def post(text, *a):
+def post(text, *a, check=True):
     path = Path(os.environ["FAKE_LOG"]).with_name("post.md")
     path.write_text(text)
-    jflow(*a, "--file", str(path))
+    return jflow(*a, "--file", str(path), check=check)
 
 
 extra = ["--session", "fresh"] if "could not be resumed" in prompt and step != "check" else []
@@ -202,7 +202,9 @@ if step == "answer":
     sys.exit(0)
 if gh:
     snapshot = json.loads((box / "snapshot.json").read_text())
-    if step in ("build", "fix"):
+    notes = "".join(c["body"] for c in snapshot["comments"] if "jflow:notes" in c["body"])
+    approach_mode = step == "build" and scenario.get("submit_approach") and "## Approach" not in notes
+    if step in ("build", "fix") and not approach_mode:
         Path("app.py").write_text((Path("app.py").read_text() if Path("app.py").exists() else "") + f"# {step}\n")
         git("add", "-A")
         git("commit", "-q", "-m", f"fake {step}")
@@ -214,8 +216,11 @@ if gh:
             time.sleep(60)
         print("boom: the step failed after queuing")
         sys.exit(3)
-    notes = "".join(c["body"] for c in snapshot["comments"] if "jflow:notes" in c["body"])
-    if step == "check":
+    ignore_err = bool(scenario.get("ignore_jflow_errors"))
+    if approach_mode:
+        approach_text = scenario["submit_approach"] if isinstance(scenario["submit_approach"], str) else "## Approach\n- plan v1\n"
+        post(approach_text, "note", slug, check=not ignore_err)
+    elif step == "check":
         n = sum("jflow:receipt" in c["body"] for c in snapshot["comments"]) + 1
         rows = "".join(f"| {i} | {v} | evidence |\n" for i, v in enumerate(scenario["checks"][n - 1], 1))
         post(f"# check-{n} @ {git('rev-parse', 'HEAD')} · {model} {effort}\n| # | Verdict | Evidence |\n"
@@ -225,15 +230,38 @@ if gh:
             git("add", "stray.txt")
             git("commit", "-q", "-m", "stray commit during check")
     elif step == "live":
-        post(f"Live done: {dt.date.today()}\n", "note", slug)
+        post(f"Live done: {dt.date.today()}\n", "note", slug, check=not ignore_err)
     elif step == "done" and scenario.get("propose") and "Yes: edits" not in notes:
         post("## Proposed edits\n- DESIGN.md: add a line\n", "note", slug)
     else:
         if step == "done":
+            done_commits = scenario.get("done_commit_files") or {}
+            if isinstance(done_commits, list):
+                done_commits = done_commits.pop(0) if done_commits else {}
+                scenario["done_commit_files"] = scenario["done_commit_files"][1:]
+                Path(os.environ["FAKE_SCENARIO"]).write_text(json.dumps(scenario))
+            if done_commits:
+                for rel, content in done_commits.items():
+                    p = Path(rel)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content)
+                git("add", "-A")
+                git("commit", "-q", "-m", "fake done commit")
+            for rel, content in (scenario.get("done_dirty_files") or {}).items():
+                p = Path(rel)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
             Path(os.environ["FAKE_LOG"]).with_name("body.md").write_text("What changed\n")
-            jflow("pr", slug, "edit", "--body-file", str(Path(os.environ["FAKE_LOG"]).with_name("body.md")))
-            jflow("pr", slug, "ready")
-        jflow(*record)
+            jflow("pr", slug, "edit", "--body-file", str(Path(os.environ["FAKE_LOG"]).with_name("body.md")), check=not ignore_err)
+            jflow("pr", slug, "ready", check=not ignore_err)
+        jflow(*record, check=not ignore_err)
+    for note_text in (scenario.get("extra_notes") or {}).get(step, []):
+        post(note_text, "note", slug, check=not ignore_err)
+    for raw_item in (scenario.get("raw_outbox") or {}).get(step, []):
+        with (box / "outbox.jsonl").open("a", encoding="utf-8") as ob:
+            item = json.loads(json.dumps(raw_item).replace("{HEAD}", git("rev-parse", "HEAD")))
+            item.setdefault("at", dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            ob.write(json.dumps(item) + "\n")
     advance = (scenario.get("advance_pr_head") or {}).get(step)
     if advance and os.environ.get("GH_STATE"):
         gh_path = Path(os.environ["GH_STATE"])

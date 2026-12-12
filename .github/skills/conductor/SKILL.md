@@ -109,11 +109,20 @@ Exit codes:
 
 ## Is it running?
 
-Each conductor holds a lock on `<git-dir>/jflow/<id>/conductor.lock` for as long as it runs, in both
-modes. `<id>` is the issue number for `#N` and issue URLs, without leading zeros, so `#03` and `#3`
-share one lock. For a plain slug, `<id>` is the slug. In a linked
-worktree, `<git-dir>` is that worktree's own folder under the main `.git`, so git never sees the
-file and `.jflow/<slug>/` stays clean.
+Each conductor holds three non-blocking locks for as long as it runs, in both modes:
+
+- `<git-dir>/jflow/<id>/conductor.lock` (the run lock in this checkout). `<id>` is the issue number
+  for `#N` and issue URLs without leading zeros, so `#03` and `#3` share one lock; for a plain slug,
+  `<id>` is the slug.
+- `<common-git-dir>/jflow-locks/<canonical-id>/conductor.lock` (shared across all linked worktrees
+  of the repository, preventing two worktrees from running the same issue concurrently under `#N`,
+  `#0N`, or an issue URL).
+- `<git-dir>/jflow/checkout.lock` (per checkout/worktree, preventing two different issues from
+  running concurrently in the same checkout while allowing independent linked worktrees to run
+  independent issues in parallel).
+
+In a linked worktree, `<git-dir>` is that worktree's own folder under the main `.git`, so git never
+sees any lock file and `.jflow/<slug>/` stays clean.
 
 - **The lock.** Before it does anything else to the run, conductor takes a non-blocking `flock` on
   the folder `<git-dir>/jflow/<id>/`, which only conductors take. Then it writes one JSON object
@@ -194,12 +203,42 @@ In jflow's issue and pull request mode the run lives in GitHub comments, and the
   the run finishes), and leaves labels untouched on exit 1 errors, when unset, and in file mode.
   Unknown keys, non-string or multiline values, or secret-like values in `labels` exit 1 before any
   step or probe.
+- **Queue validation and trusted decisions.** Before syncing any item in `outbox.jsonl`, conductor
+  validates the entire queue for the current step, repository, issue and PR. Ordinary worker notes
+  stay allowed, while control directives (`Yes:`, `Checks allowed:`, unauthorized `Live done:`,
+  `jflow:accepted`, `jflow:spec`, wrong targets, or forbidden endpoints/steps) reject the entire
+  queue with zero external writes. Human approvals (and Jev approvals for non-gate points when
+  enabled) are recorded in a host-side ledger outside the repo and `.git`
+  (`$XDG_STATE_HOME/conductor/` or `~/.local/state/conductor/`), bound to repository, issue, spec
+  digest, pending question digest and action. Conductor passes that ledger to `jflow.py next` via
+  `JFLOW_TRUSTED_DECISIONS` and rechecks pending stop bindings on `--answer`, refusing stale answers
+  when the spec or question changed. Live proof rows require a non-none `Gate:` and a bound human
+  approval; `Ask first` stops before syncing premature code committed without an approved approach.
+- **Trusted sync provenance and explicit SHA push.** Before the first sync (even before a PR exists),
+  conductor persists trusted provenance (`sync-provenance.json`) outside `.git`, recording repo,
+  checkout, branch, target ref `refs/heads/jflow/<issue>`, `draft_sha` vs `build_tip_sha`, intended
+  commit SHA, and expected remote SHA. On initial sync and every retry, conductor verifies all of
+  these and invokes `jflow.py sync` with explicit `--expected-*` guards so git pushes only the
+  validated commit SHA. On mismatch or missing provenance, conductor stops with zero writes, leaves
+  the queue and user work untouched, and prints a recovery instruction.
+- **Candidate-tree proof freshness and final PR verification.** Before syncing `pr ready` or
+  `record done` (including retries) and before reporting exit 0, conductor validates the candidate
+  commit and working tree against the latest applicable clean receipt using the repo's `done_policy`
+  (`bookkeeping_paths`, default `WORKLOG.md`; `protected_paths`, default `PRODUCT.md`, `DESIGN.md`,
+  `docs/`). Unverified code, tests, config, uncommitted changes, or unapproved protected paths leave
+  the draft in draft with no authoritative `done` record and return to `check`. Before exit 0,
+  conductor verifies live via `gh` and `git` that the PR is open, unmerged, on `jflow/<issue>`,
+  non-draft, and at the checked `HEAD`. Conductor never auto-merges.
 - **Failures.** A failed `stage` stops with exit 1 before the step starts. A failed `sync` stops
-  with exit 1, prints the error and how many writes remain queued, and keeps `outbox.jsonl`. Fix
-  the cause and rerun: conductor sees the queued writes after a step that exited 0 and syncs them
-  before `jflow.py next`, so the step does not run again. A step that exits non-zero, or was
-  interrupted before it ended, is never synced. If it left queued writes, conductor stops with exit 1 and names `outbox.jsonl`, on that
-  run and on every rerun, until you read the file and delete it or send it by hand.
+  with exit 1, prints the error and how many writes remain queued, and keeps `outbox.jsonl` and
+  `sync-provenance.json`. Fix the cause (or restore the expected branch/commit) and rerun: conductor
+  verifies provenance and syncs the remaining writes before `jflow.py next`, so the step does not
+  run again. A step that exits non-zero, or was interrupted before it ended, is never synced.
+- **Upgrading with existing runs.** After upgrading, pre-existing queued writes without trusted
+  `sync-provenance.json` stop safely with zero writes until inspected or removed; pre-existing
+  untrusted `Yes:` comments on GitHub no longer authorize `live` or `Ask first` without a fresh
+  bound `--answer`; existing runs with `WAITING` rows and `Gate: none` stop safely for the human
+  instead of executing `live`.
 
 ## Answer a wait point
 

@@ -90,6 +90,10 @@ elif not m or m[1] != s["nwo"]:
 elif not m[2]:
     out = {"full_name": s["nwo"], "private": s["private"]}
 elif m[2] == "pulls" and method == "POST":
+    if s.get("fail_pr_create"):
+        s["fail_pr_create"] = False
+        json.dump(s, open(state_path, "w"))
+        sys.exit(print("gh: transient pr create error", file=sys.stderr) or 1)
     # Pull request 7, as the fixtures' runs on issue 3 expect.
     out = dict(body, number=max([6] + [p["number"] for p in s["pulls"]]) + 1, head=body["head"].split(":")[-1])
     s["pulls"].append(out)
@@ -127,6 +131,10 @@ elif m[4] and m[4].startswith("/labels"):
 elif m[4]:
     out = s["comments"].setdefault(m[3], [])
     if body is not None:
+        if s.get("fail_comment_post"):
+            s["fail_comment_post"] = False
+            json.dump(s, open(state_path, "w"))
+            sys.exit(print("gh: transient comment post error", file=sys.stderr) or 1)
         n = sum(map(len, s["comments"].values())) + 1
         out.append({"id": n, "created_at": "2026-01-01T00:%02d:00Z" % n, "body": body["body"], "user": {"login": "me"}})
         out = out[-1]

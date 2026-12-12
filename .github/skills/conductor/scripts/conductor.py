@@ -44,6 +44,9 @@ except ImportError:  # non-POSIX
     pwd = None
 
 SKILL = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import conductor_guards as guards  # noqa: E402
 CLIS = ("claude", "codex", "copilot", "antigravity")
 # Step log folders older than this many days go on any run, whichever run made them.
 LOG_DAYS = 7
@@ -549,14 +552,37 @@ class Conductor:
         git_dir, common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir",
                                    "--git-common-dir").splitlines()
         self.gh = github_mode(a.slug, self.repo)
+        self.common_git_dir = str(Path(common).resolve())
+        self.target_id = str(int(issue[1] or issue[2])) if issue else a.slug
         # GitHub mode keeps no .jflow/ files on the branch: the log sits in the git dir, beside jflow's drive.py.
         # #03 and #3 are one issue to jflow, so they share one folder and one lock.
-        state = Path(git_dir) / "jflow" / (str(int(issue[1] or issue[2])) if issue else a.slug)
+        state = Path(git_dir) / "jflow" / self.target_id
         self.state = state
+        self.trust_dir = guards.run_trust_dir(self.common_git_dir, self.target_id, self.gh)
+        self.decisions_path = self.trust_dir / "decisions.jsonl"
+        self.pending_path = self.trust_dir / "pending.json"
+        self.provenance_path = self.trust_dir / "sync-provenance.json"
+        self.trusted_starter_path = self.trust_dir / "starter.json"
         self.starter_path = state / "starter.json"
         self.run = state if self.gh else self.repo / ".jflow" / a.slug
         # First of all the run's writes, so a refused second conductor changes nothing.
-        self.lock = take_lock(state / "conductor.lock", a.slug, self.repo)
+        # Three locks prevent: (1) duplicate same run in checkout, (2) same issue across linked worktrees,
+        # and (3) different issues in the same checkout, while allowing independent worktrees for independent issues.
+        canonical_key = f"issue-{self.target_id}" if issue else f"slug-{a.slug}"
+        lock_paths = [
+            state / "conductor.lock",
+            Path(common) / "jflow-locks" / canonical_key / "conductor.lock",
+            Path(git_dir) / "jflow" / "checkout.lock",
+        ]
+        acquired = []
+        try:
+            for lpath in lock_paths:
+                acquired.extend(take_lock(lpath, a.slug, self.repo))
+        except BaseException:
+            for fd in reversed(acquired):
+                os.close(fd)
+            raise
+        self.lock = tuple(acquired)
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
         self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
         gate_label = getattr(a, "gate_label", None)
@@ -613,20 +639,34 @@ class Conductor:
     def jflow_json(self, *args):
         prev = self.builder()
         vendor = ["--builder-vendor", prev["vendor"]] if prev else []
+        env = dict(os.environ, JFLOW_TRUSTED_DECISIONS=str(self.decisions_path))
         result = subprocess.run([sys.executable, str(self.jflow), *args, "--repo", str(self.repo), *vendor],
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, env=env)
         if result.returncode:
             raise Stop(1, f"jflow.py {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
         return json.loads(result.stdout)
 
-    def jflow_live(self, command):
+    def jflow_live(self, command, extra_args=()):
         """jflow.py stage or sync, run here with this process's GitHub access; Stop on a failure."""
-        result = subprocess.run([sys.executable, str(self.jflow), command, self.slug, "--repo", str(self.repo)],
+        result = subprocess.run([sys.executable, str(self.jflow), command, self.slug, "--repo", str(self.repo), *extra_args],
                                 capture_output=True, text=True)
         if result.returncode:
             error = result.stderr.strip() or result.stdout.strip()
             left = f"\n{len(self.queued())} queued writes remain in {self.outbox}" if command == "sync" else ""
             raise Stop(1, f"jflow.py {command} failed: {error}{left}")
+
+    def remote_ref_sha(self, ref, remote="origin"):
+        """Current commit SHA of ref on remote via git ls-remote, or None if the ref does not exist."""
+        res = subprocess.run(["git", "-C", str(self.repo), "ls-remote", "--heads", remote, ref],
+                             capture_output=True, text=True)
+        if res.returncode != 0:
+            detail = (res.stderr.strip().splitlines() or [f"exit {res.returncode}"])[0]
+            raise Stop(1, f"git ls-remote {remote} {ref} failed: {detail}")
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == ref:
+                return parts[0]
+        return None
 
     def queued(self):
         return [l for l in self.outbox.read_text(encoding="utf-8").splitlines() if l.strip()] if self.outbox.exists() else []
@@ -803,33 +843,133 @@ class Conductor:
             left = f"; queued writes remain in {self.outbox}" if self.queued() else ""
             raise Stop(1, f"stale head SHA on PR #{pr_num}: {reason}{left}")
 
-    def save_sync_context(self, step, pr_before, local_head, sync_started=False):
-        if pr_before is None:
-            return
-        self.run.mkdir(parents=True, exist_ok=True)
-        payload = {"v": 1, "step": step, "pr": pr_before["number"],
-                   "remote_sha": pr_before["head_sha"], "local_head": local_head,
-                   "sync_started": sync_started}
-        tmp = self.sync_context_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-        os.replace(tmp, self.sync_context_path)
+    def save_sync_context(self, step, pr_before, local_head, sync_started=False, *,
+                          step_name=None, draft_sha=None, expected_remote_sha=None,
+                          answer_ctx=None, step_meta=None):
+        """Persist trusted sync provenance outside worker write reach, even before any PR exists."""
+        nwo, issue = self.gh_target()
+        if not nwo or issue is None:
+            return None
+        target_ref = f"refs/heads/jflow/{issue}"
+        branch = self.git(self.repo, "branch", "--show-current")
+        expected_pr_sha = pr_before["head_sha"] if pr_before and pr_before.get("head_sha") else None
+        if expected_remote_sha is None:
+            expected_remote_sha = self.remote_ref_sha(target_ref)
+        payload = {
+            "v": 2,
+            "step": step,
+            "step_name": step_name or step,
+            "repo_id": self.common_git_dir,
+            "checkout": str(self.repo.resolve()),
+            "nwo": nwo,
+            "issue": issue,
+            "pr": pr_before["number"] if pr_before else None,
+            "branch": branch,
+            "target_ref": target_ref,
+            "draft_sha": draft_sha,
+            "build_tip_sha": local_head,
+            "intended_sha": local_head,
+            "remote_sha": expected_remote_sha,
+            "expected_remote_sha": expected_remote_sha,
+            "expected_pr_sha": expected_pr_sha,
+            "local_head": local_head,
+            "sync_started": bool(sync_started),
+            "answer_ctx": answer_ctx,
+            "step_meta": step_meta,
+        }
+        guards.atomic_write_json(self.provenance_path, payload)
+        return payload
 
     def read_sync_context(self):
-        if not self.sync_context_path.exists():
-            return None
-        try:
-            data = json.loads(self.sync_context_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        return data if isinstance(data, dict) else None
+        return guards.read_json_file(self.provenance_path)
 
     def clear_sync_context(self):
+        self.provenance_path.unlink(missing_ok=True)
         self.sync_context_path.unlink(missing_ok=True)
 
-    def guard_before_sync(self, step, pr_before=None, head_before=None, retry=False, allow_pushed_local=False):
+    def sync_args_from_provenance(self, ctx):
+        if not ctx:
+            return ()
+        args = [
+            "--expected-sha", ctx["intended_sha"],
+            "--expected-branch", ctx["branch"],
+            "--expected-nwo", ctx["nwo"],
+            "--expected-issue", str(ctx["issue"]),
+            "--expected-remote-sha", ctx.get("expected_remote_sha") or "",
+        ]
+        if ctx.get("sync_started"):
+            args.append("--allow-pushed-sha")
+        return tuple(args)
+
+    def verify_sync_provenance(self, ctx, retry=False):
+        """Verify checkout, branch, repository, target ref, intended SHA, draft ancestry and expected remote state."""
+        nwo, issue = self.gh_target()
+        pr_now = self.guard_pr(pr_num=ctx["pr"] if (ctx and isinstance(ctx.get("pr"), int)) else None)
+        if not ctx:
+            raise Stop(1, f"missing trusted sync provenance for queued writes in {self.outbox}; "
+                          "refusing to publish without provenance. Verify your checkout and inspect or remove "
+                          f"{self.outbox} before retrying.")
+        required = ("repo_id", "checkout", "nwo", "issue", "branch", "target_ref", "intended_sha")
+        if any(k not in ctx or ctx[k] is None for k in required) or not SHA_RE.fullmatch(str(ctx["intended_sha"])):
+            raise Stop(1, f"incomplete trusted sync provenance for queued writes in {self.outbox}; "
+                          f"zero writes sent. Inspect or remove {self.outbox} to recover.")
+        expected_ref = f"refs/heads/jflow/{issue}"
+        recovery = (f"Switch back to branch {ctx['branch'] or '<detached>'} at commit {ctx['intended_sha'][:12]} "
+                    f"in {ctx['checkout']} (without discarding your work) and rerun conductor, "
+                    f"or inspect/remove {self.outbox}.")
+        reason = None
+        if ctx["repo_id"] != self.common_git_dir:
+            reason = f"repository mismatch ({ctx['repo_id']} != {self.common_git_dir})"
+        elif ctx["checkout"] != str(self.repo.resolve()):
+            reason = f"checkout mismatch ({ctx['checkout']} != {self.repo.resolve()})"
+        elif str(ctx["nwo"]).lower() != (nwo or "").lower() or int(ctx["issue"]) != issue:
+            reason = f"target mismatch (provenance {ctx['nwo']}#{ctx['issue']} != {nwo}#{issue})"
+        elif ctx["target_ref"] != expected_ref:
+            reason = f"target ref mismatch ({ctx['target_ref']} != {expected_ref})"
+        else:
+            branch_now = self.git(self.repo, "branch", "--show-current")
+            head_now = self.git(self.repo, "rev-parse", "HEAD")
+            if branch_now != ctx["branch"]:
+                reason = f"checkout branch is {branch_now or '<detached>'}, expected {ctx['branch']}"
+            elif head_now != ctx["intended_sha"]:
+                reason = f"local HEAD changed ({ctx['intended_sha'][:12]} -> {head_now[:12]})"
+            elif ctx.get("draft_sha") and not self.is_ancestor(ctx["draft_sha"], ctx["intended_sha"]):
+                reason = f"draft commit {ctx['draft_sha'][:12]} is not an ancestor of intended commit {ctx['intended_sha'][:12]}"
+            else:
+                actual_remote = self.remote_ref_sha(expected_ref)
+                exp_remote = ctx.get("expected_remote_sha") or None
+                exp_pr_sha = ctx.get("expected_pr_sha") or None
+                allowed_remote = {exp_remote} | ({ctx["intended_sha"]} if ctx.get("sync_started") else set())
+                if actual_remote not in allowed_remote:
+                    reason = (f"remote {expected_ref} moved externally "
+                              f"({(exp_remote or '<absent>')[:12]} -> {(actual_remote or '<absent>')[:12]})")
+                elif pr_now is not None:
+                    pr_sha = pr_now.get("head_sha") or None
+                    if actual_remote is not None:
+                        allowed_pr = {exp_pr_sha or exp_remote} | ({ctx["intended_sha"]} if ctx.get("sync_started") else set())
+                    elif exp_pr_sha is not None:
+                        allowed_pr = {exp_pr_sha, ctx["intended_sha"]}
+                    else:
+                        allowed_pr = {ctx["intended_sha"]} if ctx.get("sync_started") else set()
+                    if pr_sha not in allowed_pr:
+                        reason = (f"remote PR #{pr_now['number']} head moved externally "
+                                  f"({(exp_pr_sha or exp_remote or '<absent>')[:12]} -> {(pr_sha or '<absent>')[:12]})")
+        if reason:
+            self.log("stale-head", phase="before-sync", pr=pr_now["number"] if pr_now else ctx.get("pr"),
+                     expected_local_head=ctx.get("intended_sha"),
+                     expected_remote_sha=ctx.get("expected_remote_sha"),
+                     **{"for": ctx.get("step", "sync")})
+            raise Stop(1, f"stale head SHA / provenance mismatch: {reason}; "
+                          f"zero writes sent, queued writes remain in {self.outbox}. {recovery}")
+        return pr_now
+
+    def guard_before_sync(self, step, pr_before=None, head_before=None, retry=False, allow_pushed_local=False,
+                          provenance=None):
+        if provenance is not None:
+            return self.verify_sync_provenance(provenance, retry=retry)
         pr_now = self.guard_pr(pr_num=pr_before["number"] if pr_before else None)
         if pr_now is None:
-            return
+            return None
         items = self.outbox_items()
         receipt_shas = [m.group(1) for it in items if it.get("op") == "api"
                         for m in [RECEIPT_SHA_RE.search(((it.get("body") or {}).get("body") or ""))] if m]
@@ -848,6 +988,7 @@ class Conductor:
             self.check_head_freshness(step, "before-sync", pr_now, head_now,
                                       expected_remote=expected_remote, expected_local=expected_local,
                                       allow_pushed_local=allow_pushed_local and (has_ready or step == "done"))
+        return pr_now
 
     def resolve_actor(self):
         if self.actor is not None:
@@ -861,24 +1002,29 @@ class Conductor:
         return local_os_user()
 
     def read_starter(self):
-        if not self.starter_path.exists():
-            return None
-        try:
-            data = json.loads(self.starter_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        actor = data.get("actor") if isinstance(data, dict) else None
-        return actor.strip() if isinstance(actor, str) and actor.strip() else None
+        for path in (self.trusted_starter_path, self.starter_path):
+            data = guards.read_json_file(path)
+            actor = data.get("actor") if data else None
+            if isinstance(actor, str) and actor.strip():
+                return actor.strip()
+        return None
 
     def record_starter(self):
-        if self.read_starter():
+        existing = self.read_starter()
+        if existing:
+            if not self.trusted_starter_path.exists():
+                guards.atomic_write_json(self.trusted_starter_path, {
+                    "v": 1, "actor": existing,
+                    "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                })
             return
         actor = self.resolve_actor()
         if not actor:
             return
-        self.state.mkdir(parents=True, exist_ok=True)
         payload = {"v": 1, "actor": actor,
                    "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+        guards.atomic_write_json(self.trusted_starter_path, payload)
+        self.state.mkdir(parents=True, exist_ok=True)
         tmp = self.starter_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
         os.replace(tmp, self.starter_path)
@@ -917,6 +1063,36 @@ class Conductor:
             encoded = urllib.parse.quote(self.gate_label, safe="")
             self.gh_api(f"repos/{nwo}/issues/{issue}/labels/{encoded}", method="DELETE", missing=True)
 
+    def validate_done_proof(self, phase):
+        """Run jflow.py validate <slug> done outside worker control to verify candidate tree against latest clean receipt."""
+        env = dict(os.environ, JFLOW_TRUSTED_DECISIONS=str(self.decisions_path))
+        env.pop("JFLOW_GH_LOCAL", None)
+        res = subprocess.run([sys.executable, str(self.jflow), "validate", self.slug, "done", "--repo", str(self.repo)],
+                             capture_output=True, text=True, env=env)
+        if res.returncode != 0:
+            detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+            self.log("stale-proof", phase=phase, reason=detail)
+            left = f"; zero writes sent, queue preserved in {self.outbox}" if self.gh and self.queued() else ""
+            raise Stop(1, f"refusing done/ready ({phase}): {detail}{left}")
+
+    def verify_final_pr_ready(self):
+        """Before reporting exit 0 in GitHub mode, verify the live PR branch, SHA, readiness, proof, and non-merged state."""
+        pr_now = self.guard_pr()
+        if pr_now is None:
+            raise Stop(1, f"refusing completion: no open linked pull request found for {self.slug}")
+        if pr_now["draft"]:
+            raise Stop(1, f"refusing completion: PR #{pr_now['number']} is still a draft")
+        local_head = self.git(self.repo, "rev-parse", "HEAD")
+        target_ref = f"refs/heads/jflow/{pr_now['issue']}"
+        remote_sha = self.remote_ref_sha(target_ref)
+        if remote_sha != local_head:
+            raise Stop(1, f"refusing completion: remote {target_ref} ({(remote_sha or '<absent>')[:12]}) "
+                          f"does not match local HEAD ({local_head[:12]})")
+        if pr_now.get("head_sha") != local_head:
+            raise Stop(1, f"refusing completion: PR #{pr_now['number']} head SHA ({(pr_now.get('head_sha') or '<missing>')[:12]}) "
+                          f"does not match local HEAD ({local_head[:12]})")
+        self.validate_done_proof("final-pr")
+
     def unsynced(self):
         """A rerun's first look at the outbox: a step that exited 0 left it for a sync that failed, so sync it now;
         a failed step's writes are never sent. So are an interrupted one's: its start has no end after it."""
@@ -926,22 +1102,133 @@ class Conductor:
         if not steps or steps[-1]["event"] != "end" or steps[-1].get("exit") != 0:
             raise Stop(1, f"a failed step left queued GitHub writes in {self.outbox}; {KEPT}")
         ctx = self.read_sync_context()
-        ctx_step = ctx.get("step") if ctx and isinstance(ctx.get("step"), str) else "sync"
-        ctx_pr = ({"number": ctx["pr"], "head_sha": ctx.get("remote_sha") or ""}
-                  if ctx and isinstance(ctx.get("pr"), int) else None)
-        ctx_local = ctx.get("local_head") if ctx and isinstance(ctx.get("local_head"), str) else None
-        ctx_started = bool(ctx.get("sync_started")) if ctx else False
-        self.guard_before_sync(ctx_step, pr_before=ctx_pr, head_before=ctx_local, retry=True,
-                               allow_pushed_local=ctx_started)
-        if ctx_pr is not None and ctx_local is not None and not ctx_started:
-            self.save_sync_context(ctx_step, ctx_pr, ctx_local, sync_started=True)
+        pr_now = self.verify_sync_provenance(ctx, retry=True)
+        effects = self.validate_queue(
+            ctx["step_name"], pr_num=pr_now["number"] if pr_now else ctx.get("pr"),
+            expected_head=ctx["intended_sha"], answer_ctx=ctx.get("answer_ctx"),
+            step_meta=ctx.get("step_meta"), retry=True)
+        if effects.get("has_ready") or effects.get("has_done_record"):
+            self.validate_done_proof("retry-sync")
+        if not ctx.get("sync_started"):
+            ctx = dict(ctx, sync_started=True)
+            guards.atomic_write_json(self.provenance_path, ctx)
         print(f"Syncing the {len(self.queued())} queued writes a failed sync left.", flush=True)
-        self.jflow_live("sync")
+        self.jflow_live("sync", extra_args=self.sync_args_from_provenance(ctx))
         self.clear_sync_context()
+        if ctx.get("answer_ctx"):
+            self.record_answer_effects(ctx["answer_ctx"], effects)
 
-    def attempt(self, n, cli, seat, prompt, session_id=None, fallback=False):
+    def validate_queue(self, step_name, pr_num=None, expected_head=None, answer_ctx=None, step_meta=None, retry=False):
+        """Validate the complete outbox queue before sending any item. Rejects the entire queue on any violation."""
+        raw_lines = self.queued()
+        if not raw_lines:
+            return {}
+        nwo, issue = self.gh_target()
+        if not nwo or issue is None:
+            raise Stop(1, f"refusing queued writes: cannot resolve GitHub repo/issue for {self.slug}")
+        meta = step_meta or {}
+        ask_unapproved = False
+        if step_name == "build" and meta.get("ask_first"):
+            ask_unapproved = not guards.has_trusted_approval(
+                self.decisions_path, repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
+                spec_sha256=meta.get("spec_sha256"), action="approach")
+        live_ok = False
+        if step_name == "live":
+            live_ok = bool(meta.get("gate")) and guards.has_trusted_approval(
+                self.decisions_path, repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
+                spec_sha256=meta.get("spec_sha256"), action="gate", require_human=True)
+        ok, err, effects = guards.validate_outbox_queue(
+            raw_lines, step=step_name, nwo=nwo, issue=issue, pr_num=pr_num,
+            expected_head=expected_head, answer_ctx=answer_ctx,
+            live_authorized=live_ok, ask_first_unapproved=ask_unapproved, retry=retry)
+        if not ok:
+            self.log("queue-rejected", reason=err, **{"for": step_name})
+            raise Stop(1, f"refusing queued GitHub writes for {step_name}: {err}; "
+                          f"zero writes sent, queue preserved in {self.outbox}")
+        return effects
+
+    def check_ask_first_code(self, step_name, step_meta):
+        """Stop before syncing premature code when Ask first applies and approach is not yet approved."""
+        meta = step_meta or {}
+        ask = meta.get("ask_first")
+        if step_name != "build" or not ask:
+            return
+        nwo = meta.get("nwo") if self.gh else None
+        if guards.has_trusted_approval(
+                self.decisions_path, repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
+                spec_sha256=meta.get("spec_sha256"), action="approach"):
+            return
+        base_sha = meta.get("base_sha")
+        changed_files = []
+        if base_sha:
+            diff_out = self.git(self.repo, "diff", "--name-only", f"{base_sha}..HEAD").splitlines()
+            changed_files = [f for f in diff_out if f and (self.gh or not f.startswith(".jflow/") or f == ".jflow/config.json")]
+        dirty = [l[3:] for l in self.git(self.repo, "status", "--porcelain", "--untracked-files=all").splitlines()
+                 if l and (self.gh or not l[3:].startswith(".jflow/"))]
+        if changed_files or dirty:
+            sample = ", ".join((changed_files or dirty)[:5])
+            self.log("premature-code", ask_first=ask, files=(changed_files or dirty)[:10], **{"for": step_name})
+            raise Stop(1, f"refusing premature code under Ask first ({ask}): approach is not approved yet "
+                          f"(changed: {sample}); zero writes sent"
+                          + (f", queue preserved in {self.outbox}" if self.gh and self.queued() else ""))
+
+    def record_answer_effects(self, answer_ctx, effects):
+        """Record trusted host-side decisions authorized by an answer session."""
+        if not answer_ctx or not effects:
+            return
+        nwo = answer_ctx.get("nwo")
+        common = dict(repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
+                      spec_sha256=answer_ctx.get("spec_sha256"),
+                      question_sha256=answer_ctx.get("question_sha256"),
+                      decision="approve", words=answer_ctx.get("words", ""),
+                      actor=answer_ctx.get("actor", ""), source="human")
+        if effects.get("checks_allowed") is not None:
+            guards.append_decision(self.decisions_path, action="cap",
+                                   extra={"allowed": effects["checks_allowed"]}, **common)
+        if effects.get("accepted_items"):
+            guards.append_decision(self.decisions_path, action="accept",
+                                   extra={"accepted_items": effects["accepted_items"],
+                                          "check_sha": answer_ctx.get("check_sha")}, **common)
+        if effects.get("supply_check"):
+            guards.append_decision(self.decisions_path, action=f"supply:{effects['supply_check']}", **common)
+
+    def extract_file_answer_effects(self, head_before, answer_ctx):
+        """In file mode, inspect what an authorized answer session added to notes.md / spec.md."""
+        bkind = (answer_ctx or {}).get("blocker_kind")
+        ans_check_n = (answer_ctx or {}).get("check_n")
+        effects = {"checks_allowed": None, "accepted_items": [], "supply_check": None}
+        head_now = self.git(self.repo, "rev-parse", "HEAD")
+        if head_now == head_before:
+            return effects
+        notes_rel = f".jflow/{self.slug}/notes.md"
+        spec_rel = f".jflow/{self.slug}/spec.md"
+        notes_diff = self.git(self.repo, "diff", "--unified=0", f"{head_before}..{head_now}", "--", notes_rel)
+        added_notes = "\n".join(l[1:] for l in notes_diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+        for dkind, dval in guards.note_directives(added_notes):
+            if dkind == "yes":
+                if bkind == "stuck" and ans_check_n is not None and dval == f"supply check-{ans_check_n}":
+                    effects["supply_check"] = f"check-{ans_check_n}"
+                else:
+                    raise Stop(1, f"refusing answer step edit: cannot write control directive 'Yes: {dval}'")
+            elif dkind == "checks_allowed":
+                if bkind in ("cap", "carried", "edge") and dval >= 1:
+                    effects["checks_allowed"] = dval
+                else:
+                    raise Stop(1, "refusing answer step edit: cannot raise Checks allowed at this stop")
+            elif dkind == "live_done":
+                raise Stop(1, "refusing answer step edit: cannot assert Live done")
+        spec_diff = self.git(self.repo, "diff", "--unified=0", f"{head_before}..{head_now}", "--", spec_rel)
+        added_spec = "\n".join(l[1:] for l in spec_diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+        for am in guards.ACCEPTED_LINE_RE.finditer(added_spec):
+            if bkind not in ("edge", "carried", "stuck", "cap"):
+                raise Stop(1, "refusing answer step edit: cannot accept items at this stop")
+            effects["accepted_items"].append(f"{am.group(1)} {am.group(2)}")
+        return effects
+
+    def attempt(self, n, cli, seat, prompt, session_id=None, fallback=False, answer_ctx=None, step_meta=None):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output. fallback: the
         seat is a fallback seat, which its usage record says whatever --selection-policy is."""
+        step_name = "answer" if answer_ctx else n["step"]
         resume, acp = session_id is not None, self.acp(cli)
         if cli == "codex":
             check_codex()  # over ACP too: codex-acp runs the codex on PATH, as codex_wrapper() says
@@ -949,11 +1236,12 @@ class Conductor:
         session_id = session_id or (None if acp or cli in ("codex", "antigravity") else str(uuid.uuid4()))
         fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
                   **{k: seat[k] for k in ("model", "vendor", "effort")}, "transport": "acp" if acp else "headless"}
-        pr_before, head_before = None, None
+        pr_before, head_before, remote_before = None, None, None
+        head_at_start = self.git(self.repo, "rev-parse", "HEAD")
         if self.gh:
             pr_before = self.guard_pr()
             if pr_before and n["step"] == "check":
-                head_before = self.git(self.repo, "rev-parse", "HEAD")
+                head_before = head_at_start
                 self.check_head_freshness(n["step"], "before-check", pr_before, head_before)
             self.jflow_live("stage")  # before every step, so its snapshot is fresh
             if pr_before is None:
@@ -961,8 +1249,11 @@ class Conductor:
                 if snap_pr is not None:
                     pr_before = self.guard_pr(pr_num=snap_pr)
                     if n["step"] == "check":
-                        head_before = self.git(self.repo, "rev-parse", "HEAD")
+                        head_before = head_at_start
                         self.check_head_freshness(n["step"], "before-check", pr_before, head_before)
+            nwo_cur, issue_cur = self.gh_target()
+            if issue_cur is not None:
+                remote_before = self.remote_ref_sha(f"refs/heads/jflow/{issue_cur}")
         self.log("start", session="resume" if resume else "fresh", **fields)
         self.emit("step_start", n, cli=cli, model=seat["model"], effort=seat["effort"], session_id=session_id)
         print(f"Start {n['step']}: {cli}{' over ACP' if acp else ''}, {seat['model']} at {seat['effort']}, "
@@ -970,6 +1261,7 @@ class Conductor:
         self.count += 1
         out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
         box, env, self.session = self.box, dict(os.environ), session_id
+        env.pop("JFLOW_TRUSTED_DECISIONS", None)
         if self.gh:
             env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
         if cli == "antigravity":
@@ -1009,18 +1301,39 @@ class Conductor:
         self.emit("step_end", n, code=code, session_id=session_id)
         print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
               flush=True)
+        effects, provenance = {}, None
+        if code == 0:
+            self.check_ask_first_code(step_name, step_meta)
         if self.gh and code == 0:
             sync_local = head_before if n["step"] == "check" else self.git(self.repo, "rev-parse", "HEAD")
-            self.save_sync_context(n["step"], pr_before, sync_local, sync_started=False)
+            pr_num = pr_before["number"] if pr_before else None
+            # Validate the worker's complete queue BEFORE adding usage or syncing anything.
+            effects = self.validate_queue(step_name, pr_num=pr_num, expected_head=sync_local,
+                                          answer_ctx=answer_ctx, step_meta=step_meta)
+            if effects.get("has_ready") or effects.get("has_done_record"):
+                self.validate_done_proof("before-sync")
+            provenance = self.save_sync_context(
+                n["step"], pr_before, sync_local, sync_started=False, step_name=step_name,
+                draft_sha=effects.get("pr_create_sha"), expected_remote_sha=remote_before,
+                answer_ctx=answer_ctx, step_meta=step_meta)
         if code == 0:
             self.usage(n, seat, active, tokens, policy)
         if self.gh and code == 0:
-            self.guard_before_sync(n["step"], pr_before, head_before)
-            self.save_sync_context(n["step"], pr_before, sync_local, sync_started=True)
-            self.jflow_live("sync")
+            self.guard_before_sync(n["step"], pr_before, head_before, provenance=provenance)
+            effects = self.validate_queue(step_name, pr_num=pr_before["number"] if pr_before else None,
+                                          expected_head=sync_local, answer_ctx=answer_ctx, step_meta=step_meta)
+            if provenance is not None:
+                provenance = dict(provenance, sync_started=True)
+                guards.atomic_write_json(self.provenance_path, provenance)
+            self.jflow_live("sync", extra_args=self.sync_args_from_provenance(provenance))
             self.clear_sync_context()
+            if answer_ctx:
+                self.record_answer_effects(answer_ctx, effects)
         elif self.gh and self.queued():
             raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
+        elif not self.gh and code == 0 and answer_ctx:
+            file_effects = self.extract_file_answer_effects(head_at_start, answer_ctx)
+            self.record_answer_effects(answer_ctx, file_effects)
         return code, text, load_failed
 
     def usage(self, n, seat, active, tokens, policy):
@@ -1189,7 +1502,7 @@ class Conductor:
         f.write(f"\n{line}\n")
         print(f"  {line}", flush=True)
 
-    def step(self, n):
+    def step(self, n, answer_ctx=None, step_meta=None):
         prompt, before = n["command"] + (UNATTENDED if n["step"] == "done" else ""), self.tree()
         prompt += (GH_LOCAL if self.gh else NO_PUSH if n["step"] == "done" else "") + (
             LOCAL_APP if n["step"] == "check" and self.box["enabled"] else "")
@@ -1203,7 +1516,8 @@ class Conductor:
             fallback = prev.get("selection_policy") == "fallback"
         if n["session"] == "builder":
             if prev:
-                code, text, load_failed = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback)
+                code, text, load_failed = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback,
+                                                       answer_ctx=answer_ctx, step_meta=step_meta)
                 if code == 0:
                     return
                 # Over ACP, a failed session/load happens before session/prompt is ever sent, so pre-existing
@@ -1229,7 +1543,8 @@ class Conductor:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
                 raise Stop(1, f"conductor config maps no CLI to vendor {seat['vendor']}")
-            code, text, _ = self.attempt(n, cli, seat, prompt, fallback=fallback)
+            code, text, _ = self.attempt(n, cli, seat, prompt, fallback=fallback,
+                                         answer_ctx=answer_ctx, step_meta=step_meta)
             if code == 0:
                 return
             if code is not None and not REJECTED.search(text):
@@ -1321,6 +1636,33 @@ class Conductor:
               flush=True)
         return None
 
+    def save_pending(self, pending):
+        guards.atomic_write_json(self.pending_path, {
+            **pending, "v": 1,
+            "saved_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        })
+
+    def clear_pending(self):
+        self.pending_path.unlink(missing_ok=True)
+
+    def verify_pending_for_answer(self, current):
+        saved = guards.read_json_file(self.pending_path)
+        if saved is None:
+            return
+        if saved.get("repo_id") != current["repo_id"] or str(saved.get("target_id", "")) != str(current["target_id"]):
+            raise Stop(1, "refusing --answer: pending decision belongs to another repository or issue")
+        if (saved.get("nwo") or "").lower() != (current.get("nwo") or "").lower():
+            raise Stop(1, "refusing --answer: pending decision repository does not match")
+        if saved.get("spec_sha256") != current.get("spec_sha256"):
+            self.save_pending(current)
+            raise Stop(1, "refusing --answer: the spec changed since the run stopped for the human; "
+                          "review the updated stop before answering")
+        if (saved.get("question_sha256") != current.get("question_sha256")
+                or saved.get("blocker_kind") != current.get("blocker_kind")):
+            self.save_pending(current)
+            raise Stop(1, "refusing --answer: the pending question changed since the run stopped for the human; "
+                          "review the updated stop before answering")
+
     def drive(self):
         before, first = None, True
         if self.answer is not None:
@@ -1330,17 +1672,39 @@ class Conductor:
         if self.gh:
             self.unsynced()
         while True:
-            n = self.jflow_json("next", self.slug, "--json")
+            n = self.jflow_json("next", self.slug, "--json", "--meta")
+            meta = n.get("meta") or {}
             point = n.get("wait_point")
             if first and self.answer is not None and not n["blocker"]:
                 raise Stop(1, "--answer given, but jflow next is not stopped for the human")
             if n["blocker"]:
-                words = self.answer if first else None
+                nwo = meta.get("nwo") if self.gh else None
+                pending = {
+                    "repo_id": self.common_git_dir,
+                    "nwo": nwo,
+                    "target_id": self.target_id,
+                    "spec_sha256": meta.get("spec_sha256"),
+                    "question_sha256": meta.get("question_sha256"),
+                    "blocker_kind": meta.get("blocker_kind"),
+                    "wait_point": point,
+                    "check_n": meta.get("check_n"),
+                    "check_sha": meta.get("checked_sha"),
+                }
+                words, actor = (self.answer if first else None), None
                 if words is not None:
-                    self.check_steering_guard(require_starter=True)
+                    actor = self.check_steering_guard(require_starter=True)
+                    self.verify_pending_for_answer(pending)
+                    if meta.get("blocker_kind") in ("missing_gate", "ask_first_code"):
+                        raise Stop(1, f"refusing --answer: {n['why']}; resolve the spec or branch first")
                 # --answer stands for the whole invocation: Jev stays out of every later stop too.
                 approved = self.jev(point, n["blocker"]) if point and self.answer is None else None
                 if approved:
+                    guards.append_decision(
+                        self.decisions_path, repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
+                        spec_sha256=meta.get("spec_sha256"), question_sha256=meta.get("question_sha256"),
+                        action=point, decision="approve", words=approved,
+                        actor=self.config["jev"]["model"], source="jev")
+                    self.clear_pending()
                     self.yes(point, approved)
                     before, first = None, False
                     continue
@@ -1353,8 +1717,11 @@ class Conductor:
                         raise Stop(1, "--answer is blank; give the human's reply to the question")
                     # Logged first, so a step that fails still shows what it was told.
                     self.log("answer", point=None, words=words.strip())
+                    answer_ctx = {**pending, "actor": actor, "words": words.strip()}
+                    self.clear_pending()
                     self.step({"step": "accept", "n": None, "role": "builder", "session": "builder",
-                               "command": ANSWER.format(slug=self.slug, blocker=n["blocker"], words=words.strip())})
+                               "command": ANSWER.format(slug=self.slug, blocker=n["blocker"], words=words.strip())},
+                              answer_ctx=answer_ctx, step_meta=meta)
                     before, first = None, False
                     continue
                 if words is None and point and sys.stdin.isatty():
@@ -1367,20 +1734,36 @@ class Conductor:
                 if point and words is not None:
                     # Only a plain yes is consent: "No, do not run it" or "go ahead" must not become a Yes: line.
                     if words.strip().lower() not in ("yes", "y"):
+                        self.save_pending(pending)
                         raise Stop(2, f"Not approved: the answer was not yes, so nothing was recorded. {ask}")
+                    guards.append_decision(
+                        self.decisions_path, repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
+                        spec_sha256=meta.get("spec_sha256"), question_sha256=meta.get("question_sha256"),
+                        action=point, decision="approve", words=words.strip(),
+                        actor=actor or self.resolve_actor() or "human", source="human")
+                    self.clear_pending()
                     self.yes(point, words.strip())
                     before, first = None, False
                     continue
+                self.save_pending(pending)
                 raise Stop(2, ask)
             first = False
             if n["step"] is None:
+                if self.gh:
+                    self.verify_final_pr_ready()
                 raise Stop(0, f"Nothing next: {n['why']}.")
             if n["step"] == "spec":
                 raise Stop(2, f"Write the spec first: jflow spec {self.slug}. {n['why']}.")
+            if n["step"] == "live":
+                nwo = meta.get("nwo") if self.gh else None
+                if not meta.get("gate") or not guards.has_trusted_approval(
+                        self.decisions_path, repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
+                        spec_sha256=meta.get("spec_sha256"), action="gate", require_human=True):
+                    raise Stop(1, "refusing live step: no valid trusted human gate approval bound to this run and spec")
             if n == before:
                 raise Stop(1, f"no progress: {n['step']} ran and jflow next is unchanged")
             before = n
-            self.step(n)
+            self.step(n, step_meta=meta)
             self.done = self.done or n["step"] == "done"
 
     def close(self, stop):
@@ -1957,7 +2340,7 @@ def main(argv_=None):
         print(result.reason, file=sys.stderr if result.code == 1 else sys.stdout)
         return result.code
     finally:
-        for fd in c.lock:  # after close()'s stop line, log commit and push: a reader then sees the run as stopped
+        for fd in reversed(c.lock):  # after close()'s stop line, log commit and push: a reader then sees the run as stopped
             os.close(fd)
         sys.stdout = stdout
         for signum, handler in handlers.items():
