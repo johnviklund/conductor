@@ -3,6 +3,7 @@
 ## Verifying your work
 
 Run `python3 -m unittest discover -s .github/skills/conductor/scripts/tests`.
+During `jflow check`, run only targeted tests. Leave the full suite to `jflow done`.
 There is no separate build, typecheck or lint command.
 
 A test or check that isolates Copilot with its own `COPILOT_CACHE_HOME` makes one cache folder per
