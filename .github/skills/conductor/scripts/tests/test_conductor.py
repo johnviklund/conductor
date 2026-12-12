@@ -3349,9 +3349,16 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(self.git("log", "--format=%s").splitlines().count("fake fix"), 1)
 
     def test_outside_commit_during_step_stops(self):
-        """#40 check-1 defect 2: a commit made in the checkout while the build runs is not the build's; conductor
-        stops after the build, before its sync pushes anything, and no check starts."""
-        self.gh_fixture(checks=ALL_PROVED, hold=["build"])
+        """#40 check-1 defect 2 and check-2 defect 2: a commit made in the checkout while the build runs is not the
+        build's, even after the build's own reset moves HEAD onto it; conductor stops after the build, before its sync
+        pushes anything, and no check starts."""
+        for reset in ([], ["build"]):
+            with self.subTest(reset=bool(reset)):
+                self.setUp()
+                self.outside_commit_during_build(reset)
+
+    def outside_commit_during_build(self, reset):
+        self.gh_fixture(checks=ALL_PROVED, hold=["build"], reset=reset)
         proc = self.popen(target="#3")
         self.held_step()
         (self.repo / "external.py").write_text("# an outside correction\n")
@@ -3367,6 +3374,20 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(self.pushed(), "")
         log = self.repo / ".git/jflow/3/conductor.jsonl"
         self.assertEqual(self.lines("unknown-authorship", path=log)[0]["commits"], [outside])
+
+    def test_github_failed_finding_step_not_resent(self):
+        """#40 check-2 defect 1: a GitHub-mode finding fix that commits and queues a note, then exits 3, is not sent
+        again once the queued writes are cleared and conductor reruns."""
+        self.gh_fixture(checks=ALL_PROVED * 2)
+        self.assertEqual(self.conduct(target="#3").returncode, 0)
+        scenario = {"target": "#3", "checks": ALL_PROVED * 2}
+        (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, queue_fail=["fix"])))
+        self.assertEqual(self.conduct("--finding", self.finding("Fix the date parser.\n"), target="#3").returncode, 1)
+        (self.repo / ".git/jflow/3/outbox.jsonl").write_text("")
+        (self.tmp / "scenario.json").write_text(json.dumps(scenario))
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.delivered()), 1)
 
     def jflow_config(self, **config):
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, **config}))

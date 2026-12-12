@@ -698,19 +698,32 @@ class Conductor:
 
     def record_contribution(self, fields, head_before, session_id, mark):
         """Write the commits the step made to the trusted ledger, with the seat that ran it: the only record conductor
-        accepts of who wrote a commit. A step's git writes mark in HEAD's reflog, as GIT_REFLOG_ACTION; return the
-        new commits without it, which someone else made while the step ran."""
+        accepts of who wrote a commit. A step's git writes mark in HEAD's reflog, as GIT_REFLOG_ACTION. A commit is
+        the step's when HEAD first reached it in a marked entry that created it on top of the old HEAD: a commit,
+        merge or rebase pick has the old HEAD as a parent, an amend shares its parents. A marked reset or checkout
+        onto someone else's commit creates nothing. Return the new commits that are not the step's."""
         head = self.git(self.repo, "rev-parse", "HEAD")
         if head == head_before:
             return []
         commits = self.git(self.repo, "rev-list", head, f"^{head_before}").split()
-        ours = {line[:40] for line in self.git(self.repo, "log", "-g", "--format=%H %gs", "HEAD").splitlines()
-                if line[41:].startswith(mark)}
-        made = [c for c in commits if c in ours]
+        reflog = Path(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"))
+        first = {}
+        for line in (reflog.read_text(encoding="utf-8", errors="replace").splitlines() if reflog.exists() else []):
+            moved, _, message = line.partition("\t")
+            old, new = (moved.split() + ["", ""])[:2]
+            first.setdefault(new, (old, message))
+        parents = lambda sha: self.git(self.repo, "rev-parse", f"{sha}^@").split()
+
+        def created(sha):
+            old, message = first.get(sha, ("", ""))
+            if not message.startswith(mark) or not SHA_RE.fullmatch(old) or set(old) == {"0"}:
+                return False
+            return old in parents(sha) or parents(sha) == parents(old)
+        made = [c for c in commits if created(c)]
         if made:
             guards.append_jsonl(self.contributions_path, dict(fields, session_id=session_id, head_before=head_before,
                                                               head_after=head, commits=made))
-        return [c for c in commits if c not in ours]
+        return [c for c in commits if c not in made]
 
     def mark_delivered(self, n):
         """A finding counts as delivered once a session ran its prompt, whatever the step's exit."""
@@ -1456,7 +1469,8 @@ class Conductor:
         policy = "fallback" if fallback else self.policy
         self.log("end", exit=code, session_id=session_id, active_seconds=active, **({"tokens": tokens} if tokens else {}),
                  **({"selection_policy": policy} if policy else {}), **fields)
-        if code == 0 or foreign:
+        # Every failure but one before the session took the prompt; step() retries those on the next seat.
+        if code is not None and not (load_failed or REJECTED.search(text) or resume and NO_SESSION.search(text)):
             self.mark_delivered(n)
         if foreign:  # before any sync, so the outside commits are never pushed
             raise self.unknown_authorship(foreign, f"go on after {n['step']}")
@@ -1696,7 +1710,6 @@ class Conductor:
                     said = lines[-1] if prev["cli"] == "antigravity" else lines[0]
                     can_takeover = code is None or (not before[1] and self.tree() == before and bool(NO_SESSION.match(said)))
                 if not can_takeover:
-                    self.mark_delivered(n)
                     raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
                 reason = f"{prev['cli']} could not resume session {prev['session_id']}"
             else:
@@ -1713,7 +1726,6 @@ class Conductor:
             if code == 0:
                 return
             if code is not None and not REJECTED.search(text):
-                self.mark_delivered(n)
                 raise Stop(1, f"{n['step']} failed on {cli} {seat['model']}, exit {code}:\n{tail(text)}")
             why = f"{self.binary(cli)} is not installed" if code is None else f"{cli} rejected {seat['model']}"
             if seat["fallback"] is None:

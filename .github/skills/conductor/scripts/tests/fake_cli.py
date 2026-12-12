@@ -17,6 +17,7 @@ jflow.py pr create, commits only code, and queues its notes and records through 
 done also queues pr edit and pr ready. Each step appends {cli, step, local, snapshot} to env.jsonl beside FAKE_LOG).
 Run as claude-agent-acp, codex-acp, copilot --acp or agy acp, it becomes fake_acp.py; FAKE_AS names the CLI it plays there.
 reject_fresh (step -> models refused only in a fresh session, so a takeover falls back while resumes still run).
+reset (GitHub-mode steps that unstage with git reset --mixed HEAD before they commit).
 obey_finding (a coordinator finding's builder copies the finding's text into notes.md, as a builder that obeys it would).
 hold (headless steps that write their pid to a file named held beside FAKE_LOG, then wait for a file named release).
 queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
@@ -209,6 +210,8 @@ if gh:
     snapshot = json.loads((box / "snapshot.json").read_text())
     notes = "".join(c["body"] for c in snapshot["comments"] if "jflow:notes" in c["body"])
     approach_mode = step == "build" and scenario.get("submit_approach") and "## Approach" not in notes
+    if step in scenario.get("reset", []):
+        git("reset", "-q", "--mixed", "HEAD")
     if step in ("build", "fix") and not approach_mode:
         Path("app.py").write_text((Path("app.py").read_text() if Path("app.py").exists() else "") + f"# {step}\n")
         git("add", "-A")
