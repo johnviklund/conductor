@@ -1,10 +1,11 @@
-"""Host-side safety guards for conductor: trusted decision ledger, full-queue validation,
-sync provenance, and candidate-tree proof verification.
+"""Host-side safety guards for conductor: trusted decision ledger, contribution ledger, findings queue,
+full-queue validation, sync provenance, and candidate-tree proof verification.
 
 Standard library only, Python 3.9+. Stored outside the repo and .git so sandboxed workers
 cannot tamper with trusted approvals or sync provenance.
 """
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -54,6 +55,55 @@ def read_json_file(path):
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def is_code_path(path):
+    """jflow's rule: a path counts as code unless it is a .jflow/ run file; .jflow/config.json counts."""
+    return bool(path) and (not path.startswith(".jflow/") or path == ".jflow/config.json")
+
+
+def append_jsonl(path, record):
+    """Append one record under an exclusive flock, so a coordinator and a running conductor never interleave."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(dict(record, v=1, at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")),
+                           sort_keys=True) + "\n")
+
+
+def read_jsonl(path):
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        lines = f.read().splitlines()
+    out = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get("v") == 1:
+            out.append(item)
+    return out
+
+
+def finding_state(findings_path, fid):
+    """submitted, delivered or returned for a known finding id; None for an unknown one."""
+    state = None
+    for item in read_jsonl(findings_path):
+        if item.get("id") == fid:
+            state = item.get("event")
+    return state
+
+
+def pending_findings(findings_path):
+    """Submitted findings not yet delivered or returned, oldest first."""
+    items, done = read_jsonl(findings_path), set()
+    for item in items:
+        if item.get("event") in ("delivered", "returned"):
+            done.add(item.get("id"))
+    return [i for i in items if i.get("event") == "submitted" and i.get("id") not in done]
 
 
 def append_decision(decisions_path, *, repo_id, nwo, target_id, spec_sha256, question_sha256,

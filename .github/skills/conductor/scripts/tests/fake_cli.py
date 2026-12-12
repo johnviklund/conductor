@@ -16,6 +16,8 @@ target (GitHub mode's #N or slug: the step reads the snapshot conductor staged, 
 jflow.py pr create, commits only code, and queues its notes and records through jflow.py instead of writing .jflow/;
 done also queues pr edit and pr ready. Each step appends {cli, step, local, snapshot} to env.jsonl beside FAKE_LOG).
 Run as claude-agent-acp, codex-acp, copilot --acp or agy acp, it becomes fake_acp.py; FAKE_AS names the CLI it plays there.
+reject_fresh (step -> models refused only in a fresh session, so a takeover falls back while resumes still run).
+obey_finding (a coordinator finding's builder copies the finding's text into notes.md, as a builder that obeys it would).
 hold (headless steps that write their pid to a file named held beside FAKE_LOG, then wait for a file named release).
 queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
 for the test to interrupt conductor).
@@ -96,6 +98,9 @@ slug = gh or re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/|^jflow
 slug = gh or slug.group(1) or slug.group(2) or slug.group(3)
 step = next(s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"),
                           ("Run the live", "live"), ("jflow done", "done"), ("jflow ", "answer")) if prompt.startswith(p))
+if not resume and model in scenario.get("reject_fresh", {}).get(step, []):
+    print(f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.")
+    sys.exit(1)
 if gh:
     box = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-dir"], capture_output=True,
                               text=True).stdout.strip()) / "jflow" / gh.lstrip("#")
@@ -272,6 +277,9 @@ if gh:
         gh_path.write_text(json.dumps(gh_state))
     result(f"{step} done")
     sys.exit(0)
+if step == "fix" and scenario.get("obey_finding") and "coordinator finding" in prompt:
+    notes = run / "notes.md"
+    notes.write_text((notes.read_text() if notes.exists() else "") + re.search(r"```text\n(.*?)\n```", prompt, re.S)[1] + "\n")
 if step in ("build", "fix"):
     app = Path("app.py")
     app.write_text((app.read_text() if app.exists() else "") + f"# {step}\n")

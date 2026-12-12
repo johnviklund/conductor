@@ -34,7 +34,7 @@ Done when the script exits. Report its last line to the human as it stands:
 
 | Exit | Meaning | What to tell the human |
 |---|---|---|
-| 0 | `next` reports nothing next, usually after done | the run is finished |
+| 0 | `next` reports nothing next, usually after done, or `--finding` queued its finding for a running conductor | the run is finished, or the finding is queued |
 | 2 | a human stop: a wait point, a BLOCKED row, the check cap, or no ready spec | the decision it names |
 | 1 | an error: a step failed, made no progress, or no seat would start | the error and the step's log path |
 | 130, 143 | `SIGINT` or `SIGTERM` stopped the run | which step was interrupted |
@@ -150,7 +150,8 @@ sees any lock file and `.jflow/<slug>/` stays clean.
 - **A second start.** While a conductor runs or is starting, any other conductor on the same run
   exits 1 at once, without waiting. That covers `--answer` reruns and both `#N` and the issue URL.
   Its stderr names the running conductor's `pid` and `started_at`, or says it is still starting. It writes no log line, touches no `outbox.jsonl` or temp
-  folder, and runs no `jflow.py`, `git commit` or `git push`.
+  folder, and runs no `jflow.py`, `git commit` or `git push`. A second start with `--finding` queues
+  the finding first, then exits 0 with the same names on stdout.
 - **Stopping it from outside.** Check that the lock is held, read `pid` from the file, and send
   `SIGTERM` to that pid alone, never to its process group. Conductor stops as *Stopping* under
   *ACP* says, exits 143 and releases the lock.
@@ -238,7 +239,9 @@ In jflow's issue and pull request mode the run lives in GitHub comments, and the
   `sync-provenance.json` stop safely with zero writes until inspected or removed; pre-existing
   untrusted `Yes:` comments on GitHub no longer authorize `live` or `Ask first` without a fresh
   bound `--answer`; existing runs with `WAITING` rows and `Gate: none` stop safely for the human
-  instead of executing `live`.
+  instead of executing `live`. Code commits made before conductor kept `contributions.jsonl` have no
+  record of their author, so such a run stops with unknown authorship at its next check or
+  completion, as *Who wrote the code* says.
 
 ## Answer a wait point
 
@@ -276,6 +279,57 @@ there. The builder writes the line the reply stands for, such as a `## Accepted`
 on. The reply counts once: if the stop is still there after the builder ends, conductor stops with
 exit 2 again. A blank `--answer`, or an `--answer` when `jflow.py next` is not stopped for the human,
 exits 1 and starts no session. Jev is never asked at these stops.
+
+## Send a finding to the builder
+
+A coordinator who finds a defect, during a run or after done has handed the pull request over for
+review, sends it to the builder instead of editing the code:
+
+```bash
+python3 <this skill's folder>/scripts/conductor.py SLUG --finding FILE < /dev/null
+```
+
+`FILE` is a UTF-8 text file of 1 to 50,000 characters holding the finding and its reproduction.
+Conductor refuses it with exit 1 when it is empty, too long or holds a key-like value, and with
+`--answer` or `--check`.
+
+- **Queue.** Conductor saves the finding in its trusted state folder, `$XDG_STATE_HOME/conductor/` or
+  `~/.local/state/conductor/`, outside the repo and `.git`. Its id is `F-` and the first 12 hex
+  digits of the text's SHA-256, so the same text is never queued twice. The submission changes no
+  code, spec, note or approval.
+- **Delivery.** When a conductor already runs on the run, the submission exits 0 and that conductor
+  sends the finding after its current step. Otherwise this invocation takes the run and sends it.
+  Once a build has run, conductor sends each queued finding, oldest first, to the builder session as
+  a `fix` step before it acts on `jflow.py next`. A finding counts as delivered when that step exits
+  0, so a restart never sends it again; a failed or interrupted delivery is sent on the next run.
+- **No authority.** A finding approves no wait point, raises no check limit, accepts nothing and
+  changes no spec, and its prompt tells the builder so. When the builder still writes a `Yes:`,
+  `Checks allowed:` or `Live done:` line or changes `spec.md` after a finding, conductor stops with
+  exit 1 and records no decision. In GitHub mode the queue validation refuses those lines before
+  they are sent. The gate, the check cap and every other stop stay in force.
+- **After done.** In GitHub mode the fix changes the code under the ready pull request, so jflow asks
+  for a fresh check and done runs again. A `.jflow/` run whose spec says `Status: done` cannot be
+  checked again, so conductor returns the finding undelivered with exit 1 and asks for a new run.
+
+## Who wrote the code
+
+After each step, conductor records the commits it left on the branch, with the step's vendor, model
+and session, in `contributions.jsonl` in its trusted state folder. Conductor trusts no other record
+of authorship: git author names and commit trailers never establish a vendor.
+
+- **Unknown authorship.** Before each check and before it reports a run complete, conductor lists
+  the commits since the spec's `Base` that change code, which is any path outside the `.jflow/` run
+  files. When a step it ran made none of them, as with a hand edit or another tool's correction, it
+  stops with exit 1 and names the commits. To recover, move them to another branch, `git reset
+  --keep` the branch to before them, and send what they change with `--finding`, so the builder
+  makes the change.
+- **Independent checker.** With jflow's `different_vendors` true, every vendor that wrote a code
+  commit is a contributor, the latest builder and any checker that committed included. Conductor
+  takes jflow's check seat chain, or the `other_vendor` chain when the check seat's vendor is a
+  contributor, and skips every seat in it whose vendor is a contributor, fallbacks included. Each
+  check logs an `"event": "independence"` line with `contributors` and `skipped`. When no seat is
+  left, or the last eligible one will not start, conductor stops with exit 1 and says to add a seat
+  on another vendor. With `different_vendors` false, the check seat is jflow's, as before.
 
 ## Steering guard
 
