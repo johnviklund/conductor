@@ -696,30 +696,40 @@ class Conductor:
                                                  "actor": (self.actor or local_os_user()).strip()})
         return f"Queued finding {fid}."
 
-    def record_contribution(self, fields, head_before, session_id, mark):
-        """Write the commits the step made to the trusted ledger, with the seat that ran it: the only record conductor
-        accepts of who wrote a commit. A step's git writes mark in HEAD's reflog, as GIT_REFLOG_ACTION. A commit is
-        the step's when HEAD first reached it in a marked entry that created it on top of the old HEAD: a commit,
-        merge or rebase pick has the old HEAD as a parent, an amend shares its parents. A marked reset or checkout
-        onto someone else's commit creates nothing. Return the new commits that are not the step's."""
+    def step_hooks(self, env):
+        """Give one step a post-commit hook, through GIT_CONFIG_PARAMETERS, that writes each commit its own git
+        creates to a record file only its environment names; wrappers keep the repo's own hooks running. Commits
+        made by any other process, in this worktree or another, never reach the record. Return the hooks folder and
+        the record."""
+        tag = uuid.uuid4().hex
+        hooks, record = self.state / f"hooks-{tag}", self.state / f"commits-{tag}"
+        hooks.mkdir(parents=True)
+        own = Path(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+        kept = {p.name for p in own.iterdir() if p.is_file() and os.access(p, os.X_OK)} if own.is_dir() else set()
+        for name in kept | {"post-commit"}:
+            (hooks / name).write_text("#!/bin/sh\n" + ('git rev-parse HEAD >> "$CONDUCTOR_STEP_COMMITS"\n'
+                                                       if name == "post-commit" else "")
+                                      + (f'exec {shlex.quote(str(own / name))} "$@"\n' if name in kept else ""))
+            (hooks / name).chmod(0o755)
+        quoted = "'" + str(hooks).replace("'", "'\\''").replace("!", "'\\!'") + "'"
+        env["GIT_CONFIG_PARAMETERS"] = f"{env.get('GIT_CONFIG_PARAMETERS', '')} 'core.hookspath'={quoted}".strip()
+        env["CONDUCTOR_STEP_COMMITS"] = str(record)
+        return hooks, record
+
+    def record_contribution(self, fields, head_before, session_id, hooks, record):
+        """Write the commits the step's own git created to the trusted ledger, with the seat that ran it: the only
+        record conductor accepts of who wrote a commit. A reset, checkout or fast-forward onto someone else's
+        commit creates nothing. Return the new commits on the branch that the step did not create."""
         head = self.git(self.repo, "rev-parse", "HEAD")
+        try:
+            created = set(record.read_text(encoding="utf-8").split()) if record.exists() else set()
+        finally:
+            shutil.rmtree(hooks, ignore_errors=True)
+            record.unlink(missing_ok=True)
         if head == head_before:
             return []
         commits = self.git(self.repo, "rev-list", head, f"^{head_before}").split()
-        reflog = Path(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"))
-        first = {}
-        for line in (reflog.read_text(encoding="utf-8", errors="replace").splitlines() if reflog.exists() else []):
-            moved, _, message = line.partition("\t")
-            old, new = (moved.split() + ["", ""])[:2]
-            first.setdefault(new, (old, message))
-        parents = lambda sha: self.git(self.repo, "rev-parse", f"{sha}^@").split()
-
-        def created(sha):
-            old, message = first.get(sha, ("", ""))
-            if not message.startswith(mark) or not SHA_RE.fullmatch(old) or set(old) == {"0"}:
-                return False
-            return old in parents(sha) or parents(sha) == parents(old)
-        made = [c for c in commits if created(c)]
+        made = [c for c in commits if c in created]
         if made:
             guards.append_jsonl(self.contributions_path, dict(fields, session_id=session_id, head_before=head_before,
                                                               head_after=head, commits=made))
@@ -1429,8 +1439,6 @@ class Conductor:
         env.pop("JFLOW_TRUSTED_DECISIONS", None)
         if self.gh:
             env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
-        # Git puts GIT_REFLOG_ACTION in HEAD's reflog for each commit, amend, rebase pick or merge of the step's own.
-        mark = env["GIT_REFLOG_ACTION"] = f"conductor-step-{uuid.uuid4().hex}"
         if cli == "antigravity":
             for key in AGY_STRIP_ENV:
                 env.pop(key, None)
@@ -1445,6 +1453,7 @@ class Conductor:
                               f"{', '.join(box['hosts'])}; install slirp4netns or run this seat on another CLI")
             env["COPILOT_HOME"] = str(copilot_home(self.run, box))
         # Active time is the CLI's run alone: stage, sync, next, Jev and a human's wait point all fall outside it.
+        hooks, record = self.step_hooks(env)
         started, load_failed = time.monotonic(), False
         try:
             if acp:
@@ -1456,7 +1465,7 @@ class Conductor:
         except KeyboardInterrupt as e:
             # No end line: a start with no end tells a rerun this step's queued writes are never sent.
             self.log("interrupted", signal=str(e) or "SIGINT", session_id=self.session, **fields)
-            self.record_contribution(fields, head_at_start, self.session, mark)
+            self.record_contribution(fields, head_at_start, self.session, hooks, record)
             self.mark_delivered(n)
             raise
         active = round(time.monotonic() - started, 2)
@@ -1465,7 +1474,7 @@ class Conductor:
             found = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
             session_id = found.group(1) if found else None
         self.session = session_id
-        foreign = self.record_contribution(fields, head_at_start, session_id, mark)
+        foreign = self.record_contribution(fields, head_at_start, session_id, hooks, record)
         policy = "fallback" if fallback else self.policy
         self.log("end", exit=code, session_id=session_id, active_seconds=active, **({"tokens": tokens} if tokens else {}),
                  **({"selection_policy": policy} if policy else {}), **fields)

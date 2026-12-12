@@ -315,20 +315,22 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
 
 ## Who wrote the code
 
-Each step runs with its own `GIT_REFLOG_ACTION`, a marker no outside process has, and git writes it
-into HEAD's reflog for every commit, amend, rebase pick or merge the step makes.
-After the step, conductor credits the step with a new commit only when HEAD first reached that commit
-in a marked entry that created it: a commit, merge or rebase pick whose parents hold the old HEAD, or
-an amend that shares the old HEAD's parents. A marked reset or checkout onto someone else's commit
-creates nothing. Conductor records the step's commits, with its vendor, model and session, in
-`contributions.jsonl` in its trusted state folder. Conductor trusts no other
-record of authorship: git author names and commit trailers never establish a vendor.
+Each step's git runs with a `post-commit` hook, set through `GIT_CONFIG_PARAMETERS` as
+`core.hooksPath`. The hook writes each commit the step's own git creates to a record file that only the
+step's environment names, `CONDUCTOR_STEP_COMMITS` in `<git-dir>/jflow/<id>/`. Wrappers in that hooks
+folder run the repo's own hooks as before. Commit, amend, cherry-pick and rebase picks run the hook; a
+reset, checkout or fast-forward creates no commit and runs none. After the step, conductor credits the
+step with the new commits on the branch that are in its record, and records them, with the step's
+vendor, model and session, in `contributions.jsonl` in its trusted state folder. Conductor trusts no
+other record of authorship: git author names and commit trailers never establish a vendor.
 
-- **Outside commits during a step.** A new commit without the step's marker came from someone else
-  working in the checkout while the step ran. Conductor stops with exit 1 right after that step,
-  before it syncs or pushes anything, as for unknown authorship below. A CLI that drops
-  `GIT_REFLOG_ACTION` from its commands' environment makes every commit it writes look outside, so
-  its steps stop the same way.
+- **Outside commits during a step.** A new commit missing from the step's record came from another
+  process: someone working in the checkout, or a commit made in another worktree or clone that the
+  step reset, checked out or fast-forwarded onto. Conductor stops with exit 1 right after that step,
+  before it syncs or pushes anything, as for unknown authorship below. A step's own non-fast-forward
+  `git merge` runs `post-merge`, not `post-commit`, so its merge commit stops the run the same way. A
+  CLI that drops `GIT_CONFIG_PARAMETERS` or `CONDUCTOR_STEP_COMMITS` from its commands' environment, or
+  a sandbox that cannot write `<git-dir>/jflow/<id>/`, makes every commit it writes look outside.
 
 - **Unknown authorship.** Before each check and before it reports a run complete, conductor lists
   the commits since the spec's `Base` that change code, which is any path outside the `.jflow/` run

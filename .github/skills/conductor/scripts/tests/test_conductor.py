@@ -3349,22 +3349,27 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(self.git("log", "--format=%s").splitlines().count("fake fix"), 1)
 
     def test_outside_commit_during_step_stops(self):
-        """#40 check-1 defect 2 and check-2 defect 2: a commit made in the checkout while the build runs is not the
-        build's, even after the build's own reset moves HEAD onto it; conductor stops after the build, before its sync
-        pushes anything, and no check starts."""
-        for reset in ([], ["build"]):
-            with self.subTest(reset=bool(reset)):
+        """#40 check-1 defect 2, check-2 defect 2 and check-3 defect 1: a commit made while the build runs, in the
+        checkout or in a linked worktree on the build's HEAD, is not the build's, even after the build's own reset
+        moves HEAD onto it; conductor stops after the build, before its sync pushes anything, and no check starts."""
+        for where, reset in (("checkout", []), ("checkout", ["build"]), ("linked worktree", ["build"])):
+            with self.subTest(where=where, reset=bool(reset)):
                 self.setUp()
-                self.outside_commit_during_build(reset)
+                self.outside_commit_during_build(where, reset)
 
-    def outside_commit_during_build(self, reset):
+    def outside_commit_during_build(self, where, reset):
         self.gh_fixture(checks=ALL_PROVED, hold=["build"], reset=reset)
         proc = self.popen(target="#3")
         self.held_step()
-        (self.repo / "external.py").write_text("# an outside correction\n")
-        self.git("add", "external.py")
-        self.git("commit", "-q", "-m", "outside correction")
-        outside = self.git("rev-parse", "HEAD")
+        other = self.repo if where == "checkout" else self.tmp / "other"
+        if where != "checkout":
+            self.git("worktree", "add", "-q", "--detach", str(other), "HEAD")
+        (other / "external.py").write_text("# an outside correction\n")
+        for args in (("add", "external.py"), ("commit", "-q", "-m", "outside correction")):
+            subprocess.run(["git", "-C", str(other), *args], check=True, env=self.env)
+        outside = subprocess.run(["git", "-C", str(other), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+        (self.tmp / "adopt").write_text(outside)
         (self.tmp / "release").write_text("")
         out, err = proc.communicate(timeout=120)
         self.assertEqual(proc.returncode, 1, out + err)
