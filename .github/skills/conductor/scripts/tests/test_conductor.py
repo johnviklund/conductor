@@ -2163,7 +2163,8 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 entries = self.recorded_env()
                 agy = [e for e in entries if e["bin"] == "agy"]
-                self.assertEqual(len(agy), 3 if checks == broken else 2)
+                # The attribution probe's launch first, stripped like every step's.
+                self.assertEqual(len(agy), 4 if checks == broken else 3)
                 for entry in agy:
                     self.assertEqual(set(entry["env"]) & set(self.AGY_POISON_ENV), set(), entry)
                     self.assertEqual(entry["env"].get("KEEP_ME"), "1")
@@ -2173,9 +2174,9 @@ class ConductorTests(unittest.TestCase):
                     want_argv = ["acp", "--stdio", *(["--sandbox"] if sandbox_on else [])]
                     self.assertEqual([e["argv"] for e in agy], [want_argv] * len(agy))
                     loads = [l for l in self.acp_calls("session/load") if l["bin"] == "agy"]
-                    self.assertEqual(len(loads), len(agy) - 1)
+                    self.assertEqual(len(loads), len(agy) - 2)
                 else:
-                    self.assertEqual(["--conversation" in e["argv"] for e in agy], [False, True, True])
+                    self.assertEqual(["--conversation" in e["argv"] for e in agy], [False, False, True, True])
                 # Non-agy steps and jflow.py (including calls after agy) still see all five variables unchanged.
                 jflow_entries = [json.loads(l) for l in jflow_log.read_text().splitlines()]
                 self.assertTrue(jflow_entries)
