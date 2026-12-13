@@ -173,23 +173,39 @@ ADD_SEAT = ("Add a check seat or fallback on a vendor that wrote no code in this
 # reached no record and the run stopped on unknown authorship after the work was done. The command is the last line.
 PROBE = ("Conductor attribution probe. Run the one shell command on the last line with your shell tool, exactly as "
          "written and nothing else, then reply with the single word done.\n\n")
+REFUSED = "the model was refused"
+# What `git rev-parse --local-env-vars` lists, less the config it reads: a caller's GIT_DIR or GIT_INDEX_FILE beats the
+# probe's -C, so its commit would land on the caller's branch. The probe keeps GIT_CONFIG_PARAMETERS, which it tests.
+GIT_ROUTING = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+               "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+               "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE")
 PROBE_HELP = ("To recover, give build a fallback seat whose CLI keeps GIT_CONFIG_PARAMETERS and CONDUCTOR_STEP_COMMITS "
               "in its commands' environment and leaves a check seat on another vendor, in $JFLOW_CONFIG or "
               ".jflow/config.json, or map the vendor to another CLI in the conductor config, then rerun conductor. "
               "conductor.py --attribution CLI:MODEL measures a CLI on its own.")
 # What a CLI prints can name its account, session, environment or keys; anything conductor shows of it goes through
-# redact() first. An email, a key, a UUID or long hex id, a quoted git config pair and a NAME=value lose their value.
+# redact() first. An email, a key, a UUID or long hex id and a quoted git config pair lose their value, and so does
+# whatever follows a session key or an environment name, in any of the forms below.
 REDACT = ((re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<account>"),
           (re.compile(f"(?:{SECRET.pattern})[\\w-]*"), "<secret>"),
           (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<id>"),
           (re.compile(r"\b[0-9a-f]{16,}\b", re.I), "<id>"), (re.compile(r"'[^'\s]+'='[^']*'"), "<config>"),
-          (re.compile(r"\b([A-Z][A-Z0-9_]{2,})=\S+"), r"\1=<value>"))
+          # "session sess_1a2b", "session ID abc-123": an id-like word after a session key, with no separator
+          (re.compile(r"(?i)\b(session(?:[ _-]?id)?)(\s+)(?=\S*[\d_-])[^\s\"',;)\]}]+"), r"\1\2<value>"))
+SESSION_KEY = r"(?i:\bsession(?:[ _-]?id)?\b)"
+KEY_VALUE = r"""(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',;)\]}]+)"""
 
 
 def redact(text):
+    """text with private values masked. After a session key or an environment name (one with an underscore, one
+    set in this environment, or any upper-case NAME before =), the value goes, whether written as NAME=v, NAME: v,
+    "name": "v" or name='v'."""
     for pattern, mask in REDACT:
         text = pattern.sub(mask, text)
-    return text
+    names = sorted((k for k in os.environ if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", k)), key=len, reverse=True)
+    keys = "|".join([SESSION_KEY, r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]*\b", r"\b[A-Z][A-Z0-9_]{2,}\b(?=[\"']?\s*=)",
+                     *(rf"\b{re.escape(k)}\b" for k in names)])
+    return re.sub(f"({keys}){KEY_VALUE}", r"\1\2<value>", text)
 
 
 class Stop(Exception):
@@ -889,22 +905,27 @@ class Conductor:
     def probe(self, n, cli, seat):
         """Check, before any build work, that a commit made in this seat's shell reaches the step's record: the CLI
         runs one disposable commit through the launch, sandbox and hook a step gets, in a throwaway repo in the git
-        dir, so this branch, its reflog, the checkout and the ledger never see it. Return the CLI's exit code, None
-        when it is missing, its output, and why attribution failed, None on a pass. The output stays in the step log
-        folder, which close() deletes."""
+        dir, so this branch, its reflog, the checkout and the ledger never see it, whatever git routing the caller's
+        environment holds. Return the CLI's exit code, None when it is missing, and why attribution failed, None on a
+        pass; REFUSED only when no probe commit exists and the output says the model was refused. The output stays in
+        the step log folder, which close() deletes."""
         if cli == "codex":
             check_codex()
         before = self.tree()
         self.count += 1
         out, self.reason = self.logs / f"{self.count}-probe.out", None
         box, env, _ = self.launch(n, cli, "")
+        clean = {k: v for k, v in os.environ.items() if k not in GIT_ROUTING}
+        for key in GIT_ROUTING:
+            env.pop(key, None)
         hooks, record = self.step_hooks(env, probe=True)
         repo = self.state / f"probe-{hooks.name[6:]}"
         try:
-            subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True, env=clean)
             for key, value in (("user.name", "conductor probe"), ("user.email", "probe@conductor.invalid"),
                                ("commit.gpgsign", "false")):
-                self.git(repo, "config", key, value)
+                subprocess.run(["git", "-C", str(repo), "config", key, value], check=True, capture_output=True,
+                               env=clean)
             prompt = PROBE + f"git -C {shlex.quote(str(repo))} commit --allow-empty --no-verify -q -m probe"
             if self.acp(cli):
                 code, text, *_ = self.acp_step(n, cli, seat, prompt, None, box, env, out, quiet=True)
@@ -912,7 +933,7 @@ class Conductor:
                 code, text = self.headless(n, cli, seat, prompt, None if cli in ("codex", "antigravity")
                                            else str(uuid.uuid4()), False, box, env, out, quiet=True)
             made = subprocess.run(["git", "-C", str(repo), "rev-parse", "-q", "--verify", "HEAD"],
-                                  capture_output=True, text=True).stdout.strip()
+                                  capture_output=True, text=True, env=clean).stdout.strip()
             recorded, ran = record.read_text().split() if record.exists() else [], (hooks / "ran").exists()
         finally:
             for path in (repo, hooks):
@@ -923,13 +944,15 @@ class Conductor:
                           "touch, so conductor stops before build. Look at git status and git log, undo what the "
                           "probe changed, and rerun conductor.")
         if made and made in recorded:
-            return code, text, None
-        if made:
-            return code, text, ("its shell drops CONDUCTOR_STEP_COMMITS or cannot write the record it names, so "
+            return code, None
+        if made:  # the session ran the command, so a refusal in its output is beside the point
+            return code, ("its shell drops CONDUCTOR_STEP_COMMITS or cannot write the record it names, so "
                                 "conductor's commit hook ran and recorded nothing" if ran else
                                 "its shell drops core.hooksPath from GIT_CONFIG_PARAMETERS, so conductor's commit "
                                 "hook never ran")
-        return code, text, f"its session made no probe commit, exit {code}{self.why()}"
+        if REJECTED.search(text):
+            return code, REFUSED
+        return code, f"its session made no probe commit, exit {code}{self.why()}"
 
     def build_unfit(self, n, cli, seat, meta):
         """Why build must pass over this seat before its prompt, or None: with different_vendors true, a seat whose
@@ -941,8 +964,8 @@ class Conductor:
             vendors = {self.vendor_of(m, strict=False) for m in models} | {seat["vendor"]}
             if not [s for s, _ in self.check_chain(vendors)[1] if self.config["clis"].get(s["vendor"])]:
                 return f"{seat['model']} would leave no check seat on another vendor with a CLI to check its code"
-        code, text, failed = self.probe(n, cli, seat)
-        if code is None or failed and REJECTED.search(text):
+        code, failed = self.probe(n, cli, seat)
+        if code is None or failed == REFUSED:
             return None
         self.log("attribution", result="fail" if failed else "pass", **({"reason": failed} if failed else {}),
                  **{"for": n["step"], "model": seat["model"], "effort": seat["effort"]})
@@ -2812,9 +2835,8 @@ def measure(a):
     try:
         for cli, seat in seats:
             n = {"step": "build", "n": None, "role": "builder"}
-            code, text, why = c.probe(n, cli, seat)
-            why = ("its CLI is not installed" if code is None else "the model was refused"
-                   if why and REJECTED.search(text) else why)
+            code, why = c.probe(n, cli, seat)
+            why = "its CLI is not installed" if code is None else why
             c.log("attribution", result="fail" if why else "pass", **({"reason": why} if why else {}),
                   **{"for": "measure", "model": seat["model"], "effort": seat["effort"]})
             print(f"{'FAIL' if why else 'PASS'}  {cli} {seat['model']} {seat['effort']}" + (f": {why}" if why else ""),

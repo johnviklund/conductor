@@ -3707,8 +3707,9 @@ class ConductorTests(unittest.TestCase):
 
     def test_attribution_probe_before_build(self):
         """#44 row 2: before build, a disposable commit made through the builder's own CLI reaches the step's record,
-        then build runs on that seat, and no probe commit, worktree, file, ledger entry or GitHub write is left."""
-        for mode, transport in (("file", "headless"), ("file", "acp"), ("github", "headless")):
+        then build runs on that seat, and no probe commit, worktree, file, ledger entry or GitHub write is left, even
+        when the caller's GIT_DIR names this repo (check-1 defect 3)."""
+        for mode, transport in (("file", "headless"), ("file", "acp"), ("github", "headless"), ("GIT_DIR", "headless")):
             with self.subTest(mode=mode, transport=transport):
                 self.setUp()
                 if transport == "acp":
@@ -3721,6 +3722,8 @@ class ConductorTests(unittest.TestCase):
                 else:
                     self.fixture(checks=ALL_PROVED)
                     target = SLUG
+                if mode == "GIT_DIR":
+                    self.env["GIT_DIR"] = str(self.repo / ".git")
                 git_dir = Path(self.git("rev-parse", "--path-format=absolute", "--git-dir"))
                 log = git_dir / "jflow/3/conductor.jsonl" if mode == "github" else None
                 worktrees = lambda: [l for l in self.git("worktree", "list", "--porcelain").splitlines()
@@ -3751,12 +3754,13 @@ class ConductorTests(unittest.TestCase):
 
     def test_dropped_hook_stops_before_build(self):
         """#44 row 3: a build seat whose shell keeps only safe.directory in GIT_CONFIG_PARAMETERS, or drops
-        CONDUCTOR_STEP_COMMITS, fails the probe; with no fallback, conductor stops before build and changes nothing."""
+        CONDUCTOR_STEP_COMMITS, fails the probe; with no fallback, conductor stops before build and changes nothing.
+        The CLI also prints model_not_found, which must not pass its probe commit off as a refused model."""
         for strip, words in (("hookspath", "drops core.hooksPath"), ("record", "drops CONDUCTOR_STEP_COMMITS")):
             with self.subTest(strip):
                 self.setUp()
                 self.env["GIT_CONFIG_PARAMETERS"] = "'safe.directory'='*'"
-                self.gh_fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: strip})
+                self.gh_fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: strip}, noise="model_not_found")
                 head, gh_state = self.git("rev-parse", "HEAD"), (self.tmp / "gh.json").read_text()
                 result = self.conduct(target="#3")
                 self.assertEqual(result.returncode, 1)
@@ -3822,9 +3826,11 @@ class ConductorTests(unittest.TestCase):
         a hook path, an account, a token and a session id, report only pass or fail and a safe reason, and none of
         those values reaches stdout, stderr, the log, the events or a kept file."""
         values = ("/sentinel/hooks-5e1f", "sentinel.owner@example.com", "Zq8Lk2Vx9Pw4Rt7Ym3Nb6Hc1Jd5Fg0Ks8Lq2Wz6",
-                  "5e1f0a2b-7c3d-4e5f-8a9b-0c1d2e3f4a5b")
+                  "5e1f0a2b-7c3d-4e5f-8a9b-0c1d2e3f4a5b", "sess_private_sentinel", "/private/sentinel-record",
+                  "sentinel-json-session", "sentinel-home")
         noise = (f"GIT_CONFIG_PARAMETERS='core.hookspath'='{values[0]}' account {values[1]} token ghp_{values[2]} "
-                 f"session {values[3]}")
+                 f"session {values[3]} session_id={values[4]} CONDUCTOR_STEP_COMMITS: {values[5]} "
+                 f'{{"sessionId": "{values[6]}"}} HOME: {values[7]}')
 
         def assert_kept_out(*texts):
             roots = (self.tmp / "state", self.repo / ".git/jflow", self.repo / ".jflow", self.temp)
