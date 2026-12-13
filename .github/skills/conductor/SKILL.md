@@ -36,7 +36,7 @@ Done when the script exits. Report its last line to the human as it stands:
 |---|---|---|
 | 0 | `next` reports nothing next, usually after done, or `--finding` queued its finding for a running conductor | the run is finished, or the finding is queued |
 | 2 | a human stop: a wait point, a BLOCKED row, the check cap, or no ready spec | the decision it names |
-| 1 | an error: a step failed, made no progress, or no seat would start | the error and the step's log path |
+| 1 | an error: a step failed, made no progress, or no seat would start | the error |
 | 130, 143 | `SIGINT` or `SIGTERM` stopped the run | which step was interrupted |
 
 From a terminal, alias the script as `conductor`. Only one conductor runs on a run at a time, as
@@ -303,7 +303,8 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
   a `fix` step before it acts on `jflow.py next`. A finding counts as delivered once a session has run
   its prompt, whatever that session's exit or the stop that follows, so a restart never sends it
   again. Only a delivery no session took is sent on the next run: a missing CLI, a refused model or a
-  builder session that could not be resumed, on every seat.
+  builder session that could not be resumed, on every seat. Once a finding is delivered or returned,
+  its record keeps the id and drops the text, which may quote errors or file names.
 - **No authority.** A finding approves no wait point, raises no check limit, accepts nothing and
   changes no spec, and its prompt tells the builder so. When the builder still writes a `Yes:`,
   `Checks allowed:` or `Live done:` line or changes `spec.md` after a finding, conductor stops with
@@ -320,9 +321,15 @@ Each step's git runs with a `post-commit` hook, set through `GIT_CONFIG_PARAMETE
 step's environment names, `CONDUCTOR_STEP_COMMITS` in `<git-dir>/jflow/<id>/`. Wrappers in that hooks
 folder run the repo's own hooks as before. Commit, amend, cherry-pick and rebase picks run the hook; a
 reset, checkout or fast-forward creates no commit and runs none. After the step, conductor credits the
-step with the new commits on the branch that are in its record, and records them, with the step's
-vendor, model and session, in `contributions.jsonl` in its trusted state folder. Conductor trusts no
-other record of authorship: git author names and commit trailers never establish a vendor.
+step with the new commits on the branch that are in its record. It writes them to `contributions.jsonl`
+in its trusted state folder as `step`, `model`, `effort`, `commits` and `at`, and nothing else: no
+vendor, CLI, transport or session. Conductor trusts no other record of authorship: git author names
+and commit trailers never establish a vendor.
+
+- **Vendors at runtime.** Conductor works out each contributing model's vendor when it needs it, from
+  every seat, fallback and `other_vendor` in jflow's config. A model that maps to no vendor, or to
+  several, stops the run with exit 1 before a check or completion, and the stop says to give it
+  exactly one vendor there.
 
 - **Outside commits during a step.** A new commit missing from the step's record came from another
   process: someone working in the checkout, or a commit made in another worktree or clone that the
@@ -342,7 +349,10 @@ other record of authorship: git author names and commit trailers never establish
   commit is a contributor, the latest builder and any checker that committed included. Conductor
   takes jflow's check seat chain, or the `other_vendor` chain when the check seat's vendor is a
   contributor, and skips every seat in it whose vendor is a contributor, fallbacks included. Each
-  check logs an `"event": "independence"` line with `contributors` and `skipped`. When no seat is
+  check logs an `"event": "independence"` line with the contributing models as `contributors` and
+  the skipped seats' models as `skipped`. Jev, the extra reviewer at wait points, follows the same
+  rule: conductor never asks it when its model is a contributing model or one jflow's seats map to a
+  contributing vendor, or when the run's authorship is unknown or unmapped. When no seat is
   left, or the last eligible one will not start, conductor stops with exit 1 and says to add a seat
   on another vendor. With `different_vendors` false, the check seat is jflow's, as before.
 
@@ -392,8 +402,9 @@ the same way as a human yes, and carries on.
 In every other case conductor sends nothing to Jev or records nothing, and the human decides as
 before. These cases are Jev turned off, no `TYPESAFE_API_KEY`, an `--answer` on the command line,
 which keeps Jev out of every stop in that run, the `gate` wait point, answers that disagree, a
-confidence below `act_above`, Jev choosing the human, a failed request, and a reply whose
-confidence is not a number from 0 to 1. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
+confidence below `act_above`, Jev choosing the human, a failed request, a reply whose
+confidence is not a number from 0 to 1, and a Jev `model` that wrote code in the run or shares a
+vendor with one that did, as *Who wrote the code* says; that case logs `error` `contributor`. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
 the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `jev` or `human`.
 
 ## ACP
@@ -405,9 +416,9 @@ that `claude-agent-acp` and `codex-acp` are on `PATH`. Conductor never downloads
 also needs `codex` 0.169 or newer on `PATH`, because conductor points codex-acp's `CODEX_PATH` at a
 script that runs it. Copilot runs `copilot --acp`. Antigravity runs `agy acp --stdio`.
 
-Each step sends `initialize`, then `session/new`, or `session/load` with the logged session id when
-it resumes the builder, then sets the seat's model and effort, then sends one `session/prompt`. The
-ACP session id goes into the log's `end` line as `session_id`. A missing adapter, or a model or effort
+Each step sends `initialize`, then `session/new`, or `session/load` with the session id this conductor
+process holds when it resumes the builder, then sets the seat's model and effort, then sends one
+`session/prompt`. Session ids stay in memory and reach no record. A missing adapter, or a model or effort
 the server refuses, moves the seat to its fallback, never to `-p` or `exec`. A failed
 `session/load` hands over to a fresh session on the builder's model, as *Session* below says. Claude
 and Codex take the model and effort at launch. `copilot` and `agy` take them through
@@ -421,17 +432,19 @@ sandbox below limits what the allowed tool can reach.
 **Tool calls.** While a step runs, conductor prints `  tool TITLE started` and `  tool TITLE
 completed` or `failed` as the server reports each tool call. `--events json` prints one JSON object
 per line on stdout instead, and moves every other line to stderr. Each object has `"v": 1`, `event`,
-`ts` (ISO 8601 UTC), `step` and `n`, plus:
+`ts` (ISO 8601 UTC), `step` and `n`, plus the fields below. `call` numbers the step's tool calls from
+1 in the order they start, in place of the CLI's own tool id. No event names the CLI, the transport or
+a session.
 
 | `event` | Fields |
 |---|---|
-| `step_start` | `cli`, `model`, `effort`, `session_id` (null until the server names it) |
-| `step_end` | `code` (null when the CLI is missing), `session_id` |
-| `tool_start` | `tool_id`, `title`, `kind` |
-| `tool_update` | `tool_id`, `status` |
-| `tool_end` | `tool_id`, `status`: `completed` or `failed` |
-| `permission` | `tool_id`, `option_id`, `decision`: `allow` or `reject` |
-| `cancel` | `signal`, `session_id` |
+| `step_start` | `model`, `effort` |
+| `step_end` | `code` (null when the CLI is missing) |
+| `tool_start` | `call`, `title`, `kind` |
+| `tool_update` | `call`, `status` |
+| `tool_end` | `call`, `status`: `completed` or `failed` |
+| `permission` | `call`, `option_id`, `decision`: `allow` or `reject` |
+| `cancel` | `signal` |
 
 Headless steps print only `step_start` and `step_end`.
 
@@ -459,9 +472,11 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   `SECURE_KEY_CONTAINER_BACKEND` from the child environment. Those inherited variables can divert
   `agy` away from the user's keyring login. Conductor leaves them untouched for all other CLIs and
   subprocesses.
-- **Session.** Steps whose `session` is `builder` resume the newest builder session conductor
-  started, on the step's seat; a builder that fell back from build's seat, or whose vendor differs
-  from the step's seat, keeps its own model. Over ACP, a failed `session/load` happens before any
+- **Session.** Steps whose `session` is `builder` resume the newest builder session this conductor
+  process started, on the step's seat; a builder that fell back from build's seat, or whose vendor
+  differs from the step's seat, keeps its own model. Conductor keeps session ids in memory only, so
+  after a restart the builder continues in a fresh session on the model its log names, told to take
+  the branch and the saved work. Over ACP, a failed `session/load` happens before any
   prompt is sent, so a fresh session on that model takes over whenever the working tree is unchanged
   (even if pre-existing untracked or modified files are present), and is told to say so in `notes.md`.
   Headless resumes still require an unknown-session line with the tree clean before and unchanged
@@ -476,8 +491,11 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   file, or an empty `docs` map, leaves every prompt as it was. A file that is not JSON, or whose
   `docs` is not a map of names to paths, stops conductor with exit 1 before any step runs.
 - **Log.** Each start, end, fallback, failed resume, permission, interruption, Jev call, answer and stop is a `"step": "conductor"`
-  line in `run.jsonl`; `jflow.py summary` ignores them. Each step's raw output goes to a
-  `conductor-<id>-*` folder in the system temp folder, and the script prints each log's path.
+  line in `run.jsonl`; `jflow.py summary` ignores them. A step's lines name its step, number, role,
+  model and effort, never its CLI, transport, vendor or session. Each step's raw output goes to a
+  `conductor-<id>-*` folder in the system temp folder while the step runs. Conductor reads it for
+  token counts and resume errors, and never quotes it: a failed step's error gives the model, the exit
+  code and a reason conductor wrote itself.
 - **Usage.** After each step that exits 0, conductor runs `jflow.py usage <slug> --step STEP` with
   the step's model and effort, `--active-seconds`, and the token counts the CLI reported (never the
   harness or CLI name). It adds `--n` when the step has a number, `--lane` when given, and
@@ -496,9 +514,9 @@ up to 5 seconds for the turn to end, then kills the server's process group. Cond
   posts it to the pull request. A failed or interrupted step records no usage. When `jflow.py usage`
   itself fails, conductor stops with exit 1 and its error. In GitHub mode that happens before the
   sync, so a rerun sends the step's queued writes first, as after a failed sync.
-- **Log folder cleanup.** On exit 0 conductor deletes its log folder, the older
-  `conductor-<id>-*` folders of the same run, and that run's short Codex `TMPDIR` folders in `/tmp`. On any other exit it keeps a folder that holds a file
-  and prints its path last as `Step logs: PATH`; an empty folder goes. Every run also deletes any
+- **Log folder cleanup.** On every exit conductor deletes its log folder, the older
+  `conductor-<id>-*` folders of the same run, and that run's short Codex `TMPDIR` folders in `/tmp`:
+  a step's raw output can name its CLI, session and account. Every run also deletes any
   `conductor-*` folder older than 7 days in the system temp folder and `/tmp`, whichever run made it.
 - **Permissions.** Over ACP, conductor allows each permission request itself, as *ACP* says.
   Headless, Claude runs with `--permission-mode auto`, Codex 0.169 or newer in a permission

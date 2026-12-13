@@ -80,6 +80,7 @@ SANDBOX_BOOLS = ("enabled", "allow_local_unix_sockets")
 SANDBOX_LISTS = ("allowed_hosts", "allow_write", "deny_read", "allow_unix_sockets")
 LOCAL_SOCKET_DENY = ("/run", "/var/run", "/tmp")
 TRANSPORTS = ("acp", "headless")
+FLOW_STEPS = ("spec", "build", "check", "fix", "live", "accept", "done")  # jflow's flow.json steps, each with a seat
 # The ACP servers (measured 2026-12-01, copilot 2026-12-04): npm's @agentclientprotocol/claude-agent-acp 0.113 and
 # codex-acp 2.12, copilot 1.0.121's --acp, and agy 1.5.20's own. agy acp rejects --settings, so its sandbox is --sandbox alone.
 ACP_BIN = {"claude": "claude-agent-acp", "codex": "codex-acp", "copilot": "copilot", "antigravity": "agy"}
@@ -532,8 +533,8 @@ def argv(cli, prompt, seat, session_id, resume, box, usage_file=None):
 
 
 def copilot_home(run, box, home=None):
-    """A run-scoped COPILOT_HOME, outside every folder a step may write, holding only the sandbox policy. Its
-    session state stays for the run's later resumes; the user's ~/.copilot is never read or changed."""
+    """A run-scoped COPILOT_HOME, outside every folder a step may write, holding only the sandbox policy and
+    Copilot's own state; the user's ~/.copilot is never read or changed."""
     home = (Path(home) if home is not None else
             Path.home() / ".cache" / "conductor" / "copilot" / hashlib.sha256(str(run).encode()).hexdigest()[:16])
     home.mkdir(parents=True, exist_ok=True)
@@ -645,7 +646,8 @@ class Conductor:
         self.sync_context_path = self.run / "sync-context.json"
         prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
-        self.count, self.jev_approved, self.done, self.session = 0, set(), False, None
+        self.count, self.jev_approved, self.done = 0, set(), False
+        self.live_builder, self._chains, self.reason = None, None, None
         self.queued_finding = queued
 
     @staticmethod
@@ -670,20 +672,57 @@ class Conductor:
     def acp(self, cli):
         return self.config["transport"] == "acp"
 
-    def binary(self, cli):
-        """What a step on this CLI needs on PATH."""
-        return ("codex-acp or codex" if cli == "codex" else ACP_BIN[cli]) if self.acp(cli) else cli
-
     def lines(self):
         path = self.log_path
         lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
         return [l for l in lines if l.get("step") == "conductor"]
 
     def builder(self):
-        """The newest builder session that ended cleanly, from conductor's own lines."""
+        """The newest builder that ended cleanly: this process's session, which conductor keeps in memory only, or
+        after a restart the model and effort its log names, with no session to resume and the vendor resolved now."""
+        if self.live_builder:
+            return self.live_builder
         ends = [l for l in self.lines() if l.get("event") == "end"
-                and l.get("role") == "builder" and l.get("exit") == 0 and l.get("session_id")]
-        return ends[-1] if ends else None
+                and l.get("role") == "builder" and l.get("exit") == 0 and l.get("model")]
+        if not ends:
+            return None
+        end = ends[-1]
+        return {"model": end["model"], "effort": end["effort"], "vendor": self.vendor_of(end["model"]), "cli": None,
+                "session_id": None, "selection_policy": end.get("selection_policy")}
+
+    def why(self):
+        """The safe reason a step failed, when conductor knows one; never the CLI's own output."""
+        return f": {self.reason}" if self.reason else ""
+
+    def seat_chains(self):
+        """Every seat chain jflow's config offers: each flow step's, and other_vendor's when different_vendors is
+        true. Return them and whether different_vendors is true."""
+        if self._chains is None:
+            chains = {step: self.jflow_json("seat", step, builder_vendor="__none__") for step in FLOW_STEPS}
+            other = self.jflow_json("seat", "check", builder_vendor=chains["check"]["vendor"])
+            independent = other["vendor"] != chains["check"]["vendor"]
+            self._chains = (dict(chains, other_vendor=other) if independent else chains), independent
+        return self._chains
+
+    def vendor_of(self, model, strict=True):
+        """The one vendor jflow's seats, fallbacks and other_vendor give model, resolved at runtime. Strict, a model
+        with no vendor or several stops the run; otherwise it gives None."""
+        vendors = set()
+        for chain in self.seat_chains()[0].values():
+            while chain:
+                if chain["model"] == model:
+                    vendors.add(chain["vendor"])
+                chain = chain["fallback"]
+        if len(vendors) == 1:
+            return vendors.pop()
+        if not strict:
+            return None
+        self.log("unmapped-model", model=model)
+        raise Stop(1, f"Model mapping: {model} " + (f"maps to several vendors ({', '.join(sorted(vendors))})" if vendors
+                                                   else "maps to no vendor") +
+                      " in jflow's seats, so conductor cannot tell which vendor wrote this run's code. To recover, give "
+                      f"{model} exactly one vendor in a seat, fallback or other_vendor of $JFLOW_CONFIG or "
+                      ".jflow/config.json, then rerun conductor.")
 
     def submit_finding(self, text):
         """Queue a coordinator's finding in the trusted state folder, once per text; return what happened."""
@@ -692,8 +731,7 @@ class Conductor:
         state = guards.finding_state(self.findings_path, fid)
         if state:
             return f"Finding {fid} was already {state}, so it is not queued again."
-        guards.append_jsonl(self.findings_path, {"event": "submitted", "id": fid, "text": text,
-                                                 "actor": (self.actor or local_os_user()).strip()})
+        guards.append_jsonl(self.findings_path, {"event": "submitted", "id": fid, "text": text})
         return f"Queued finding {fid}."
 
     def step_hooks(self, env):
@@ -716,7 +754,7 @@ class Conductor:
         env["CONDUCTOR_STEP_COMMITS"] = str(record)
         return hooks, record
 
-    def record_contribution(self, fields, head_before, session_id, hooks, record):
+    def record_contribution(self, fields, head_before, hooks, record):
         """Write the commits the step's own git created to the trusted ledger, with the seat that ran it: the only
         record conductor accepts of who wrote a commit. A reset, checkout or fast-forward onto someone else's
         commit creates nothing. Return the new commits on the branch that the step did not create."""
@@ -731,45 +769,46 @@ class Conductor:
         commits = self.git(self.repo, "rev-list", head, f"^{head_before}").split()
         made = [c for c in commits if c in created]
         if made:
-            guards.append_jsonl(self.contributions_path, dict(fields, session_id=session_id, head_before=head_before,
-                                                              head_after=head, commits=made))
+            guards.append_jsonl(self.contributions_path, {"step": fields["for"], "model": fields["model"],
+                                                          "effort": fields["effort"], "commits": made})
         return [c for c in commits if c not in made]
 
     def mark_delivered(self, n):
         """A finding counts as delivered once a session ran its prompt, whatever the step's exit."""
         if n.get("finding"):
-            guards.append_jsonl(self.findings_path, {"event": "delivered", "id": n["finding"], "session_id": self.session})
-            self.log("finding", id=n["finding"], delivered=True, session_id=self.session)
+            guards.settle_finding(self.findings_path, n["finding"], "delivered")
+            self.log("finding", id=n["finding"], delivered=True)
 
     def authorship(self, base):
-        """The vendors that wrote the code commits since base, and the code commits no step of this run made, oldest
+        """The models that wrote the code commits since base, and the code commits no step of this run made, oldest
         first. Commits that touch only .jflow/ run files carry no code, as jflow counts it."""
-        made = {sha: e.get("vendor") for e in guards.read_jsonl(self.contributions_path) for sha in e.get("commits", [])}
+        made = {sha: e.get("model") for e in guards.read_jsonl(self.contributions_path) for sha in e.get("commits", [])}
         try:
             out = self.git(self.repo, "log", "--reverse", "--format=%x00%H", "--name-only", "--no-renames",
                            "--diff-merges=first-parent", f"{base}..HEAD")
         except subprocess.CalledProcessError as e:
             raise Stop(1, f"cannot list the commits since Base {base}: {e.stderr.strip()}")
-        vendors, unknown = set(), []
+        models, unknown = set(), []
         for chunk in out.split("\x00")[1:]:
             sha, *paths = chunk.strip("\n").splitlines()
             if not any(guards.is_code_path(p) for p in paths):
                 continue
-            if sha in made:
-                vendors.add(made[sha])
+            if made.get(sha):
+                models.add(made[sha])
             else:
                 unknown.append(sha)
-        return vendors, unknown
+        return models, unknown
 
     def require_authorship(self, meta, action):
-        """The vendors that wrote this run's code; Stop when a code commit has no trusted record of its author."""
+        """The models that wrote this run's code and their vendors, resolved now; Stop when a code commit has no trusted
+        record of its author, or a model maps to no one vendor."""
         base = meta.get("base_sha")
         if not base:
-            return set()
-        vendors, unknown = self.authorship(base)
+            return set(), set()
+        models, unknown = self.authorship(base)
         if unknown:
             raise self.unknown_authorship(unknown, action)
-        return vendors
+        return models, {self.vendor_of(m) for m in models}
 
     def unknown_authorship(self, unknown, action):
         """The stop for commits no step of this run made, oldest first, with how to recover."""
@@ -787,30 +826,30 @@ class Conductor:
     def check_seat(self, meta):
         """jflow's check seat chain with every vendor that wrote code in this run left out, whether its first seat is a
         fallback, and what a refused last seat's stop adds. With different_vendors false, jflow's chain unchanged."""
-        contributors = self.require_authorship(meta, "check it")
-        raw = self.jflow_json("seat", "check", builder_vendor="__none__")
-        other = self.jflow_json("seat", "check", builder_vendor=raw["vendor"])
-        if other["vendor"] == raw["vendor"]:  # jflow swaps in other_vendor only when different_vendors is true
+        models, contributors = self.require_authorship(meta, "check it")
+        chains, independent = self.seat_chains()
+        raw = chains["check"]
+        if not independent:
             return raw, False, ""
-        chain, seats, depth = other if raw["vendor"] in contributors else raw, [], 0
+        chain, seats, depth = chains["other_vendor"] if raw["vendor"] in contributors else raw, [], 0
         while chain:
             seats.append((chain, depth))
             chain, depth = chain["fallback"], depth + 1
         eligible = [(s, d) for s, d in seats if s["vendor"] not in contributors]
-        skipped = [f"{s['model']} ({s['vendor']})" for s, _ in seats if s["vendor"] in contributors]
-        self.log("independence", contributors=sorted(contributors), skipped=skipped, **{"for": "check"})
-        wrote = f"on a vendor that wrote code in this run ({', '.join(sorted(contributors))})"
+        skipped = [s["model"] for s, _ in seats if s["vendor"] in contributors]
+        self.log("independence", contributors=sorted(models), skipped=skipped, **{"for": "check"})
+        wrote = f"shares a vendor with a model that wrote code in this run ({', '.join(sorted(models))})"
         if not eligible:
-            raise Stop(1, f"No eligible checker: every check seat jflow offers, {', '.join(skipped)}, is {wrote}. "
+            raise Stop(1, f"No eligible checker: every check seat jflow offers, {', '.join(skipped)}, {wrote}. "
                           f"{ADD_SEAT}")
         linked = None
         for s, _ in reversed(eligible):
             linked = dict(s, fallback=linked)
-        return linked, eligible[0][1] > 0, (f"; conductor skips {', '.join(skipped)}, {wrote}. {ADD_SEAT}"
+        return linked, eligible[0][1] > 0, (f"; conductor skips {', '.join(skipped)}, which {wrote}. {ADD_SEAT}"
                                             if skipped else "")
 
     def jflow_json(self, *args, builder_vendor=None):
-        prev = self.builder()
+        prev = None if builder_vendor else self.builder()
         vendor = (["--builder-vendor", builder_vendor] if builder_vendor else
                   ["--builder-vendor", prev["vendor"]] if prev else [])
         env = dict(os.environ, JFLOW_TRUSTED_DECISIONS=str(self.decisions_path))
@@ -1408,8 +1447,8 @@ class Conductor:
             check_codex()  # over ACP too: codex-acp runs the codex on PATH, as codex_wrapper() says
         # codex, agy and every ACP server pick a fresh session's id themselves.
         session_id = session_id or (None if acp or cli in ("codex", "antigravity") else str(uuid.uuid4()))
-        fields = {"for": n["step"], "n": n["n"], "role": n["role"], "cli": cli,
-                  **{k: seat[k] for k in ("model", "vendor", "effort")}, "transport": "acp" if acp else "headless",
+        # Only what attribution and the run need: never the CLI, transport, vendor or a session id.
+        fields = {"for": n["step"], "n": n["n"], "role": n["role"], "model": seat["model"], "effort": seat["effort"],
                   **({"finding": n["finding"]} if n.get("finding") else {})}
         pr_before, head_before, remote_before = None, None, None
         head_at_start = self.git(self.repo, "rev-parse", "HEAD")
@@ -1430,12 +1469,12 @@ class Conductor:
             if issue_cur is not None:
                 remote_before = self.remote_ref_sha(f"refs/heads/jflow/{issue_cur}")
         self.log("start", session="resume" if resume else "fresh", **fields)
-        self.emit("step_start", n, cli=cli, model=seat["model"], effort=seat["effort"], session_id=session_id)
-        print(f"Start {n['step']}: {cli}{' over ACP' if acp else ''}, {seat['model']} at {seat['effort']}, "
+        self.emit("step_start", n, model=seat["model"], effort=seat["effort"])
+        print(f"Start {n['step']}: {seat['model']} at {seat['effort']}, "
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
-        out = self.logs / f"{self.count}-{n['step']}-{cli}.log"
-        box, env, self.session = self.box, dict(os.environ), session_id
+        out, self.reason = self.logs / f"{self.count}-{n['step']}.out", None
+        box, env = self.box, dict(os.environ)
         env.pop("JFLOW_TRUSTED_DECISIONS", None)
         if self.gh:
             env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
@@ -1464,8 +1503,8 @@ class Conductor:
                 tokens = copilot_tokens(out.with_suffix(".usage.json")) if cli == "copilot" else output_tokens(cli, text)
         except KeyboardInterrupt as e:
             # No end line: a start with no end tells a rerun this step's queued writes are never sent.
-            self.log("interrupted", signal=str(e) or "SIGINT", session_id=self.session, **fields)
-            self.record_contribution(fields, head_at_start, self.session, hooks, record)
+            self.log("interrupted", signal=str(e) or "SIGINT", **fields)
+            self.record_contribution(fields, head_at_start, hooks, record)
             self.mark_delivered(n)
             raise
         active = round(time.monotonic() - started, 2)
@@ -1473,19 +1512,20 @@ class Conductor:
             key = "thread_id" if cli == "codex" else "conversation_id"
             found = re.search(rf'"{key}"\s*:\s*"([^"]+)"', text)
             session_id = found.group(1) if found else None
-        self.session = session_id
-        foreign = self.record_contribution(fields, head_at_start, session_id, hooks, record)
+        foreign = self.record_contribution(fields, head_at_start, hooks, record)
         policy = "fallback" if fallback else self.policy
-        self.log("end", exit=code, session_id=session_id, active_seconds=active, **({"tokens": tokens} if tokens else {}),
+        self.log("end", exit=code, active_seconds=active, **({"tokens": tokens} if tokens else {}),
                  **({"selection_policy": policy} if policy else {}), **fields)
+        if code == 0 and n["role"] == "builder":  # in memory only: a restart starts the builder afresh on its model
+            self.live_builder = {"model": seat["model"], "effort": seat["effort"], "vendor": seat["vendor"], "cli": cli,
+                                 "session_id": session_id, "selection_policy": policy}
         # Every failure but one before the session took the prompt; step() retries those on the next seat.
         if code is not None and not (load_failed or REJECTED.search(text) or resume and NO_SESSION.search(text)):
             self.mark_delivered(n)
         if foreign:  # before any sync, so the outside commits are never pushed
             raise self.unknown_authorship(foreign, f"go on after {n['step']}")
-        self.emit("step_end", n, code=code, session_id=session_id)
-        print(f"End {n['step']}: exit {code if code is not None else self.binary(cli) + ' not found'}. Output: {out}",
-              flush=True)
+        self.emit("step_end", n, code=code)
+        print(f"End {n['step']}: {f'exit {code}' if code is not None else 'its CLI is not installed'}.", flush=True)
         effects, provenance = {}, None
         if code == 0:
             self.check_ask_first_code(step_name, step_meta)
@@ -1515,7 +1555,7 @@ class Conductor:
             if answer_ctx:
                 self.record_answer_effects(answer_ctx, effects)
         elif self.gh and self.queued():
-            raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}\n{tail(text)}")
+            raise Stop(1, f"{n['step']} exited {code} after queuing GitHub writes in {self.outbox}; {KEPT}{self.why()}")
         elif not self.gh and code == 0 and answer_ctx:
             file_effects = self.extract_file_answer_effects(head_at_start, answer_ctx)
             self.record_answer_effects(answer_ctx, file_effects)
@@ -1571,7 +1611,8 @@ class Conductor:
             if not codex:
                 return None, "", session_id, {}, False
             env["CODEX_PATH"] = codex_wrapper(out.with_suffix(".codex.sh"), codex, box)
-        live, titles, state = [False], {}, {"cancelling": False}
+        live, titles, state, calls = [False], {}, {"cancelling": False}, {}
+        number = lambda tid: calls.setdefault(tid, len(calls) + 1)  # this step's own count, never the CLI's id
 
         def handle(method, params):
             if method == "session/update" and live[0]:
@@ -1585,13 +1626,13 @@ class Conductor:
                 title = titles[tid] = update.get("title") or titles.get(tid) or tid
                 status = update.get("status")
                 if kind == "tool_call":
-                    self.emit("tool_start", n, tool_id=tid, title=title, kind=update.get("kind"))
+                    self.emit("tool_start", n, call=number(tid), title=title, kind=update.get("kind"))
                     self.tool_line(f, f"tool {title} started")
                 if status in ("completed", "failed"):
-                    self.emit("tool_end", n, tool_id=tid, status=status)
+                    self.emit("tool_end", n, call=number(tid), status=status)
                     self.tool_line(f, f"tool {title} {status}")
                 elif kind == "tool_call_update":
-                    self.emit("tool_update", n, tool_id=tid, status=status)
+                    self.emit("tool_update", n, call=number(tid), status=status)
             elif method == "session/request_permission":
                 if state["cancelling"]:  # ACP: once the turn is cancelled, every open request is too
                     return {"outcome": {"outcome": "cancelled"}}
@@ -1603,9 +1644,9 @@ class Conductor:
                 decision = "allow" if str(pick.get("kind")).startswith("allow") else "reject"
                 tid = call.get("toolCallId")
                 title = call.get("title") or titles.get(tid) or tid
-                self.log("permission", tool_id=tid, title=title, option_id=pick.get("optionId"), decision=decision,
+                self.log("permission", call=number(tid), title=title, option_id=pick.get("optionId"), decision=decision,
                          **{"for": n["step"]})
-                self.emit("permission", n, tool_id=tid, option_id=pick.get("optionId"), decision=decision)
+                self.emit("permission", n, call=number(tid), option_id=pick.get("optionId"), decision=decision)
                 self.tool_line(f, f"permission {title}: {decision}")
                 return {"outcome": {"outcome": "selected", "optionId": pick.get("optionId")}}
             return None
@@ -1634,10 +1675,11 @@ class Conductor:
                         if re.search(r"\b(model|effort)\b", str(e), re.I):
                             f.write(f"invalid model selection over ACP: {seat['model']} at {seat['effort']}: {e}\n")
                         raise
-                    session_id = self.session = result["sessionId"]
+                    session_id = result["sessionId"]
                 mode = next((o.get("currentValue") for o in result.get("configOptions") or []
                              if isinstance(o, dict) and o.get("category") == "mode"), None)
                 if cli == "codex" and mode != CODEX_MODE:
+                    self.reason = "its session would run outside conductor's sandbox profile, so no prompt was sent"
                     raise AcpError(f"codex-acp runs in mode {mode}, not {CODEX_MODE}, so the step would run outside "
                                    "conductor's sandbox")
                 self.acp_choose(client, n, cli, seat, session_id, result, f)
@@ -1655,8 +1697,8 @@ class Conductor:
             except KeyboardInterrupt as e:
                 if prompt_id is not None:
                     state["cancelling"] = True
-                    print(f"{e}: cancelling {n['step']}'s ACP session {session_id}.", flush=True)
-                    self.emit("cancel", n, signal=str(e), session_id=session_id)
+                    print(f"{e}: cancelling {n['step']}.", flush=True)
+                    self.emit("cancel", n, signal=str(e))
                     client.send({"method": "session/cancel", "params": {"sessionId": session_id}})
                     try:
                         client.wait(prompt_id, CANCEL_WAIT)
@@ -1680,8 +1722,7 @@ class Conductor:
             raise
         if cli in ("antigravity", "copilot") and not has_effort:
             self.log("no-effort", model=seat["model"], **{"for": n["step"]})
-            name = "agy" if cli == "antigravity" else seat["model"]
-            print(f"{name} offers no reasoning effort over ACP; {n['step']} runs at its default.", flush=True)
+            print(f"{seat['model']} offers no reasoning effort; {n['step']} runs at its default.", flush=True)
 
     def tool_line(self, f, line):
         f.write(f"\n{line}\n")
@@ -1702,7 +1743,7 @@ class Conductor:
             seat = dict({k: prev[k] for k in ("model", "vendor", "effort")}, fallback=seat)
             fallback = prev.get("selection_policy") == "fallback"
         if n["session"] == "builder":
-            if prev:
+            if prev and prev["session_id"]:
                 code, text, load_failed = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback,
                                                        answer_ctx=answer_ctx, step_meta=step_meta)
                 if code == 0:
@@ -1719,10 +1760,12 @@ class Conductor:
                     said = lines[-1] if prev["cli"] == "antigravity" else lines[0]
                     can_takeover = code is None or (not before[1] and self.tree() == before and bool(NO_SESSION.match(said)))
                 if not can_takeover:
-                    raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}:\n{tail(text)}")
-                reason = f"{prev['cli']} could not resume session {prev['session_id']}"
+                    raise Stop(1, f"{n['step']} failed in the resumed builder session, exit {code}{self.why()}")
+                reason = "the builder session could not be resumed"
+            elif prev:
+                reason = "conductor keeps builder sessions in memory only, and this run started after the builder's"
             else:
-                reason = f"{self.log_path.name} names no builder session"
+                reason = f"{self.log_path.name} names no builder"
             self.log("resume-failed", reason=reason, **{"for": n["step"]})
             print(f"Resume failed: {reason}. Starting a fresh session on the builder's model.", flush=True)
             prompt += TAKEOVER_GH if self.gh else TAKEOVER
@@ -1735,8 +1778,8 @@ class Conductor:
             if code == 0:
                 return
             if code is not None and not REJECTED.search(text):
-                raise Stop(1, f"{n['step']} failed on {cli} {seat['model']}, exit {code}:\n{tail(text)}")
-            why = f"{self.binary(cli)} is not installed" if code is None else f"{cli} rejected {seat['model']}"
+                raise Stop(1, f"{n['step']} failed on {seat['model']}, exit {code}{self.why()}")
+            why = f"the CLI for {seat['model']} is not installed" if code is None else f"{seat['model']} was refused"
             if seat["fallback"] is None:
                 raise Stop(1, f"the {n['step']} seat will not start, {why}, and its fallback is null{skipped}")
             nxt = seat["fallback"]
@@ -1782,11 +1825,16 @@ class Conductor:
         return "\n\n".join(p.read_text(encoding="utf-8") for p in (self.run / "spec.md", self.run / "notes.md")
                            if p.exists())
 
-    def jev(self, point, blocker):
+    def jev(self, point, blocker, meta):
         """Ask Jev, twice in opposite order, whether to approve this wait point; True only when both say approve
-        at act_above or more. No key, no config, or the gate: no request at all."""
+        at act_above or more. No key, no config, the gate, or a Jev model whose vendor wrote code: no request at all."""
         jev, key = self.config["jev"], os.environ.get("TYPESAFE_API_KEY", "").strip()
         if not (jev["enabled"] and key and point in JEV_POINTS) or point in self.jev_approved:
+            return None
+        if not self.reviewer_independent(jev["model"], meta):
+            self.log("jev", point=point, decision=None, agreed=False, confidence=None, who="human", error="contributor")
+            print(f"Jev's model {jev['model']} shares a vendor with a model that wrote code in this run; the human "
+                  "decides.", flush=True)
             return None
         instructions = (f"A jflow run waits for a human yes at its '{point}' wait point. Approve only when the default "
                         "is safe and the run context gives no reason for a person to look first.")
@@ -1823,6 +1871,18 @@ class Conductor:
               flush=True)
         return None
 
+    def reviewer_independent(self, model, meta):
+        """Whether an extra reviewer on model may judge this run: always with different_vendors false, otherwise only
+        when no model that wrote its code shares model's vendor. A model jflow's seats do not map is the reviewer's
+        own, so it may; a run whose authorship is unknown or unmapped gets no extra review."""
+        if not self.seat_chains()[1]:
+            return True
+        try:
+            models, vendors = self.require_authorship(meta, "ask Jev")
+        except Stop:
+            return False
+        return model not in models and self.vendor_of(model, strict=False) not in vendors
+
     def save_pending(self, pending):
         guards.atomic_write_json(self.pending_path, {
             **pending, "v": 1,
@@ -1857,7 +1917,7 @@ class Conductor:
             return False
         fid, text = pending[0]["id"], pending[0]["text"].strip("\n")
         if not self.gh and n["step"] is None:
-            guards.append_jsonl(self.findings_path, {"event": "returned", "id": fid, "reason": n["why"]})
+            guards.settle_finding(self.findings_path, fid, "returned", reason=n["why"])
             self.log("finding", id=fid, delivered=False, reason=n["why"])
             raise Stop(1, f"Finding {fid} was not delivered: {n['why']}, and a .jflow/ run cannot check a change after "
                           "done. Start a new jflow run for it.")
@@ -1916,7 +1976,7 @@ class Conductor:
                     if meta.get("blocker_kind") in ("missing_gate", "ask_first_code"):
                         raise Stop(1, f"refusing --answer: {n['why']}; resolve the spec or branch first")
                 # --answer stands for the whole invocation: Jev stays out of every later stop too.
-                approved = self.jev(point, n["blocker"]) if point and self.answer is None else None
+                approved = self.jev(point, n["blocker"], meta) if point and self.answer is None else None
                 if approved:
                     guards.append_decision(
                         self.decisions_path, repo_id=self.common_git_dir, nwo=nwo, target_id=self.target_id,
@@ -1993,15 +2053,11 @@ class Conductor:
                 self.sync_gate_label(add=stop.code == 2)
             except Stop as failed:
                 return failed
-        if stop.code == 0:
-            # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone;
-            # SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's log prefix.
-            prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
-            prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
-        elif any(self.logs.iterdir()):
-            stop.reason += f"\nStep logs: {self.logs}"
-        else:
-            self.logs.rmdir()
+        # On every exit: a step's raw output can name its CLI, session and account, so none of it is kept.
+        # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone;
+        # SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's log prefix.
+        prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
+        prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
         path = str(self.log_path)
         if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
             self.git(self.repo, "add", "--", path)

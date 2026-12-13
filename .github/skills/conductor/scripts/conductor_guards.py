@@ -67,7 +67,7 @@ def append_jsonl(path, record):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
-        f.write(json.dumps(dict(record, v=1, at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")),
+        f.write(json.dumps(dict(record, at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")),
                            sort_keys=True) + "\n")
 
 
@@ -83,9 +83,25 @@ def read_jsonl(path):
             item = json.loads(line)
         except ValueError:
             continue
-        if isinstance(item, dict) and item.get("v") == 1:
+        if isinstance(item, dict):
             out.append(item)
     return out
+
+
+def settle_finding(findings_path, fid, event, **fields):
+    """Mark a finding delivered or returned and drop its text, which may quote errors and file names, from the
+    record; its id still dedupes a resubmission."""
+    with findings_path.open("r+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        items = [json.loads(line) for line in f.read().splitlines() if line.strip()]
+        for item in items:
+            if item.get("id") == fid:
+                item.pop("text", None)
+        items.append(dict(fields, event=event, id=fid,
+                          at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")))
+        f.seek(0)
+        f.truncate()
+        f.write("".join(json.dumps(i, sort_keys=True) + "\n" for i in items))
 
 
 def finding_state(findings_path, fid):

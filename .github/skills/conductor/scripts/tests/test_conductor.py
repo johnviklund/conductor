@@ -186,11 +186,11 @@ class ConductorTests(unittest.TestCase):
         seeds = {"conductor-demo-old": 0, "conductor-demo-x-abcd1234": 0, "conductor-stale-1": 8 * day,
                  "conductor-other-1": day, "unrelated-old": 8 * day}
         kept = ["conductor-demo-x-abcd1234", "conductor-other-1", "unrelated-old"]
-        cases = (("clean finish", dict(checks=ALL_PROVED), 0, None),
-                 ("failed step", dict(fail=["build"]), 1, "stderr"),
-                 ("gate", dict(constraints="- Gate: deploy to staging", checks=[["PROVED", "WAITING"]]), 2, "stdout"),
-                 ("no step run", dict(status="draft"), 2, None))
-        for name, fixture, code, shown in cases:
+        # #40 row 11: every exit deletes this run's step output, which can name its CLI, session and account.
+        cases = (("clean finish", dict(checks=ALL_PROVED), 0), ("failed step", dict(fail=["build"]), 1),
+                 ("gate", dict(constraints="- Gate: deploy to staging", checks=[["PROVED", "WAITING"]]), 2),
+                 ("no step run", dict(status="draft"), 2))
+        for name, fixture, code in cases:
             with self.subTest(name):
                 self.setUp()
                 self.fixture(**fixture)
@@ -199,17 +199,8 @@ class ConductorTests(unittest.TestCase):
                     os.utime(self.temp / seed, (os.path.getmtime(self.temp) - age,) * 2)
                 result = self.conduct()
                 self.assertEqual(result.returncode, code, result.stderr)
-                left = sorted(p.name for p in self.temp.iterdir())
-                logs = [n for n in left if n.startswith("conductor-demo-") and n not in seeds]
-                if code == 0:
-                    self.assertEqual(left, kept)
-                    continue
-                # A stop keeps the folder only when a step wrote to it, and names it at exit.
-                self.assertEqual(left, sorted(kept + ["conductor-demo-old"] + logs))
-                self.assertEqual(len(logs), 1 if shown else 0)
-                if shown:
-                    self.assertTrue(any((self.temp / logs[0]).iterdir()))
-                    self.assertIn(str(self.temp / logs[0]), getattr(result, shown))
+                self.assertEqual(sorted(p.name for p in self.temp.iterdir()), kept)
+                self.assertNotIn("Step logs", result.stdout + result.stderr)
 
     def gate_fixture(self):
         self.fixture(constraints="- Gate: deploy to staging", extra="\n## Human checks\n- does it feel right\n",
@@ -273,7 +264,10 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(self.git("show", "--format=", "--name-only", sha), f".jflow/{SLUG}/notes.md")
                 self.assertRegex(self.git("show", "--format=", sha), r'\n\+Yes: edits · "(yes|y)" · \d{4}-\d\d-\d\d$')
                 build, _, first_done, done = self.calls()
-                self.assertEqual(done[done.index("--resume") + 1], build[build.index("--session-id") + 1])
+                # #40 row 12: a new conductor process holds no builder session, so done starts afresh on its model.
+                self.assertNotIn("--resume", done)
+                self.assertEqual(done[done.index("--model") + 1], build[build.index("--model") + 1])
+                self.assertIn("could not be resumed", done[2])
                 self.assertIn("Status: done", (self.repo / ".jflow" / SLUG / "spec.md").read_text())
 
     def approach_fixture(self):
@@ -325,7 +319,10 @@ class ConductorTests(unittest.TestCase):
         result = self.conduct("--answer", "A")
         self.assertEqual(result.returncode, 0, result.stderr)
         build, _, answer, done = self.calls()
-        self.assertEqual(answer[answer.index("--resume") + 1], build[build.index("--session-id") + 1])
+        # #40 row 12: the --answer run starts the builder afresh on its model, and done resumes that new session.
+        self.assertNotIn("--resume", answer)
+        self.assertEqual(answer[answer.index("--model") + 1], build[build.index("--model") + 1])
+        self.assertEqual(done[done.index("--resume") + 1], answer[answer.index("--session-id") + 1])
         self.answered(answer, "A")
         self.assertEqual(done[2].split("\n")[0], f"jflow done {SLUG}")
         self.assertEqual([(l["point"], l["words"]) for l in self.lines("answer")], [(None, "A")])
@@ -563,7 +560,7 @@ class ConductorTests(unittest.TestCase):
 
     def test_failed_step_stops(self):
         broken = [["BROKEN", "PROVED"], ["PROVED", "PROVED"]]
-        cases = ((dict(fail=["build"]), "boom", 1), (dict(noop=["build"]), "no progress", 1),
+        cases = ((dict(fail=["build"]), f"build failed on {CLAUDE}, exit 3", 1), (dict(noop=["build"]), "no progress", 1),
                  # A running session quoting the unknown-session words, one that committed first, and one that
                  # edited without committing.
                  (dict(checks=broken, exit={"fix": {"commit": False, "text": json.dumps(
@@ -670,8 +667,8 @@ class ConductorTests(unittest.TestCase):
                     self.assertEqual(build[:2] + build[3:], ["agy", "-p", "--model", "gemini-4-neon", "--effort", "high",
                                                              "--output-format", "json", "--mode", "auto", "--sandbox",
                                                              "--settings", AGY_SETTINGS])
-                    self.assertEqual((ends[0]["cli"], ends[0]["exit"]), ("antigravity", 0))
-                    self.assertEqual(fix[-2:], ["--conversation", ends[0]["session_id"]])
+                    self.assertEqual((ends[0]["model"], ends[0]["exit"]), ("gemini-4-neon", 0))
+                    self.assertEqual(fix[-2], "--conversation")
                     fixes = self.git("log", "--format=%s").splitlines().count("fake fix")
                     if case == "gone session":
                         # Every resume fails here, so done takes over too.
@@ -685,7 +682,8 @@ class ConductorTests(unittest.TestCase):
                         self.assertEqual(self.lines("resume-failed"), [])
                 else:
                     (line,) = self.lines("fallback")
-                    why = "antigravity is not installed" if case == "missing agy" else "antigravity rejected gemini-4-neon"
+                    why = ("the CLI for gemini-4-neon is not installed" if case == "missing agy" else
+                           "gemini-4-neon was refused")
                     self.assertEqual((line["reason"], line["to"]), (why, fallback["model"]))
                     self.assertEqual(ends[1]["model"], fallback["model"])
                     self.assertEqual(ends[1]["exit"], 0)
@@ -936,7 +934,8 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(len([l for l in lines if l["event"] == "resume-failed"]), 2 * fail_resume)
 
     def test_github_answer_at_check_cap(self):
-        """Row 2: GitHub mode, check cap: --answer reaches the builder, resumed or taken over, and the run ends."""
+        """Row 2: GitHub mode, check cap: --answer reaches a fresh builder on its model, since a new conductor process
+        holds no session (#40 row 12), and the run ends whether done's resume of it works or not."""
         self.target = "#3"
         for fail_resume in (False, True):
             with self.subTest(fail_resume=fail_resume):
@@ -950,12 +949,8 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 answer = self.calls()[calls]
                 self.answered(answer, "B")
-                self.assertIn("--resume", answer)
-                if fail_resume:
-                    fresh = self.calls()[calls + 1]
-                    self.answered(fresh, "B")
-                    self.assertIn("could not be resumed", fresh[2])
-                    self.assertIn("--session-id", fresh)
+                self.assertNotIn("--resume", answer)
+                self.assertIn("could not be resumed", answer[2])
                 self.assertIn("Checks allowed: 4\n", self.notes_posted())
                 lines = self.assert_gh_clean(self.repo / ".git/jflow/3/conductor.jsonl")
                 self.assertEqual([l["words"] for l in lines if l["event"] == "answer"], ["B"])
@@ -984,7 +979,7 @@ class ConductorTests(unittest.TestCase):
         self.gh_fixture(checks=ALL_PROVED, fail=["build"])
         result = self.conduct(target="#3")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("boom", result.stderr)
+        self.assertIn(f"build failed on {CLAUDE}, exit 3", result.stderr)
         self.assertFalse((self.repo / ".jflow").exists())
         self.assertEqual(self.pushed(), "")
         self.assertEqual(self.lines(path=self.repo / ".git/jflow/3/conductor.jsonl")[-1]["event"], "stop")
@@ -1361,8 +1356,10 @@ class ConductorTests(unittest.TestCase):
                 build = [l for l in lines if l["step"] == "build"]
                 self.assertEqual([l["event"] for l in build],
                                  ["step_start", "tool_start", "tool_update", "permission", "tool_end", "step_end"])
-                self.assertEqual(len({l["tool_id"] for l in build if "tool_id" in l}), 1)
-                self.assertEqual((build[-1]["code"], build[-1]["session_id"]), (0, self.lines("end")[0]["session_id"]))
+                # #40 row 11: a tool call is this step's own number, and no event names the CLI or a session.
+                self.assertEqual({l["call"] for l in build if "call" in l}, {1})
+                self.assertEqual(build[-1]["code"], 0)
+                self.assertFalse([l for l in lines if {"cli", "session_id", "tool_id"} & set(l)])
                 self.assertIn("End build", err)
 
     def test_acp_signal_cancels(self):
@@ -1394,8 +1391,8 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(cancel["params"]["sessionId"], prompt["params"]["sessionId"])
                 log = self.repo / ".git/jflow/3/conductor.jsonl"
                 (interrupted,) = self.lines("interrupted", path=log)
-                self.assertEqual((interrupted["for"], interrupted["signal"], interrupted["session_id"]),
-                                 ("check", signum.name, cancel["params"]["sessionId"]))
+                self.assertEqual((interrupted["for"], interrupted["signal"]), ("check", signum.name))
+                self.assertNotIn(cancel["params"]["sessionId"], log.read_text())
                 self.assertEqual(len(self.gh_calls()), calls)  # no sync, nor anything else
                 self.assert_gone([cancel["pid"], check[0]["child"]])
                 self.assertEqual(self.lock_state(lock), (False, None))
@@ -1624,7 +1621,7 @@ class ConductorTests(unittest.TestCase):
         self.fixture(checks=ALL_PROVED, ignore_profile=True)
         result = self.conduct()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("codex-acp runs in mode agent, not permission-profile:conductor", result.stderr)
+        self.assertIn("its session would run outside conductor's sandbox profile, so no prompt was sent", result.stderr)
         self.assertEqual([l["bin"] for l in self.acp_calls("session/prompt")], ["claude-agent-acp"])
         self.assertEqual(self.lines("fallback"), [])
 
@@ -1654,23 +1651,23 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(), [])  # no headless claude, codex or agy
                 ends = self.lines("end")
-                self.assertEqual({e["transport"] for e in ends}, {"acp"})
+                builder = [l for l in self.acp_calls("session/prompt") if l["bin"] == "claude-agent-acp"]
                 if case == "resume":
-                    build = ends[0]["session_id"]
+                    build = builder[0]["params"]["sessionId"]
                     loads = [l["params"]["sessionId"] for l in self.acp_calls("session/load")]
                     self.assertEqual(loads, [build, build])  # fix and done
-                    self.assertEqual([e["session_id"] for e in ends if e["role"] == "builder"], [build] * 3)
+                    self.assertEqual({l["params"]["sessionId"] for l in builder}, {build})
                 elif case == "failed resume":
                     self.assertEqual([l["for"] for l in self.lines("resume-failed")], ["fix", "done"])
                     takeovers = [e for e in ends if e["for"] in ("fix", "done")]
-                    self.assertEqual({(e["model"], e["cli"]) for e in takeovers}, {(CLAUDE, "claude")})
-                    self.assertEqual(len({e["session_id"] for e in ends if e["role"] == "builder"}), 3)
-                    prompts = [l["prompt"] for l in self.acp_calls("session/prompt") if l["bin"] == "claude-agent-acp"]
+                    self.assertEqual({e["model"] for e in takeovers}, {CLAUDE})
+                    self.assertEqual(len({l["params"]["sessionId"] for l in builder}), 3)
+                    prompts = [l["prompt"] for l in builder]
                     self.assertTrue(all("could not be resumed" in p for p in prompts[1:]))
                 else:
                     (line,) = self.lines("fallback")
-                    why = ("claude-agent-acp is not installed" if case == "missing adapter"
-                           else "codex rejected gpt-6.1-sol")
+                    why = (f"the CLI for {CLAUDE} is not installed" if case == "missing adapter"
+                           else "gpt-6.1-sol was refused")
                     self.assertEqual(line["reason"], why)
                     (failed,) = [e for e in ends if e["exit"] != 0]
                     self.assertEqual(failed["exit"], None if case == "missing adapter" else 1)
@@ -1723,7 +1720,7 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.calls(), [])  # no headless copilot -p
                 ends = self.lines("end")
-                self.assertEqual({e["transport"] for e in ends}, {"acp"})
+                builder = [l for l in self.acp_calls("session/prompt") if not l["prompt"].startswith("jflow check")]
                 starts = [l for l in self.acp_calls() if "argv" in l]
                 self.assertTrue(all(l["bin"] == "copilot" for l in starts))
                 if case == "sandboxed":
@@ -1738,18 +1735,18 @@ class ConductorTests(unittest.TestCase):
                                      [("model", "claude-opus-5.5"), ("effort", "medium"),
                                       ("model", "gpt-6.1-sol"), ("effort", "high")])
                     self.assertEqual([l["params"]["sessionId"] for l in self.acp_calls("session/load")],
-                                     [ends[0]["session_id"]])
+                                     [builder[0]["params"]["sessionId"]])
                     (logged,) = self.lines("permission")
                     self.assertEqual((logged["decision"], logged["for"]), ("allow", "build"))
                 elif case == "no-effort":
                     self.assertTrue(all(l["argv"] == ["--acp"] for l in starts))
                     self.assertTrue(all(l["env"]["COPILOT_HOME"] is None for l in starts))
                     self.assertEqual([l["for"] for l in self.lines("no-effort")], ["build", "done"])
-                    self.assertIn("claude-haiku-4.5 offers no reasoning effort over ACP", result.stdout)
+                    self.assertIn("claude-haiku-4.5 offers no reasoning effort;", result.stdout)
                 else:
                     self.assertEqual([l["to"] for l in self.lines("fallback")], ["gpt-6-astra"])
                     self.assertEqual([l["for"] for l in self.lines("resume-failed")], ["done"])
-                    self.assertEqual(len({e["session_id"] for e in ends if e["role"] == "builder"}), 2)
+                    self.assertEqual(len({l["params"]["sessionId"] for l in builder}), 2)
 
     def test_transport_config(self):
         """#18 row 7: headless runs claude -p and codex exec; a bad transport stops before any step."""
@@ -1910,7 +1907,6 @@ class ConductorTests(unittest.TestCase):
                                     ("done", None, None)])
         self.assertEqual([r for r in records if "lane" in r], [])
         ends = self.lines("end")
-        self.assertEqual([e["transport"] for e in ends], ["acp"] * 3)
         self.assertEqual([(e["active_seconds"], e.get("tokens")) for e in ends],
                          [(r["active_seconds"], r.get("tokens")) for r in records])
 
@@ -2102,13 +2098,14 @@ class ConductorTests(unittest.TestCase):
                 self.assertNotIn("--harness", argv)
                 for h in harnesses:
                     self.assertNotIn(h, argv)
-            # Posted GitHub comments carry no harness/CLI name, while local conductor.jsonl keeps local cli diagnostics.
+            # Posted GitHub comments carry no harness/CLI name, and since #40 neither does conductor.jsonl.
             bodies = "\n".join(c["body"] for cs in json.loads((self.tmp / "gh.json").read_text())["comments"].values()
                                for c in cs)
             self.assertNotIn('"harness"', bodies)
             for h in harnesses:
                 self.assertNotIn(h, bodies)
-            self.assertEqual([l["cli"] for l in self.lines("start", path=log)], ["claude", "codex", "claude"])
+            self.assertEqual([l["model"] for l in self.lines("start", path=log)], [CLAUDE, "gpt-6.1-sol", CLAUDE])
+            self.assertFalse([l for l in self.lines(path=log) if {"cli", "transport", "vendor", "session_id"} & set(l)])
 
     AGY_POISON_ENV = {
         "SSH_CONNECTION": "10.0.0.1 12345 10.0.0.2 22",
@@ -2767,7 +2764,7 @@ class ConductorTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
             common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir")
             conductor.guards.append_jsonl(conductor.guards.run_trust_dir(common, "3", True) / "contributions.jsonl",
-                                          {"for": "build", "vendor": "anthropic", "commits": [head]})
+                                          {"step": "build", "model": CLAUDE, "effort": "medium", "commits": [head]})
         if push:
             self.git("push", "-q", "origin", "HEAD:refs/heads/jflow/3")
         state = json.loads((self.tmp / "gh.json").read_text())
@@ -3394,6 +3391,132 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.delivered()), 1)
 
+    def ledger(self):
+        return [json.loads(l) for p in (self.tmp / "state").rglob("contributions.jsonl") for l in p.read_text().splitlines()]
+
+    def test_attribution_holds_five_fields(self):
+        """#40 row 10: one model through two CLIs, and a fallback model, each leave ledger entries of step, model,
+        effort, commits and time alone, and every commit maps to the model that made it."""
+        for cli, fallback in (("claude", False), ("copilot", False), ("copilot", True)):
+            with self.subTest(cli=cli, fallback=fallback):
+                self.setUp()
+                config = self.tmp / "route.json"
+                config.write_text(json.dumps({"schema_version": 1, "transport": "headless", "sandbox": {"enabled": False},
+                                              "clis": {"anthropic": cli}}))
+                if fallback:
+                    self.jflow_config(seats={"build": {"model": CLAUDE, "vendor": "anthropic", "effort": "high", "fallback": {
+                        "model": "claude-sonnet-5.5", "vendor": "anthropic", "effort": "high", "fallback": None}}})
+                self.fixture(checks=ALL_PROVED, **({"reject": [conductor.COPILOT_DOTTED.sub(r"\1.\2", CLAUDE)]}
+                                                   if fallback else {}))
+                result = self.conduct("--config", str(config))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = self.ledger()
+                self.assertEqual({k for r in rows for k in r}, {"step", "model", "effort", "commits", "at"})
+                made = {sha: r["model"] for r in rows for sha in r["commits"]}
+                for sha, subject in (l.split(" ", 1) for l in self.git("log", "--format=%H %s").splitlines()):
+                    if subject == "fake build":
+                        self.assertEqual(made[sha], "claude-sonnet-5.5" if fallback else CLAUDE)
+
+    def test_execution_details_kept_out(self):
+        """#40 row 11: success, failure, cancellation, fallback and a finding, in both modes, leave no CLI, vendor,
+        transport, session or tool id in the log, the events or the messages, no step output file, and no trace of a
+        distinct account marker the CLI or the finding printed; a safe reason stays."""
+        for mode in ("file", "github"):
+            for action in ("success", "failure", "cancel", "fallback", "finding"):
+                with self.subTest(mode=mode, action=action):
+                    self.setUp()
+                    self.privacy_case(mode, action)
+
+    def privacy_case(self, mode, action):
+        marker = f"account-marker-{mode}-{action}"
+        scenario = {"checks": ALL_PROVED * 2, **({"exit": {"build": {"commit": False, "text": f"failed {marker}"}}}
+                                                 if action == "failure" else {}),
+                    **({"hold": ["build"]} if action == "cancel" else {}),
+                    **({"reject": ["gpt-6.1-sol"]} if action == "fallback" else {})}
+        target = "#3" if mode == "github" else SLUG
+        self.gh_fixture(**scenario) if mode == "github" else self.fixture(**scenario)
+        if action == "cancel":
+            proc = self.popen("--events", "json", target=target)
+            self.held_step()
+            os.kill(proc.pid, signal.SIGINT)
+            out, err = proc.communicate(timeout=60)
+            code = proc.returncode
+        else:
+            args = ("--finding", self.finding(f"failed {marker}\nRepro: app.py\n")) if action == "finding" else ()
+            result = self.conduct("--events", "json", *args, target=target)
+            out, err, code = result.stdout, result.stderr, result.returncode
+        self.assertEqual(code, {"failure": 1, "cancel": 130}.get(action, 0), err)
+        log = self.repo / (".git/jflow/3/conductor.jsonl" if mode == "github" else f".jflow/{SLUG}/run.jsonl")
+        for line in self.lines(path=log):
+            self.assertFalse({"cli", "vendor", "transport", "session_id"} & set(line), line)
+        for event in map(json.loads, out.splitlines()):
+            self.assertFalse({"cli", "session_id", "tool_id"} & set(event), event)
+        kept = [p for p in self.temp.rglob("*") if p.is_file()] + list((self.tmp / "state").rglob("*.jsonl"))
+        self.assertEqual([p for p in kept if p.is_relative_to(self.temp)], [])
+        text = log.read_text() + out + err + "".join(p.read_text(errors="replace") for p in kept)
+        self.assertNotIn(marker, text)
+        self.assertNotRegex(text, r"\bclaude-agent-acp\b|\bcodex-acp\b|-claude\.log|-codex\.log|ACP session")
+        if action == "failure":
+            self.assertIn("build failed on", err)
+
+    def test_restart_resumes_no_saved_session(self):
+        """#40 row 12: after a restart the builder continues once in a fresh session on its model, a different model
+        from its vendor cannot check, and a model with no vendor or two stops before completion with how to map it."""
+        self.gh_fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]], fail=["check"])
+        self.assertEqual(self.conduct(target="#3").returncode, 1)
+        build = self.calls()[0]
+        (self.tmp / "scenario.json").write_text(json.dumps({"target": "#3", "checks": [["BROKEN", "PROVED"],
+                                                                                      ["PROVED", "PROVED"]]}))
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (fix,) = [c for c in self.calls() if c[0] == "claude" and c[2].startswith("Fix ")]
+        self.assertNotIn("--resume", fix)
+        self.assertIn("could not be resumed", fix[2])
+        self.assertNotIn(build[build.index("--session-id") + 1], fix)
+        for mapping in ("missing", "conflicting", "same vendor"):
+            with self.subTest(mapping=mapping):
+                self.setUp()
+                if mapping == "missing":
+                    self.jflow_config(seats={"build": {"model": "unmapped-model", "vendor": "anthropic", "effort": "high",
+                                                       "fallback": None}})
+                self.gh_fixture(checks=ALL_PROVED * 2)
+                self.assertEqual(self.conduct(target="#3").returncode, 0)
+                if mapping == "missing":
+                    del self.env["JFLOW_CONFIG"]
+                elif mapping == "conflicting":
+                    self.jflow_config(other_vendor={"model": CLAUDE, "vendor": "google", "effort": "high", "fallback": None})
+                else:
+                    self.jflow_config(seats={"check": {"model": "claude-sonnet-5.5", "vendor": "anthropic", "effort": "high",
+                                                       "fallback": None}},
+                                      other_vendor={"model": "gpt-6.1-sol", "vendor": "openai", "effort": "high",
+                                                    "fallback": None})
+                calls = len(self.calls())
+                args = ("--finding", self.finding("Fix the date parser.\n")) if mapping == "same vendor" else ()
+                result = self.conduct(*args, target="#3")
+                started = self.calls()[calls:]
+                if mapping == "same vendor":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual([c[0] for c in started if c[-1].startswith("jflow check")], ["codex"])
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("Model mapping: ", result.stderr)
+                    self.assertIn("To recover, give", result.stderr)
+                    self.assertEqual(started, [])
+
+    def test_jev_never_reviews_a_contributor(self):
+        """#40 check-5 defect 4: Jev on a model whose vendor wrote the run's code is never asked; the human decides."""
+        self.edits_fixture()
+        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)))
+        config = json.loads(Path(self.env["CONDUCTOR_CONFIG"]).read_text())
+        config["jev"]["model"] = "claude-sonnet-5.5"
+        Path(self.env["CONDUCTOR_CONFIG"]).write_text(json.dumps(config))
+        self.jflow_config(seats={"spec": {"model": "claude-sonnet-5.5", "vendor": "anthropic", "effort": "high",
+                                          "fallback": None}})
+        result = self.conduct()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual((got, self.approvals()), ([], []))
+        self.assertEqual(self.lines("jev")[-1]["error"], "contributor")
+
     def jflow_config(self, **config):
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, **config}))
         self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
@@ -3414,19 +3537,20 @@ class ConductorTests(unittest.TestCase):
                 self.fixture(checks=[["BROKEN", "PROVED"], ["PROVED", "PROVED"]], fail_resume=True,
                              reject_fresh={"fix": [CLAUDE]})
                 result = self.conduct("--config", str(config))
-                ends = [(l["for"], l["vendor"]) for l in self.lines("end") if l["exit"] == 0]
-                self.assertEqual(ends[:3], [("build", "anthropic"), ("check", "openai"), ("fix", "openai")])
+                ends = [(l["for"], l["model"]) for l in self.lines("end") if l["exit"] == 0]
+                self.assertEqual(ends[:3], [("build", CLAUDE), ("check", "gpt-6.1-sol"), ("fix", "gpt-6.1-sol")])
                 (independence,) = self.lines("independence")[1:]
                 self.assertEqual((independence["contributors"], independence["skipped"]),
-                                 (["anthropic", "openai"], ["claude-sonnet-5.5 (anthropic)"]))
+                                 ([CLAUDE, "gpt-6.1-sol"], ["claude-sonnet-5.5"]))
                 if third:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(ends[3], ("check", "google"))
+                    self.assertEqual(ends[3], ("check", "gemini-4-neon"))
                     self.assertEqual([c[0] for c in self.calls() if "jflow check" in str(c)], ["codex", "agy"])
                 else:
                     self.assertEqual(result.returncode, 1)
-                    self.assertIn("No eligible checker: every check seat jflow offers, claude-sonnet-5.5 (anthropic), is on "
-                                  "a vendor that wrote code in this run (anthropic, openai). Add a check seat", result.stderr)
+                    self.assertIn("No eligible checker: every check seat jflow offers, claude-sonnet-5.5, shares a vendor "
+                                  f"with a model that wrote code in this run ({CLAUDE}, gpt-6.1-sol). Add a check seat",
+                                  result.stderr)
                     self.assertEqual(ends[3:], [])
 
     def test_checker_fallback_never_reaches_a_contributor(self):
@@ -3444,9 +3568,9 @@ class ConductorTests(unittest.TestCase):
                 self.fixture(checks=ALL_PROVED, reject=["gpt-6.1-sol"])
                 result = self.conduct()
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("check seat will not start, codex rejected gpt-6.1-sol, and its fallback is null; conductor "
-                              "skips claude-sonnet-5.5 (anthropic), on a vendor that wrote code in this run (anthropic). "
-                              "Add a check seat", result.stderr)
+                self.assertIn("check seat will not start, gpt-6.1-sol was refused, and its fallback is null; conductor "
+                              "skips claude-sonnet-5.5, which shares a vendor with a model that wrote code in this run "
+                              f"({CLAUDE}). Add a check seat", result.stderr)
                 self.assertEqual([c[0] for c in self.calls()], ["claude", "codex"])
 
     def test_foreman_config_defaults_and_skill_docs(self):
