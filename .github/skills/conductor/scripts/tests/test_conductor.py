@@ -333,7 +333,7 @@ class ConductorTests(unittest.TestCase):
         """Row 3: a reply that leaves the stop as it was ends at the same stop, and Jev is never asked."""
         self.target = SLUG
         self.fixture(checks=[["PROVED", "PROVED"]], edge=[1], noop=["answer"])
-        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)))
+        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)), vendor="typesafe")
         self.assertEqual(self.conduct().returncode, 2)
         result = self.conduct("--answer", "hold")
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -343,10 +343,10 @@ class ConductorTests(unittest.TestCase):
         self.answered(answers[0], "hold")
         self.assertEqual((got, self.lines("jev")), ([], []))
 
-    def jev_stub(self, *answers, status=200, cut=False):
+    def jev_stub(self, *answers, status=200, cut=False, vendor=None):
         """A local Jev: replies with answers in turn, a (forward, reverse) pair of (choice, confidence) each;
         with cut, it promises 100 bytes and sends 2. Returns the request bodies it got; conductor runs with the
-        key and an enabled jev config."""
+        key and an enabled jev config, naming vendor as Jev's when given."""
         got = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -371,7 +371,7 @@ class ConductorTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         config = self.tmp / "jev.json"
-        config.write_text(json.dumps({"schema_version": 1, "transport": "headless", "jev": {"enabled": True}}))
+        config.write_text(json.dumps({"schema_version": 1, "transport": "headless", "jev": {"enabled": True, "vendor": vendor}}))
         self.env.update(TYPESAFE_API_KEY="sk-fixture", CONDUCTOR_JEV_URL=f"http://127.0.0.1:{server.server_port}/",
                         CONDUCTOR_CONFIG=str(config))
         return got
@@ -390,7 +390,7 @@ class ConductorTests(unittest.TestCase):
             with self.subTest(name):
                 self.setUp()
                 self.edits_fixture()
-                got = self.jev_stub(*answers, status=status)
+                got = self.jev_stub(*answers, status=status, vendor="typesafe")
                 if not key:
                     del self.env["TYPESAFE_API_KEY"]
                 result = self.conduct()
@@ -421,7 +421,7 @@ class ConductorTests(unittest.TestCase):
 
     def test_jev_unreachable(self):
         self.edits_fixture()
-        self.jev_stub()
+        self.jev_stub(vendor="typesafe")
         self.env["CONDUCTOR_JEV_URL"] = "http://127.0.0.1:9/"  # discard port: nothing listens
         result = self.conduct()
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -438,7 +438,7 @@ class ConductorTests(unittest.TestCase):
             with self.subTest(name):
                 self.setUp()
                 self.edits_fixture()
-                self.jev_stub(answers, cut=cut)
+                self.jev_stub(answers, cut=cut, vendor="typesafe")
                 self.env["TYPESAFE_API_KEY"] = key
                 result = self.conduct()
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -453,7 +453,7 @@ class ConductorTests(unittest.TestCase):
     def test_answer_keeps_jev_out_of_later_stops(self):
         """Defect 1 of check-1: --answer yes at gate, then done waits for the human, not for Jev."""
         self.gate_fixture()
-        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)))
+        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)), vendor="typesafe")
         result = self.conduct("--answer", "yes")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("Yes: done", result.stdout)
@@ -463,14 +463,14 @@ class ConductorTests(unittest.TestCase):
     def test_jev_off_and_bypassed(self):
         # Default config: off, so a set key sends nothing.
         self.approach_fixture()
-        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)))
+        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)), vendor="typesafe")
         del self.env["CONDUCTOR_CONFIG"]
         self.assertEqual(self.conduct().returncode, 2)
         self.assertEqual((got, self.lines("jev")), ([], []))
         # --answer wins over an enabled Jev.
         self.setUp()
         self.edits_fixture()
-        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)))
+        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)), vendor="typesafe")
         self.assertEqual(self.conduct("--answer", "yes").returncode, 0)
         self.assertRegex(self.notes(), r'Yes: edits · "yes" · ')
         self.assertEqual((got, self.lines("jev")), ([], []))
@@ -486,7 +486,7 @@ class ConductorTests(unittest.TestCase):
                     self.fixture(extra="\n## Human checks\n- does it feel right\n", checks=ALL_PROVED)
                 else:
                     self.fixture(constraints="- Gate: deploy to staging", checks=[["PROVED", "WAITING"]])
-                got = self.jev_stub(*sure)
+                got = self.jev_stub(*sure, vendor="typesafe")
                 result = self.conduct()
                 if point == "gate":
                     self.assertEqual(result.returncode, 2, result.stderr)
@@ -964,7 +964,7 @@ class ConductorTests(unittest.TestCase):
         (self.tmp / "approach.md").write_text("## Approach\nAdd a column.\n")
         subprocess.run([sys.executable, JFLOW, "note", "#3", "--file", str(self.tmp / "approach.md"), "--repo",
                         str(self.repo), "--confirmed"], check=True, capture_output=True, env=self.env)
-        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)))
+        got = self.jev_stub((("approve", 0.9), ("approve", 0.9)), vendor="typesafe")
         result = self.conduct(target="#3")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(got), 1)
@@ -3504,18 +3504,48 @@ class ConductorTests(unittest.TestCase):
                     self.assertEqual(started, [])
 
     def test_jev_never_reviews_a_contributor(self):
-        """#40 check-5 defect 4: Jev on a model whose vendor wrote the run's code is never asked; the human decides."""
-        self.edits_fixture()
-        got = self.jev_stub((("approve", 0.95), ("approve", 0.95)))
-        config = json.loads(Path(self.env["CONDUCTOR_CONFIG"]).read_text())
-        config["jev"]["model"] = "claude-sonnet-5.5"
-        Path(self.env["CONDUCTOR_CONFIG"]).write_text(json.dumps(config))
-        self.jflow_config(seats={"spec": {"model": "claude-sonnet-5.5", "vendor": "anthropic", "effort": "high",
-                                          "fallback": None}})
-        result = self.conduct()
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual((got, self.approvals()), ([], []))
-        self.assertEqual(self.lines("jev")[-1]["error"], "contributor")
+        """#40 check-5 defect 4 and check-7 defect 2: Jev is never asked when its model's vendor wrote the run's code,
+        whether jflow's seats or jev.vendor name it, nor when nothing names its vendor; the human decides."""
+        cases = (("mapped by a seat", None, True, "contributor"), ("named by jev.vendor", "anthropic", False, "contributor"),
+                 ("unknown vendor", None, False, "vendor unknown"))
+        for name, vendor, seat, error in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.edits_fixture()
+                got = self.jev_stub((("approve", 0.95), ("approve", 0.95)))
+                config = json.loads(Path(self.env["CONDUCTOR_CONFIG"]).read_text())
+                config["jev"].update(model="claude-sonnet-5.5", vendor=vendor)
+                Path(self.env["CONDUCTOR_CONFIG"]).write_text(json.dumps(config))
+                if seat:
+                    self.jflow_config(seats={"spec": {"model": "claude-sonnet-5.5", "vendor": "anthropic",
+                                                      "effort": "high", "fallback": None}})
+                result = self.conduct()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual((got, self.approvals()), ([], []))
+                self.assertEqual(self.lines("jev")[-1]["error"], error)
+
+    def test_finding_interrupted_before_prompt_stays_queued(self):
+        """#40 check-7 defect 1: SIGTERM while the builder's ACP session/new is pending sends no prompt, so the finding
+        stays queued, and the next run delivers it once."""
+        self.gh_fixture(checks=ALL_PROVED * 2)
+        self.assertEqual(self.conduct(target="#3").returncode, 0)
+        self.acp_config()
+        scenario = json.loads((self.tmp / "scenario.json").read_text())
+        (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, hold_new=True)))
+        proc = self.popen("--finding", self.finding("Fix the date parser.\n"), target="#3")
+        for _ in range(600):
+            if any(l.get("waiting_new") for l in self.acp_calls()):
+                break
+            time.sleep(0.05)
+        os.kill(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertEqual(self.acp_calls("session/prompt"), [])
+        (self.tmp / "release-new").write_text("")
+        result = self.conduct(target="#3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        delivered = [l for l in self.acp_calls("session/prompt") if "coordinator finding" in l["prompt"]]
+        self.assertEqual(len(delivered), 1)
 
     def test_output_deleted_and_ids_unlogged_on_edges(self):
         """#40 check-6: a failed gate-label update still deletes the step output, and an untitled permission request

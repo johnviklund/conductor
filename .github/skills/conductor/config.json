@@ -2,7 +2,7 @@
   "schema_version": 1,
   "transport": "acp",
   "clis": {"anthropic": "claude", "openai": "codex"},
-  "jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7},
+  "jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7, "vendor": null},
   "sandbox": {"enabled": true, "allowed_hosts": [], "allow_write": [], "deny_read": [], "allow_unix_sockets": [], "allow_local_unix_sockets": false, "repos": {}},
   "labels": {"gate_label": null},
   "steering": {"service_accounts": []}

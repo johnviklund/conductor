@@ -349,10 +349,13 @@ def load_config(explicit):
         raise Stop(1, f"unknown CLI {bad[0]}; use one of {', '.join(CLIS)}")
     jev = config["jev"]
     act = jev.get("act_above")
-    if (set(jev) != {"enabled", "model", "act_above"} or not isinstance(jev["enabled"], bool)
+    vendor = jev.setdefault("vendor", None)
+    if (set(jev) != {"enabled", "model", "act_above", "vendor"} or not isinstance(jev["enabled"], bool)
             or not isinstance(jev["model"], str) or not jev["model"]
-            or isinstance(act, bool) or not isinstance(act, (int, float)) or not 0 <= act <= 1):
-        raise Stop(1, "jev config needs exactly enabled (true or false), model (a name) and act_above (0 to 1)")
+            or isinstance(act, bool) or not isinstance(act, (int, float)) or not 0 <= act <= 1
+            or vendor is not None and validate_single_line("jev.vendor", vendor)):
+        raise Stop(1, "jev config needs exactly enabled (true or false), model (a name), act_above (0 to 1) and "
+                      "optionally vendor (a name or null)")
     labels = config["labels"]
     bad_labels = sorted(set(labels) - {"gate_label"})
     if bad_labels:
@@ -647,7 +650,7 @@ class Conductor:
         prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
         self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
         self.count, self.jev_approved, self.done = 0, set(), False
-        self.live_builder, self._chains, self.reason = None, None, None
+        self.live_builder, self._chains, self.reason, self.prompted = None, None, None, False
         self.queued_finding = queued
 
     @staticmethod
@@ -1473,7 +1476,7 @@ class Conductor:
         print(f"Start {n['step']}: {seat['model']} at {seat['effort']}, "
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
-        out, self.reason = self.logs / f"{self.count}-{n['step']}.out", None
+        out, self.reason, self.prompted = self.logs / f"{self.count}-{n['step']}.out", None, False
         box, env = self.box, dict(os.environ)
         env.pop("JFLOW_TRUSTED_DECISIONS", None)
         if self.gh:
@@ -1505,7 +1508,8 @@ class Conductor:
             # No end line: a start with no end tells a rerun this step's queued writes are never sent.
             self.log("interrupted", signal=str(e) or "SIGINT", **fields)
             self.record_contribution(fields, head_at_start, hooks, record)
-            self.mark_delivered(n)
+            if self.prompted:  # a finding stays queued until a session has its prompt
+                self.mark_delivered(n)
             raise
         active = round(time.monotonic() - started, 2)
         if cli in ("codex", "antigravity") and not resume and not acp:
@@ -1519,8 +1523,9 @@ class Conductor:
         if code == 0 and n["role"] == "builder":  # in memory only: a restart starts the builder afresh on its model
             self.live_builder = {"model": seat["model"], "effort": seat["effort"], "vendor": seat["vendor"], "cli": cli,
                                  "session_id": session_id, "selection_policy": policy}
-        # Every failure but one before the session took the prompt; step() retries those on the next seat.
-        if code is not None and not (load_failed or REJECTED.search(text) or resume and NO_SESSION.search(text)):
+        # Delivered once a session had the prompt, unless it refused the model or found no session to resume before
+        # its turn; step() retries those on the next seat.
+        if self.prompted and code is not None and not (REJECTED.search(text) or resume and NO_SESSION.search(text)):
             self.mark_delivered(n)
         if foreign:  # before any sync, so the outside commits are never pushed
             raise self.unknown_authorship(foreign, f"go on after {n['step']}")
@@ -1584,13 +1589,14 @@ class Conductor:
                 args = argv(cli, prompt, dict(seat, effort=effort), session_id or "", resume, box,
                             out.with_suffix(".usage.json") if cli == "copilot" else None)
                 with open(out, "w", encoding="utf-8") as f:
+                    self.prompted = True  # a CLI that starts has the prompt in its argv
                     if cli == "antigravity" and resume:
                         code = run_agy_resume(args, self.repo, f, env)
                     else:
                         code = subprocess.run(args, cwd=self.repo, stdin=subprocess.DEVNULL, stdout=f, env=env,
                                               stderr=subprocess.STDOUT).returncode
             except FileNotFoundError:
-                code = None
+                code, self.prompted = None, False
             text = out.read_text(encoding="utf-8", errors="replace") if out.exists() else ""
             if not (cli == "copilot" and code and effort and NO_EFFORT.search(text)):
                 break
@@ -1683,7 +1689,7 @@ class Conductor:
                     raise AcpError(f"codex-acp runs in mode {mode}, not {CODEX_MODE}, so the step would run outside "
                                    "conductor's sandbox")
                 self.acp_choose(client, n, cli, seat, session_id, result, f)
-                live[0] = True
+                live[0] = self.prompted = True
                 prompt_id = client.start("session/prompt", {"sessionId": session_id,
                                                             "prompt": [{"type": "text", "text": prompt}]})
                 reply = client.wait(prompt_id)
@@ -1831,10 +1837,10 @@ class Conductor:
         jev, key = self.config["jev"], os.environ.get("TYPESAFE_API_KEY", "").strip()
         if not (jev["enabled"] and key and point in JEV_POINTS) or point in self.jev_approved:
             return None
-        if not self.reviewer_independent(jev["model"], meta):
-            self.log("jev", point=point, decision=None, agreed=False, confidence=None, who="human", error="contributor")
-            print(f"Jev's model {jev['model']} shares a vendor with a model that wrote code in this run; the human "
-                  "decides.", flush=True)
+        blocked = self.reviewer_blocked(jev["model"], jev["vendor"], meta)
+        if blocked:
+            self.log("jev", point=point, decision=None, agreed=False, confidence=None, who="human", error=blocked)
+            print(f"Jev on {jev['model']} may not review this run ({blocked}); the human decides.", flush=True)
             return None
         instructions = (f"A jflow run waits for a human yes at its '{point}' wait point. Approve only when the default "
                         "is safe and the run context gives no reason for a person to look first.")
@@ -1871,17 +1877,22 @@ class Conductor:
               flush=True)
         return None
 
-    def reviewer_independent(self, model, meta):
-        """Whether an extra reviewer on model may judge this run: always with different_vendors false, otherwise only
-        when no model that wrote its code shares model's vendor. A model jflow's seats do not map is the reviewer's
-        own, so it may; a run whose authorship is unknown or unmapped gets no extra review."""
+    def reviewer_blocked(self, model, vendor, meta):
+        """Why an extra reviewer on model may not judge this run, or None when it may. With different_vendors true it
+        needs a known vendor, the configured one or the one jflow's seats map, that no model that wrote the run's code
+        shares; a run whose authorship is unknown or unmapped gets no extra review."""
         if not self.seat_chains()[1]:
-            return True
+            return None
         try:
             models, vendors = self.require_authorship(meta, "ask Jev")
         except Stop:
-            return False
-        return model not in models and self.vendor_of(model, strict=False) not in vendors
+            return "authorship unresolved"
+        mapped = self.vendor_of(model, strict=False)
+        if vendor and mapped and vendor != mapped:
+            return "vendor conflict"
+        if not (vendor or mapped):
+            return "vendor unknown"
+        return "contributor" if model in models or (vendor or mapped) in vendors else None
 
     def save_pending(self, pending):
         guards.atomic_write_json(self.pending_path, {

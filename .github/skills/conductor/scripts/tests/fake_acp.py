@@ -5,7 +5,8 @@ for each session/prompt, with a tool call around it.
 fake_cli.py execs it as fake_acp.py NAME ARGS. Every message it receives, its argv and env, its pid and the step's pid
 go to acp.jsonl beside FAKE_LOG. Scenario keys, beside fake_cli.py's: fail_resume (session/load fails), reject (models
 session/set_config_option refuses; a model given at launch reaches fake_cli.py, which refuses it), permission (steps
-whose turn asks session/request_permission first), untitled_permission (steps whose permission request comes before
+whose turn asks session/request_permission first), hold_new (session/new waits for a file named release-new beside FAKE_LOG), untitled_permission (steps whose
+permission request comes before
 any tool notification and has no title), acp_hold (steps that wait for a file named release beside FAKE_LOG
 after the tool call starts), no_options (session/new offers no config options), new_reject (models session/new
 refuses when given at launch), effort_start and effort_reset (the effort a new session reports, and the one a model
@@ -127,6 +128,9 @@ for raw in sys.stdin:
     if method == "initialize":
         send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new":
+        while scenario.get("hold_new") and not (logs / "release-new").exists():
+            record(waiting_new=True)
+            threading.Event().wait(0.05)
         options_ = (params.get("_meta") or {}).get("claudeCode", {}).get("options", {})
         session.update({k: options_[k] for k in ("model", "effort") if k in options_})
         if session["model"] in scenario.get("new_reject", []):

@@ -300,10 +300,11 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
 - **Delivery.** When a conductor already runs on the run, the submission exits 0 and that conductor
   sends the finding after its current step. Otherwise this invocation takes the run and sends it.
   Once a build has run, conductor sends each queued finding, oldest first, to the builder session as
-  a `fix` step before it acts on `jflow.py next`. A finding counts as delivered once a session has run
-  its prompt, whatever that session's exit or the stop that follows, so a restart never sends it
-  again. Only a delivery no session took is sent on the next run: a missing CLI, a refused model or a
-  builder session that could not be resumed, on every seat. Once a finding is delivered or returned,
+  a `fix` step before it acts on `jflow.py next`. A finding counts as delivered once a session has its
+  prompt, whatever that session's exit or the stop that follows, so a restart never sends it again:
+  over ACP once conductor sends `session/prompt`, headless once the CLI starts with it. A delivery no
+  session took stays queued for the next run: an interruption before the prompt, a missing CLI, a
+  refused model or a builder session that could not be resumed, on every seat. Once a finding is delivered or returned,
   its record keeps the id and drops the text, which may quote errors or file names.
 - **No authority.** A finding approves no wait point, raises no check limit, accepts nothing and
   changes no spec, and its prompt tells the builder so. When the builder still writes a `Yes:`,
@@ -351,8 +352,8 @@ and commit trailers never establish a vendor.
   contributor, and skips every seat in it whose vendor is a contributor, fallbacks included. Each
   check logs an `"event": "independence"` line with the contributing models as `contributors` and
   the skipped seats' models as `skipped`. Jev, the extra reviewer at wait points, follows the same
-  rule: conductor never asks it when its model is a contributing model or one jflow's seats map to a
-  contributing vendor, or when the run's authorship is unknown or unmapped. When no seat is
+  rule: conductor never asks it when its model is a contributing model, when its vendor is unknown or
+  is a contributing vendor, or when the run's authorship is unknown or unmapped. When no seat is
   left, or the last eligible one will not start, conductor stops with exit 1 and says to add a seat
   on another vendor. With `different_vendors` false, the check seat is jflow's, as before.
 
@@ -384,12 +385,15 @@ human, and Jev is never asked at other stops, such as a BLOCKED row or the check
 Jev is off by default. The skill's `config.json` ships this block:
 
 ```json
-"jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7}
+"jev": {"enabled": false, "model": "jev-1.13.0", "act_above": 0.7, "vendor": null}
 ```
 
 To turn it on, put `{"schema_version": 1, "jev": {"enabled": true}}` in the `--config` or
 `$CONDUCTOR_CONFIG` file and set `TYPESAFE_API_KEY`. `model` names the Jev model, and `act_above`,
-from 0 to 1, is the lowest confidence Jev may approve at. A `jev` block with a wrong type or an
+from 0 to 1, is the lowest confidence Jev may approve at. `vendor` names the vendor of Jev's model, such
+as `typesafe` for the default model. With jflow's `different_vendors` true, conductor asks Jev only when
+it knows that vendor, from `vendor` or from a jflow seat for the model, and no model that wrote the
+run's code shares it, so set `vendor` to let Jev approve. A `jev` block with a wrong type or an
 unknown key stops conductor with exit 1 before any step runs.
 
 Conductor sends Jev one request with the wait point, the stop's text and the run's context, capped
@@ -403,8 +407,9 @@ In every other case conductor sends nothing to Jev or records nothing, and the h
 before. These cases are Jev turned off, no `TYPESAFE_API_KEY`, an `--answer` on the command line,
 which keeps Jev out of every stop in that run, the `gate` wait point, answers that disagree, a
 confidence below `act_above`, Jev choosing the human, a failed request, a reply whose
-confidence is not a number from 0 to 1, and a Jev `model` that wrote code in the run or shares a
-vendor with one that did, as *Who wrote the code* says; that case logs `error` `contributor`. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
+confidence is not a number from 0 to 1, and, under `different_vendors`, a Jev `model` that wrote code
+in the run, shares a vendor with one that did, or has no known vendor, as *Who wrote the code* says;
+those log `error` as `contributor`, `vendor unknown`, `vendor conflict` or `authorship unresolved`. Each Jev call adds a `"step": "conductor"`, `"event": "jev"` line to
 the log with `point`, `decision`, `agreed`, `confidence` and `who`, which is `jev` or `human`.
 
 ## ACP
