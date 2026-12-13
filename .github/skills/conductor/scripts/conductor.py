@@ -184,28 +184,33 @@ PROBE_HELP = ("To recover, give build a fallback seat whose CLI keeps GIT_CONFIG
               ".jflow/config.json, or map the vendor to another CLI in the conductor config, then rerun conductor. "
               "conductor.py --attribution CLI:MODEL measures a CLI on its own.")
 # What a CLI prints can name its account, session, environment or keys; anything conductor shows of it goes through
-# redact() first. An email, a key, a UUID or long hex id and a quoted git config pair lose their value, and so does
-# whatever follows a session key or an environment name, in any of the forms below.
+# redact() first. An email, a key, a UUID or long hex id and a quoted git config pair lose their value. After a session
+# key or an environment name the whole value goes, whatever its characters, since no pattern can tell where an
+# account name or a path with spaces ends (#44 check-1 and check-2 each found a form the last patterns missed).
 REDACT = ((re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<account>"),
           (re.compile(f"(?:{SECRET.pattern})[\\w-]*"), "<secret>"),
           (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<id>"),
-          (re.compile(r"\b[0-9a-f]{16,}\b", re.I), "<id>"), (re.compile(r"'[^'\s]+'='[^']*'"), "<config>"),
-          # "session sess_1a2b", "session ID abc-123": an id-like word after a session key, with no separator
-          (re.compile(r"(?i)\b(session(?:[ _-]?id)?)(\s+)(?=\S*[\d_-])[^\s\"',;)\]}]+"), r"\1\2<value>"))
+          (re.compile(r"\b[0-9a-f]{16,}\b", re.I), "<id>"), (re.compile(r"'[^'\s]+'='[^']*'"), "<config>"))
 SESSION_KEY = r"(?i:\bsession(?:[ _-]?id)?\b)"
-KEY_VALUE = r"""(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',;)\]}]+)"""
+# NAME=v, NAME: v, "name": "v", name='v': a quoted value whose closing quote ends it, else the rest of the line.
+KEY_VALUE = r"""(["']?\s*[:=]\s*)((?:"(?:[^"\\]|\\.)*"|'[^']*')(?=[\s,;)\]}]|$)|[^\n]+)"""
+# "session sess_1a2b", "session ID abc": the next word after a session key with no separator, whatever its characters.
+# Not the "ID" of "session ID: v", whose value the key rule already took.
+SESSION_WORD = re.compile(r"(?i)\b(session(?:[ _-]?id)?)(\s+)(?!<value>)(?!id\b)\S+")
 
 
 def redact(text):
     """text with private values masked. After a session key or an environment name (one with an underscore, one
-    set in this environment, or any upper-case NAME before =), the value goes, whether written as NAME=v, NAME: v,
-    "name": "v" or name='v'."""
+    set in this environment, or any upper-case NAME before =), the whole value goes: a quoted one, else the rest of
+    its line, whether written as NAME=v, NAME: v, "name": "v" or name='v'. A session key with no separator loses
+    the word after it."""
     for pattern, mask in REDACT:
         text = pattern.sub(mask, text)
     names = sorted((k for k in os.environ if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", k)), key=len, reverse=True)
     keys = "|".join([SESSION_KEY, r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]*\b", r"\b[A-Z][A-Z0-9_]{2,}\b(?=[\"']?\s*=)",
                      *(rf"\b{re.escape(k)}\b" for k in names)])
-    return re.sub(f"({keys}){KEY_VALUE}", r"\1\2<value>", text)
+    text = re.sub(f"({keys}){KEY_VALUE}", r"\1\2<value>", text)
+    return SESSION_WORD.sub(r"\1\2<value>", text)
 
 
 class Stop(Exception):

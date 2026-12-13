@@ -76,8 +76,10 @@ folder and deletes that folder before exit. It never touches `~/.copilot`,
 during `session/new`.
 
 Each check line that quotes a CLI's or `gh`'s own words, such as an ACP error, is redacted first:
-emails, key-like tokens, UUIDs and long hex ids, quoted git config pairs and `NAME=value` values
-never reach the report.
+emails, key-like tokens, UUIDs and long hex ids and quoted git config pairs never reach the report.
+After a session key or an environment name followed by `=` or `:`, the whole value goes: a quoted
+value, else the rest of its line, so a path with spaces leaves nothing behind. A session key with no
+separator loses the word after it.
 
 A `#N` or issue URL target forces GitHub mode. Without a target, `--check` reads `$JFLOW_CONFIG`
 anchored to the caller's working directory first, and then falls back to `git config jflow.mode`.

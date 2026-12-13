@@ -3827,10 +3827,12 @@ class ConductorTests(unittest.TestCase):
         those values reaches stdout, stderr, the log, the events or a kept file."""
         values = ("/sentinel/hooks-5e1f", "sentinel.owner@example.com", "Zq8Lk2Vx9Pw4Rt7Ym3Nb6Hc1Jd5Fg0Ks8Lq2Wz6",
                   "5e1f0a2b-7c3d-4e5f-8a9b-0c1d2e3f4a5b", "sess_private_sentinel", "/private/sentinel-record",
-                  "sentinel-json-session", "sentinel-home")
-        noise = (f"GIT_CONFIG_PARAMETERS='core.hookspath'='{values[0]}' account {values[1]} token ghp_{values[2]} "
-                 f"session {values[3]} session_id={values[4]} CONDUCTOR_STEP_COMMITS: {values[5]} "
-                 f'{{"sessionId": "{values[6]}"}} HOME: {values[7]}')
+                  "sentinel-json-session", "sentinel-home", "privatesentinel", "/private/path with spaces/sentinel-record")
+        # One form a line, since a key's unquoted value runs to the end of its line and would hide the forms after it.
+        noise = "\n".join([f"GIT_CONFIG_PARAMETERS='core.hookspath'='{values[0]}'", f"account {values[1]}",
+                            f"token ghp_{values[2]}", f"session {values[3]}", f"session_id={values[4]}",
+                            f"CONDUCTOR_STEP_COMMITS: {values[5]}", f'{{"sessionId": "{values[6]}"}}',
+                            f"HOME: {values[7]}", f"session {values[8]} CONDUCTOR_STEP_COMMITS: {values[9]}"])
 
         def assert_kept_out(*texts):
             roots = (self.tmp / "state", self.repo / ".git/jflow", self.repo / ".jflow", self.temp)
