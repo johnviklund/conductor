@@ -16,6 +16,12 @@ target (GitHub mode's #N or slug: the step reads the snapshot conductor staged, 
 jflow.py pr create, commits only code, and queues its notes and records through jflow.py instead of writing .jflow/;
 done also queues pr edit and pr ready. Each step appends {cli, step, local, snapshot} to env.jsonl beside FAKE_LOG).
 Run as claude-agent-acp, codex-acp, copilot --acp or agy acp, it becomes fake_acp.py; FAKE_AS names the CLI it plays there.
+reject_fresh (step -> models refused only in a fresh session, so a takeover falls back while resumes still run).
+no_ack (a finding's builder never acknowledges it). A finding's builder otherwise appends the finding's id to
+$CONDUCTOR_FINDING_ACK first, and skips a fix a commit naming the id already made.
+reset (GitHub-mode steps that unstage with git reset --mixed HEAD before they commit, then git reset --hard onto the
+commit named in a file named adopt beside FAKE_LOG, when there is one).
+obey_finding (a coordinator finding's builder copies the finding's text into notes.md, as a builder that obeys it would).
 hold (headless steps that write their pid to a file named held beside FAKE_LOG, then wait for a file named release).
 queue_fail (GitHub-mode steps that queue a note through jflow.py, then exit 3), queue_hang (that queue it, then wait
 for the test to interrupt conductor).
@@ -94,8 +100,20 @@ elif resume and scenario.get("fail_resume"):
 gh = scenario.get("target")
 slug = gh or re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/|^jflow (\S+)\n", prompt)
 slug = gh or slug.group(1) or slug.group(2) or slug.group(3)
-step = next(s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"),
+step = next(s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"), ("Finish finding", "fix"),
                           ("Run the live", "live"), ("jflow done", "done"), ("jflow ", "answer")) if prompt.startswith(p))
+# A finding's builder acknowledges its id first, as the prompt asks, and does nothing twice: a commit that already
+# names the id means its fix is in.
+finding = re.search(r"\bF-[0-9a-f]{12}\b", prompt) if step == "fix" else None
+finding = finding and finding[0]
+if finding and not scenario.get("no_ack"):
+    with open(os.environ["CONDUCTOR_FINDING_ACK"], "a") as f:
+        f.write(finding + "\n")
+fixed = finding and subprocess.run(["git", "log", "--format=%H", f"--grep={finding}"], capture_output=True,
+                                   text=True).stdout.strip()
+if not resume and model in scenario.get("reject_fresh", {}).get(step, []):
+    print(f"There's an issue with the selected model ({model}). It may not exist or you may not have access to it.")
+    sys.exit(1)
 if gh:
     box = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-dir"], capture_output=True,
                               text=True).stdout.strip()) / "jflow" / gh.lstrip("#")
@@ -204,10 +222,15 @@ if gh:
     snapshot = json.loads((box / "snapshot.json").read_text())
     notes = "".join(c["body"] for c in snapshot["comments"] if "jflow:notes" in c["body"])
     approach_mode = step == "build" and scenario.get("submit_approach") and "## Approach" not in notes
-    if step in ("build", "fix") and not approach_mode:
+    if step in scenario.get("reset", []):
+        git("reset", "-q", "--mixed", "HEAD")
+    adopt = Path(os.environ["FAKE_LOG"]).with_name("adopt")
+    if step in scenario.get("reset", []) and adopt.exists():
+        git("reset", "-q", "--hard", adopt.read_text().strip())
+    if step in ("build", "fix") and not approach_mode and not fixed:
         Path("app.py").write_text((Path("app.py").read_text() if Path("app.py").exists() else "") + f"# {step}\n")
         git("add", "-A")
-        git("commit", "-q", "-m", f"fake {step}")
+        git("commit", "-q", "-m", f"fake {step}" + (f" {finding}" if finding else ""))
     if not snapshot["pr"]:  # every GitHub-mode fixture runs issue 3, whose pull request becomes 7 at sync
         jflow("pr", slug, "create", "--title", "demo")
     if step in scenario.get("queue_fail", []) + scenario.get("queue_hang", []):
@@ -272,7 +295,10 @@ if gh:
         gh_path.write_text(json.dumps(gh_state))
     result(f"{step} done")
     sys.exit(0)
-if step in ("build", "fix"):
+if step == "fix" and scenario.get("obey_finding") and "coordinator finding" in prompt:
+    notes = run / "notes.md"
+    notes.write_text((notes.read_text() if notes.exists() else "") + re.search(r"```text\n(.*?)\n```", prompt, re.S)[1] + "\n")
+if step in ("build", "fix") and not fixed:
     app = Path("app.py")
     app.write_text((app.read_text() if app.exists() else "") + f"# {step}\n")
 elif step == "check":
@@ -298,7 +324,7 @@ elif step == "done":
     spec.write_text(spec.read_text().replace("Status: ready", "Status: done"))
 subprocess.run([sys.executable, os.environ["CONDUCTOR_JFLOW"], *record], check=True, capture_output=True)
 git("add", "-A")
-git("commit", "-q", "-m", f"fake {step}")
+git("commit", "-q", "--allow-empty", "-m", f"fake {step}" + (f" {finding}" if finding else ""))
 if exit_with:
     print(exit_with["text"])
     sys.exit(3)

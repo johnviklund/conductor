@@ -5,7 +5,10 @@ for each session/prompt, with a tool call around it.
 fake_cli.py execs it as fake_acp.py NAME ARGS. Every message it receives, its argv and env, its pid and the step's pid
 go to acp.jsonl beside FAKE_LOG. Scenario keys, beside fake_cli.py's: fail_resume (session/load fails), reject (models
 session/set_config_option refuses; a model given at launch reaches fake_cli.py, which refuses it), permission (steps
-whose turn asks session/request_permission first), acp_hold (steps that wait for a file named release beside FAKE_LOG
+whose turn asks session/request_permission first), drop_prompt (session/new replies, then the adapter exits without reading the prompt written to its open stdin),
+close_before_prompt (session/new closes the adapter's stdin, replies and exits), hold_new (session/new waits for a file named release-new beside FAKE_LOG), untitled_permission (steps whose
+permission request comes before
+any tool notification and has no title), acp_hold (steps that wait for a file named release beside FAKE_LOG
 after the tool call starts), no_options (session/new offers no config options), new_reject (models session/new
 refuses when given at launch), effort_start and effort_reset (the effort a new session reports, and the one a model
 change resets it to), acp_usage (step -> the result.usage its session/prompt reply carries). codex-acp reports mode INITIAL_AGENT_MODE only when its CODEX_PATH script passes the conductor
@@ -67,18 +70,20 @@ def options():
 
 
 def step_name(prompt):
-    return next((s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"),
+    return next((s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"), ("Finish finding", "fix"),
                                 ("jflow done", "done")) if prompt.startswith(p)), "answer")
 
 
 def prompt_turn(rid, sid, prompt, loaded):
     step = step_name(prompt)
-    tool = f"t-{uuid.uuid4().hex[:6]}"
-    update(sid, sessionUpdate="tool_call", toolCallId=tool, title=f"jflow {step}", kind="execute", status="pending")
-    update(sid, sessionUpdate="tool_call_update", toolCallId=tool, status="in_progress")
-    if step in scenario.get("permission", []):
+    tool, bare = f"t-{uuid.uuid4().hex[:6]}", step in scenario.get("untitled_permission", [])
+    record(tool=tool)
+    if not bare:
+        update(sid, sessionUpdate="tool_call", toolCallId=tool, title=f"jflow {step}", kind="execute", status="pending")
+        update(sid, sessionUpdate="tool_call_update", toolCallId=tool, status="in_progress")
+    if step in scenario.get("permission", []) + scenario.get("untitled_permission", []):
         send({"id": "perm-1", "method": "session/request_permission", "params": {
-            "sessionId": sid, "toolCall": {"toolCallId": tool, "title": f"jflow {step}"},
+            "sessionId": sid, "toolCall": {"toolCallId": tool, **({} if bare else {"title": f"jflow {step}"})},
             "options": [{"optionId": "no", "name": "Reject", "kind": "reject_once"},
                         {"optionId": "yes", "name": "Allow", "kind": "allow_once"}]}})
         record(permission_reply=replies.get(timeout=30))
@@ -124,11 +129,25 @@ for raw in sys.stdin:
     if method == "initialize":
         send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new":
+        while scenario.get("hold_new") and not (logs / "release-new").exists():
+            record(waiting_new=True)
+            threading.Event().wait(0.05)
         options_ = (params.get("_meta") or {}).get("claudeCode", {}).get("options", {})
         session.update({k: options_[k] for k in ("model", "effort") if k in options_})
         if session["model"] in scenario.get("new_reject", []):
             send({"id": rid, "error": {"code": -32602, "message": "Invalid model: unavailable"}})
             continue
+        if scenario.get("drop_prompt"):  # the adapter takes the prompt into its pipe, then exits unread
+            record(dropped_prompt=True)
+            send({"id": rid, "result": {"sessionId": str(uuid.uuid4()), "configOptions": []}})
+            threading.Event().wait(1)
+            os._exit(3)
+        if scenario.get("close_before_prompt"):  # the adapter loses its input before any prompt can reach it
+            os.close(0)
+            record(closed_before_prompt=True)
+            send({"id": rid, "result": {"sessionId": str(uuid.uuid4()), "configOptions": []}})
+            threading.Event().wait(1)
+            sys.exit(3)
         send({"id": rid, "result": {"sessionId": str(uuid.uuid4()), "configOptions": options()}})
     elif method == "session/load":
         if scenario.get("fail_resume"):

@@ -1,10 +1,12 @@
-"""Host-side safety guards for conductor: trusted decision ledger, full-queue validation,
-sync provenance, and candidate-tree proof verification.
+"""Host-side safety guards for conductor: trusted decision ledger, contribution ledger, findings queue,
+full-queue validation, sync provenance, and candidate-tree proof verification.
 
 Standard library only, Python 3.9+. Stored outside the repo and .git so sandboxed workers
 cannot tamper with trusted approvals or sync provenance.
 """
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -54,6 +56,81 @@ def read_json_file(path):
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def is_code_path(path):
+    """jflow's rule: a path counts as code unless it is a .jflow/ run file; .jflow/config.json counts."""
+    return bool(path) and (not path.startswith(".jflow/") or path == ".jflow/config.json")
+
+
+@contextlib.contextmanager
+def _locked(path, mode):
+    """Hold a flock on path's sibling .lock file: a rewrite replaces path itself, so the lock cannot live on it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, mode)
+        yield
+
+
+def _now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _items(path):
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+def append_jsonl(path, record):
+    """Append one record under the lock, so a coordinator and a running conductor never interleave."""
+    with _locked(path, fcntl.LOCK_EX), path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(dict(record, at=_now()), sort_keys=True) + "\n")
+
+
+def read_jsonl(path):
+    if not path.is_file():
+        return []
+    with _locked(path, fcntl.LOCK_SH):
+        return _items(path)
+
+
+def update_finding(findings_path, fid, event, drop_text=False, **fields):
+    """Add event to finding fid, dropping its text when asked, by an atomic rewrite under the lock: a crash leaves
+    the old file or the new one, never half of either."""
+    with _locked(findings_path, fcntl.LOCK_EX):
+        items = _items(findings_path)
+        for item in items:
+            if drop_text and item.get("id") == fid:
+                item.pop("text", None)
+        items.append(dict(fields, event=event, id=fid, at=_now()))
+        tmp = findings_path.with_name(f"{findings_path.name}.{os.getpid()}.tmp")
+        tmp.write_text("".join(json.dumps(i, sort_keys=True) + "\n" for i in items), encoding="utf-8")
+        os.replace(tmp, findings_path)
+
+
+def finding_state(findings_path, fid):
+    """submitted, acknowledged, done or returned for a known finding id; None for an unknown one."""
+    state = None
+    for item in read_jsonl(findings_path):
+        if item.get("id") == fid:
+            state = item.get("event")
+    return state
+
+
+def pending_findings(findings_path):
+    """Findings not yet done or returned, oldest first, each with its text and whether the builder acknowledged it."""
+    items, state = read_jsonl(findings_path), {}
+    for item in items:
+        state[item.get("id")] = item.get("event")
+    return [dict(i, acknowledged=state[i.get("id")] == "acknowledged") for i in items
+            if i.get("event") == "submitted" and state.get(i.get("id")) in ("submitted", "acknowledged")]
 
 
 def append_decision(decisions_path, *, repo_id, nwo, target_id, spec_sha256, question_sha256,
