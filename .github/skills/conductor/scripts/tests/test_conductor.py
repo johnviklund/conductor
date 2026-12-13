@@ -1303,10 +1303,12 @@ class ConductorTests(unittest.TestCase):
         path.write_text(json.dumps({"schema_version": 1, **config}))
         self.env["CONDUCTOR_CONFIG"] = str(path)
 
-    def acp_calls(self, method=None):
+    def acp_calls(self, method=None, probes=False):
+        """What the ACP adapters received; without probes, nothing of an adapter that ran an attribution probe."""
         path = self.tmp / "acp.jsonl"
         lines = [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
-        return [l for l in lines if method is None or l.get("method") == method]
+        probed = set() if probes else {l["pid"] for l in lines if (l.get("prompt") or "").startswith(conductor.PROBE)}
+        return [l for l in lines if (method is None or l.get("method") == method) and l["pid"] not in probed]
 
     def popen(self, *args, target=SLUG):
         command = [sys.executable, str(HERE.parent / "conductor.py"), target, "--repo", str(self.repo), *args]
@@ -3688,6 +3690,182 @@ class ConductorTests(unittest.TestCase):
                               "skips claude-sonnet-5.5, which shares a vendor with a model that wrote code in this run "
                               f"({CLAUDE}). Add a check seat", result.stderr)
                 self.assertEqual([c[0] for c in self.calls()], ["claude", "codex"])
+
+    def attribution_config(self, fallback=None, other=None, clis=(("google", "antigravity"),)):
+        """Build on Claude with this fallback, check on OpenAI, Google on agy; the conductor config to pass."""
+        (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
+        self.jflow_config(seats={"build": {"model": CLAUDE, "vendor": "anthropic", "effort": "medium",
+                                           "fallback": fallback}}, **({"other_vendor": other} if other else {}))
+        config = self.tmp / "conductor.json"
+        config.write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": dict(clis)}))
+        return config
+
+    def probes(self):
+        path = self.tmp / "probe.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def test_attribution_probe_before_build(self):
+        """#44 row 2: before build, a disposable commit made through the builder's own CLI reaches the step's record,
+        then build runs on that seat, and no probe commit, worktree, file, ledger entry or GitHub write is left."""
+        for mode, transport in (("file", "headless"), ("file", "acp"), ("github", "headless")):
+            with self.subTest(mode=mode, transport=transport):
+                self.setUp()
+                if transport == "acp":
+                    self.acp_config()
+                if mode == "github":
+                    self.repo = self.tmp / "main"
+                    self.gh_fixture(checks=ALL_PROVED)
+                    self.git("worktree", "add", "-qb", "jflow/3", str(self.tmp / "linked"))
+                    self.repo, target = self.tmp / "linked", "#3"
+                else:
+                    self.fixture(checks=ALL_PROVED)
+                    target = SLUG
+                git_dir = Path(self.git("rev-parse", "--path-format=absolute", "--git-dir"))
+                log = git_dir / "jflow/3/conductor.jsonl" if mode == "github" else None
+                worktrees = lambda: [l for l in self.git("worktree", "list", "--porcelain").splitlines()
+                                     if l.startswith("worktree ")]
+                before = worktrees()
+                result = self.conduct(target=target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                order = [(l["event"], l["for"], l["model"]) for l in self.lines(path=log)
+                         if l["event"] in ("attribution", "start")]
+                self.assertEqual(order[:2], [("attribution", "build", CLAUDE), ("start", "build", CLAUDE)])
+                self.assertEqual([l["result"] for l in self.lines("attribution", path=log)], ["pass"])
+                self.assertEqual(self.lines("end", path=log)[0]["model"], CLAUDE)
+                prompts = ([l["prompt"] for l in self.acp_calls("session/prompt", probes=True)]
+                           if transport == "acp" else [c[2] for c in self.probes()] + [c[2] for c in self.calls()])
+                self.assertTrue(prompts[0].startswith(conductor.PROBE), prompts[0])
+                self.assertTrue(prompts[1].startswith("jflow build"), prompts[1])
+                self.assertEqual(sum(p.startswith(conductor.PROBE) for p in prompts), 1)
+                self.assertNotIn("probe", self.git("log", "--all", "--reflog", "--format=%s").splitlines())
+                self.assertEqual(worktrees(), before)
+                self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+                history = self.git("rev-list", "HEAD").split()
+                self.assertTrue(self.ledger())
+                self.assertEqual([c for r in self.ledger() for c in r["commits"] if c not in history], [])
+                self.assertEqual([p.name for p in (git_dir / "jflow").rglob("*") if p.name.startswith(
+                    ("probe-", "hooks-", "commits-"))], [])
+                if mode == "github":
+                    self.assertNotIn("probe", (self.tmp / "gh.json").read_text())
+
+    def test_dropped_hook_stops_before_build(self):
+        """#44 row 3: a build seat whose shell keeps only safe.directory in GIT_CONFIG_PARAMETERS, or drops
+        CONDUCTOR_STEP_COMMITS, fails the probe; with no fallback, conductor stops before build and changes nothing."""
+        for strip, words in (("hookspath", "drops core.hooksPath"), ("record", "drops CONDUCTOR_STEP_COMMITS")):
+            with self.subTest(strip):
+                self.setUp()
+                self.env["GIT_CONFIG_PARAMETERS"] = "'safe.directory'='*'"
+                self.gh_fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: strip})
+                head, gh_state = self.git("rev-parse", "HEAD"), (self.tmp / "gh.json").read_text()
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"No build seat can start, so conductor sent no build prompt: {CLAUDE} failed the "
+                              f"attribution probe: its shell {words}", result.stderr)
+                self.assertIn("To recover, give build a fallback seat", result.stderr)
+                self.assertEqual((len(self.probes()), self.calls()), (1, []))
+                self.assertEqual(self.git("rev-parse", "HEAD"), head)
+                self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), "")
+                self.assertEqual(self.ledger(), [])
+                self.assertFalse((self.repo / ".git/jflow/3/outbox.jsonl").exists())
+                self.assertEqual((self.tmp / "gh.json").read_text(), gh_state)
+                self.assertEqual(self.pushed(), "")
+
+    def test_attribution_fallback_builds_with_independent_check(self):
+        """#44 row 4: the primary build seat fails the probe, so its fallback on another vendor is probed and builds,
+        credited and recorded as a fallback, and check runs on a third vendor."""
+        gemini = {"model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}
+        config = self.attribution_config(fallback=gemini)
+        self.fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: "hookspath"})
+        result = self.conduct("--config", str(config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[0] for c in self.probes()], ["claude", "agy"])
+        self.assertEqual([c[0] for c in self.calls()], ["agy", "codex", "agy"])
+        self.assertEqual([(l["model"], l["result"]) for l in self.lines("attribution")],
+                         [(CLAUDE, "fail"), ("gemini-4-neon", "pass")])
+        (fallback,) = self.lines("fallback")
+        self.assertEqual((fallback["from"], fallback["to"]), (CLAUDE, "gemini-4-neon"))
+        ends = {l["for"]: l for l in self.lines("end")}
+        self.assertEqual((ends["build"]["model"], ends["build"]["selection_policy"]), ("gemini-4-neon", "fallback"))
+        self.assertEqual(ends["check"]["model"], "gpt-6.1-sol")
+        self.assertEqual({r["model"] for r in self.ledger() if r["step"] == "build"}, {"gemini-4-neon"})
+
+    def test_no_eligible_build_seat_stops(self):
+        """#44 row 5: when the fallback also fails the probe, or would leave only a check seat on its own vendor,
+        conductor stops before build with each seat's reason and what to change."""
+        gemini = {"model": "gemini-4-neon", "vendor": "google", "effort": "high", "fallback": None}
+        astra = {"model": "gpt-6-astra", "vendor": "openai", "effort": "high", "fallback": None}
+        cases = ((dict(fallback=gemini), {"gemini-4-neon": "record"}, ["claude", "agy"],
+                  "gemini-4-neon failed the attribution probe: its shell drops CONDUCTOR_STEP_COMMITS or cannot write "
+                  "the record it names, so conductor's commit hook ran and recorded nothing"),
+                 # Building on OpenAI leaves other_vendor's Google to check, and no CLI runs Google.
+                 (dict(fallback=astra, other=gemini, clis=()), {}, ["claude"],
+                  "gpt-6-astra would leave no check seat on another vendor with a CLI to check its code"))
+        for seats, strip, probed, words in cases:
+            with self.subTest(fallback=seats["fallback"]["model"]):
+                self.setUp()
+                config = self.attribution_config(**seats)
+                self.fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: "hookspath", **strip})
+                head = self.git("rev-parse", "HEAD")
+                result = self.conduct("--config", str(config))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"No build seat can start, so conductor sent no build prompt: {CLAUDE} failed the "
+                              f"attribution probe: its shell drops core.hooksPath", result.stderr)
+                self.assertIn(f"; {words}. To recover", result.stderr)
+                self.assertEqual(([c[0] for c in self.probes()], self.calls()), (probed, []))
+                # Only conductor's own log commit follows.
+                self.assertEqual(self.git("diff", "--name-only", head, "HEAD"), f".jflow/{SLUG}/run.jsonl")
+                self.assertEqual(self.ledger(), [])
+
+    def test_probe_measure_and_check_keep_client_output_out(self):
+        """#44 rows 6 and 1: a failing probe over ACP, conductor.py --attribution and --check, against CLIs that print
+        a hook path, an account, a token and a session id, report only pass or fail and a safe reason, and none of
+        those values reaches stdout, stderr, the log, the events or a kept file."""
+        values = ("/sentinel/hooks-5e1f", "sentinel.owner@example.com", "Zq8Lk2Vx9Pw4Rt7Ym3Nb6Hc1Jd5Fg0Ks8Lq2Wz6",
+                  "5e1f0a2b-7c3d-4e5f-8a9b-0c1d2e3f4a5b")
+        noise = (f"GIT_CONFIG_PARAMETERS='core.hookspath'='{values[0]}' account {values[1]} token ghp_{values[2]} "
+                 f"session {values[3]}")
+
+        def assert_kept_out(*texts):
+            roots = (self.tmp / "state", self.repo / ".git/jflow", self.repo / ".jflow", self.temp)
+            kept = [p for root in roots if root.exists() for p in root.rglob("*") if p.is_file()]
+            text = "".join(texts) + "".join(p.read_text(errors="replace") for p in kept)
+            for value in values:
+                self.assertNotIn(value, text)
+
+        with self.subTest("failing probe"):
+            self.acp_config()
+            self.fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: "hookspath"}, noise=noise)
+            result = self.conduct("--events", "json")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("failed the attribution probe: its shell drops core.hooksPath", result.stderr)
+            self.assertEqual([l["result"] for l in self.lines("attribution")], ["fail"])
+            assert_kept_out(result.stdout, result.stderr)
+        with self.subTest("attribution measurement"):
+            self.setUp()
+            self.fixture(checks=ALL_PROVED, strip_hooks={"gpt-6.1-sol": "hookspath"}, noise=noise)
+            head = self.git("rev-parse", "HEAD")
+            result = subprocess.run([sys.executable, str(HERE.parent / "conductor.py"), "--repo", str(self.repo),
+                                     "--attribution", f"claude:{CLAUDE}", "--attribution", "codex:gpt-6.1-sol:high"],
+                                    capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[:2], [
+                f"PASS  claude {CLAUDE} medium",
+                "FAIL  codex gpt-6.1-sol high: its shell drops core.hooksPath from GIT_CONFIG_PARAMETERS, so "
+                "conductor's commit hook never ran"])
+            self.assertIn("Attribution: 1 of 2 clients passed.", result.stdout)
+            self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain", "--untracked-files=all"),
+                              self.ledger(), self.calls()), (head, "", [], []))
+            assert_kept_out(result.stdout, result.stderr)
+        with self.subTest("--check"):
+            self.setUp()
+            self.acp_config()
+            self.fixture(checks=ALL_PROVED, new_reject=["gpt-6.1-sol"], noise=noise)
+            self.preflight_path("claude-agent-acp", "codex-acp", "codex", "gitleaks")
+            res = self.run_check("--repo", str(self.repo))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("FAIL  probe codex / gpt-6.1-sol / high [check]: Invalid model: unavailable", res.stdout)
+            self.assertEqual(self.acp_calls("session/prompt"), [])
+            assert_kept_out(res.stdout, res.stderr)
 
     def test_foreman_config_defaults_and_skill_docs(self):
         """#2 Row 6: config.json ships disabled defaults for labels and steering, and SKILL.md documents every new

@@ -167,6 +167,29 @@ FINDING_MAX = 50000  # characters
 KEY_LIKE = re.compile(SECRET.pattern.rsplit("|", 1)[0])
 ADD_SEAT = ("Add a check seat or fallback on a vendor that wrote no code in this run, in $JFLOW_CONFIG or "
             ".jflow/config.json, map that vendor to a CLI in the conductor config, and rerun conductor.")
+# Before build, a seat's CLI makes one disposable commit through its own shell and sandbox, in a throwaway repo, so
+# conductor learns whether that shell keeps the hook its commits need. Claude Code's sandbox shell kept only
+# safe.directory in GIT_CONFIG_PARAMETERS (hq#299 at a890177, j-skills#53 at 77d9f21, 2026-12), so its build commits
+# reached no record and the run stopped on unknown authorship after the work was done. The command is the last line.
+PROBE = ("Conductor attribution probe. Run the one shell command on the last line with your shell tool, exactly as "
+         "written and nothing else, then reply with the single word done.\n\n")
+PROBE_HELP = ("To recover, give build a fallback seat whose CLI keeps GIT_CONFIG_PARAMETERS and CONDUCTOR_STEP_COMMITS "
+              "in its commands' environment and leaves a check seat on another vendor, in $JFLOW_CONFIG or "
+              ".jflow/config.json, or map the vendor to another CLI in the conductor config, then rerun conductor. "
+              "conductor.py --attribution CLI:MODEL measures a CLI on its own.")
+# What a CLI prints can name its account, session, environment or keys; anything conductor shows of it goes through
+# redact() first. An email, a key, a UUID or long hex id, a quoted git config pair and a NAME=value lose their value.
+REDACT = ((re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<account>"),
+          (re.compile(f"(?:{SECRET.pattern})[\\w-]*"), "<secret>"),
+          (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<id>"),
+          (re.compile(r"\b[0-9a-f]{16,}\b", re.I), "<id>"), (re.compile(r"'[^'\s]+'='[^']*'"), "<config>"),
+          (re.compile(r"\b([A-Z][A-Z0-9_]{2,})=\S+"), r"\1=<value>"))
+
+
+def redact(text):
+    for pattern, mask in REDACT:
+        text = pattern.sub(mask, text)
+    return text
 
 
 class Stop(Exception):
@@ -747,19 +770,22 @@ class Conductor:
         guards.append_jsonl(self.findings_path, {"event": "submitted", "id": fid, "text": text})
         return f"Queued finding {fid}."
 
-    def step_hooks(self, env):
+    def step_hooks(self, env, probe=False):
         """Give one step a post-commit hook, through GIT_CONFIG_PARAMETERS, that writes each commit its own git
         creates to a record file only its environment names; wrappers keep the repo's own hooks running. Commits
         made by any other process, in this worktree or another, never reach the record. Return the hooks folder and
-        the record."""
+        the record. probe: the attribution probe's hooks, the post-commit hook alone, which also leaves a file named
+        ran in the hooks folder, so a dropped record path tells apart from a dropped hooks path."""
         tag = uuid.uuid4().hex
         hooks, record = self.state / f"hooks-{tag}", self.state / f"commits-{tag}"
         hooks.mkdir(parents=True)
         own = Path(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
-        kept = {p.name for p in own.iterdir() if p.is_file() and os.access(p, os.X_OK)} if own.is_dir() else set()
+        kept = {p.name for p in own.iterdir() if p.is_file() and os.access(p, os.X_OK)} \
+            if own.is_dir() and not probe else set()
         for name in kept | {"post-commit"}:
-            (hooks / name).write_text("#!/bin/sh\n" + ('git rev-parse HEAD >> "$CONDUCTOR_STEP_COMMITS"\n'
-                                                       if name == "post-commit" else "")
+            (hooks / name).write_text("#!/bin/sh\n" + (f": > {shlex.quote(str(hooks / 'ran'))}\n" if probe else "")
+                                      + ('git rev-parse HEAD >> "$CONDUCTOR_STEP_COMMITS"\n'
+                                         if name == "post-commit" else "")
                                       + (f'exec {shlex.quote(str(own / name))} "$@"\n' if name in kept else ""))
             (hooks / name).chmod(0o755)
         quoted = "'" + str(hooks).replace("'", "'\\''").replace("!", "'\\!'") + "'"
@@ -835,14 +861,9 @@ class Conductor:
         fallback, and what a refused last seat's stop adds. With different_vendors false, jflow's chain unchanged."""
         models, contributors = self.require_authorship(meta, "check it")
         chains, independent = self.seat_chains()
-        raw = chains["check"]
         if not independent:
-            return raw, False, ""
-        chain, seats, depth = chains["other_vendor"] if raw["vendor"] in contributors else raw, [], 0
-        while chain:
-            seats.append((chain, depth))
-            chain, depth = chain["fallback"], depth + 1
-        eligible = [(s, d) for s, d in seats if s["vendor"] not in contributors]
+            return chains["check"], False, ""
+        seats, eligible = self.check_chain(contributors)
         skipped = [s["model"] for s, _ in seats if s["vendor"] in contributors]
         self.log("independence", contributors=sorted(models), skipped=skipped, **{"for": "check"})
         wrote = f"shares a vendor with a model that wrote code in this run ({', '.join(sorted(models))})"
@@ -854,6 +875,78 @@ class Conductor:
             linked = dict(s, fallback=linked)
         return linked, eligible[0][1] > 0, (f"; conductor skips {', '.join(skipped)}, which {wrote}. {ADD_SEAT}"
                                             if skipped else "")
+
+    def check_chain(self, contributors):
+        """The check seats, each with its depth, that check_seat walks when these vendors wrote code: jflow's check
+        chain, or other_vendor's when the check seat's vendor is a contributor; and those on another vendor."""
+        chains, seats, depth = self.seat_chains()[0], [], 0
+        chain = chains["other_vendor"] if chains["check"]["vendor"] in contributors else chains["check"]
+        while chain:
+            seats.append((chain, depth))
+            chain, depth = chain["fallback"], depth + 1
+        return seats, [(s, d) for s, d in seats if s["vendor"] not in contributors]
+
+    def probe(self, n, cli, seat):
+        """Check, before any build work, that a commit made in this seat's shell reaches the step's record: the CLI
+        runs one disposable commit through the launch, sandbox and hook a step gets, in a throwaway repo in the git
+        dir, so this branch, its reflog, the checkout and the ledger never see it. Return the CLI's exit code, None
+        when it is missing, its output, and why attribution failed, None on a pass. The output stays in the step log
+        folder, which close() deletes."""
+        if cli == "codex":
+            check_codex()
+        before = self.tree()
+        self.count += 1
+        out, self.reason = self.logs / f"{self.count}-probe.out", None
+        box, env, _ = self.launch(n, cli, "")
+        hooks, record = self.step_hooks(env, probe=True)
+        repo = self.state / f"probe-{hooks.name[6:]}"
+        try:
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+            for key, value in (("user.name", "conductor probe"), ("user.email", "probe@conductor.invalid"),
+                               ("commit.gpgsign", "false")):
+                self.git(repo, "config", key, value)
+            prompt = PROBE + f"git -C {shlex.quote(str(repo))} commit --allow-empty --no-verify -q -m probe"
+            if self.acp(cli):
+                code, text, *_ = self.acp_step(n, cli, seat, prompt, None, box, env, out, quiet=True)
+            else:
+                code, text = self.headless(n, cli, seat, prompt, None if cli in ("codex", "antigravity")
+                                           else str(uuid.uuid4()), False, box, env, out, quiet=True)
+            made = subprocess.run(["git", "-C", str(repo), "rev-parse", "-q", "--verify", "HEAD"],
+                                  capture_output=True, text=True).stdout.strip()
+            recorded, ran = record.read_text().split() if record.exists() else [], (hooks / "ran").exists()
+        finally:
+            for path in (repo, hooks):
+                shutil.rmtree(path, ignore_errors=True)
+            record.unlink(missing_ok=True)
+        if self.tree() != before:
+            raise Stop(1, f"The attribution probe for {seat['model']} changed this checkout, which it must never "
+                          "touch, so conductor stops before build. Look at git status and git log, undo what the "
+                          "probe changed, and rerun conductor.")
+        if made and made in recorded:
+            return code, text, None
+        if made:
+            return code, text, ("its shell drops CONDUCTOR_STEP_COMMITS or cannot write the record it names, so "
+                                "conductor's commit hook ran and recorded nothing" if ran else
+                                "its shell drops core.hooksPath from GIT_CONFIG_PARAMETERS, so conductor's commit "
+                                "hook never ran")
+        return code, text, f"its session made no probe commit, exit {code}{self.why()}"
+
+    def build_unfit(self, n, cli, seat, meta):
+        """Why build must pass over this seat before its prompt, or None: with different_vendors true, a seat whose
+        code would leave no check seat on another vendor that maps to a CLI; then one whose commits the attribution
+        probe cannot credit to it. A missing CLI or a refused model passes here, so the build attempt meets it and
+        falls back as any step does."""
+        if self.seat_chains()[1]:
+            models = self.authorship(meta["base_sha"])[0] if meta.get("base_sha") else set()
+            vendors = {self.vendor_of(m, strict=False) for m in models} | {seat["vendor"]}
+            if not [s for s, _ in self.check_chain(vendors)[1] if self.config["clis"].get(s["vendor"])]:
+                return f"{seat['model']} would leave no check seat on another vendor with a CLI to check its code"
+        code, text, failed = self.probe(n, cli, seat)
+        if code is None or failed and REJECTED.search(text):
+            return None
+        self.log("attribution", result="fail" if failed else "pass", **({"reason": failed} if failed else {}),
+                 **{"for": n["step"], "model": seat["model"], "effort": seat["effort"]})
+        return failed and f"{seat['model']} failed the attribution probe: {failed}"
 
     def jflow_json(self, *args, builder_vendor=None):
         prev = None if builder_vendor else self.builder()
@@ -1481,25 +1574,7 @@ class Conductor:
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
         out, self.reason = self.logs / f"{self.count}-{n['step']}.out", None
-        box, env = self.box, dict(os.environ)
-        env.pop("JFLOW_TRUSTED_DECISIONS", None)
-        if self.gh:
-            env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
-        if cli == "antigravity":
-            for key in AGY_STRIP_ENV:
-                env.pop(key, None)
-        if n.get("finding"):
-            env["CONDUCTOR_FINDING_ACK"] = str(self.ack_path)
-        if box["enabled"] and cli == "claude":
-            prompt += CLAUDE_STAGE
-        if box["enabled"] and cli == "codex":
-            env["TMPDIR"] = codex_tmpdir(self.run, self.logs / f"{self.count}-tmp")
-            box = dict(box, write=box["write"] + [env["TMPDIR"]])
-        if box["enabled"] and cli == "copilot":
-            if box["hosts"] and sys.platform.startswith("linux") and not shutil.which("slirp4netns"):
-                raise Stop(1, "copilot's sandbox needs slirp4netns on Linux to reach the allowed hosts "
-                              f"{', '.join(box['hosts'])}; install slirp4netns or run this seat on another CLI")
-            env["COPILOT_HOME"] = str(copilot_home(self.run, box))
+        box, env, prompt = self.launch(n, cli, prompt)
         # Active time is the CLI's run alone: stage, sync, next, Jev and a human's wait point all fall outside it.
         hooks, record = self.step_hooks(env)
         started, load_failed = time.monotonic(), False
@@ -1566,6 +1641,29 @@ class Conductor:
             self.record_answer_effects(answer_ctx, file_effects)
         return code, text, load_failed
 
+    def launch(self, n, cli, prompt):
+        """The sandbox and environment step n's CLI starts in, and the prompt with the sandbox's note added."""
+        box, env = self.box, dict(os.environ)
+        env.pop("JFLOW_TRUSTED_DECISIONS", None)
+        if self.gh:
+            env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
+        if cli == "antigravity":
+            for key in AGY_STRIP_ENV:
+                env.pop(key, None)
+        if n.get("finding"):
+            env["CONDUCTOR_FINDING_ACK"] = str(self.ack_path)
+        if box["enabled"] and cli == "claude":
+            prompt += CLAUDE_STAGE
+        if box["enabled"] and cli == "codex":
+            env["TMPDIR"] = codex_tmpdir(self.run, self.logs / f"{self.count}-tmp")
+            box = dict(box, write=box["write"] + [env["TMPDIR"]])
+        if box["enabled"] and cli == "copilot":
+            if box["hosts"] and sys.platform.startswith("linux") and not shutil.which("slirp4netns"):
+                raise Stop(1, "copilot's sandbox needs slirp4netns on Linux to reach the allowed hosts "
+                              f"{', '.join(box['hosts'])}; install slirp4netns or run this seat on another CLI")
+            env["COPILOT_HOME"] = str(copilot_home(self.run, box))
+        return box, env, prompt
+
     def usage(self, n, seat, active, tokens, policy):
         """Record a finished step's usage with jflow.py usage: in run.jsonl, which conductor's log commit takes, or in
         GitHub mode queued on the staged snapshot, so the step's sync sends it. A failure stops the run, exit 1; in
@@ -1581,8 +1679,9 @@ class Conductor:
             raise Stop(1, f"jflow.py usage failed after {n['step']} exited 0, exit {result.returncode}: "
                           f"{result.stderr.strip() or result.stdout.strip()}")
 
-    def headless(self, n, cli, seat, prompt, session_id, resume, box, env, out):
-        """Run the CLI headless; return its exit code, None when it is missing, and its output."""
+    def headless(self, n, cli, seat, prompt, session_id, resume, box, env, out, quiet=False):
+        """Run the CLI headless; return its exit code, None when it is missing, and its output. quiet: as for
+        acp_step."""
         effort = seat["effort"]
         while True:
             try:
@@ -1600,15 +1699,17 @@ class Conductor:
             if not (cli == "copilot" and code and effort and NO_EFFORT.search(text)):
                 break
             # Copilot refuses before the session starts, so the same step runs again without the flag.
-            self.log("no-effort", model=seat["model"], **{"for": n["step"]})
-            print(f"{seat['model']} takes no reasoning effort; running {n['step']} again without it.", flush=True)
+            if not quiet:
+                self.log("no-effort", model=seat["model"], **{"for": n["step"]})
+                print(f"{seat['model']} takes no reasoning effort; running {n['step']} again without it.", flush=True)
             effort = None
         return code, text
 
-    def acp_step(self, n, cli, seat, prompt, session_id, box, env, out):
+    def acp_step(self, n, cli, seat, prompt, session_id, box, env, out, quiet=False):
         """Run one ACP session turn: load session_id or start one, set model and effort, prompt, and stream its tool
         calls. Return the code (0 for end_turn, None when the server is missing), the output, the session id and the
-        token counts in the prompt's result.usage."""
+        token counts in the prompt's result.usage. quiet: the attribution probe's turn, which streams nothing and
+        logs nothing, so no title the agent chose reaches the log, the events or the terminal."""
         args, meta, extra = acp_launch(cli, seat, box)
         env = dict(env, **extra)
         if cli == "codex":
@@ -1626,7 +1727,7 @@ class Conductor:
                 if kind == "agent_message_chunk":
                     f.write(((update.get("content") or {}).get("text") or ""))
                     return None
-                if kind not in ("tool_call", "tool_call_update"):
+                if kind not in ("tool_call", "tool_call_update") or quiet:
                     return None
                 title = titles[tid] = update.get("title") or titles.get(tid) or f"call {number(tid)}"
                 status = update.get("status")
@@ -1647,6 +1748,8 @@ class Conductor:
                 if pick is None:
                     return {"outcome": {"outcome": "cancelled"}}
                 decision = "allow" if str(pick.get("kind")).startswith("allow") else "reject"
+                if quiet:
+                    return {"outcome": {"outcome": "selected", "optionId": pick.get("optionId")}}
                 tid = call.get("toolCallId")
                 title = call.get("title") or titles.get(tid) or f"call {number(tid)}"
                 self.log("permission", call=number(tid), title=title, option_id=pick.get("optionId"), decision=decision,
@@ -1687,7 +1790,7 @@ class Conductor:
                     self.reason = "its session would run outside conductor's sandbox profile, so no prompt was sent"
                     raise AcpError(f"codex-acp runs in mode {mode}, not {CODEX_MODE}, so the step would run outside "
                                    "conductor's sandbox")
-                self.acp_choose(client, n, cli, seat, session_id, result, f)
+                self.acp_choose(client, n, cli, seat, session_id, result, f, quiet)
                 live[0] = True
                 prompt_id = client.start("session/prompt", {"sessionId": session_id,
                                                             "prompt": [{"type": "text", "text": prompt}]})
@@ -1717,7 +1820,7 @@ class Conductor:
             text += "\n" + errors.read_text(encoding="utf-8", errors="replace")
         return code, text, session_id, tokens, False
 
-    def acp_choose(self, client, n, cli, seat, session_id, result, f):
+    def acp_choose(self, client, n, cli, seat, session_id, result, f, quiet=False):
         """Set the seat's model and effort through the session's config options, or the older session/set_model.
         A refusal reads as a rejected model, so the seat falls back; agy offering no model choice is one too."""
         try:
@@ -1725,7 +1828,7 @@ class Conductor:
         except AcpError as e:
             f.write(f"invalid model selection over ACP: {seat['model']} at {seat['effort']}: {e}\n")
             raise
-        if cli in ("antigravity", "copilot") and not has_effort:
+        if cli in ("antigravity", "copilot") and not has_effort and not quiet:
             self.log("no-effort", model=seat["model"], **{"for": n["step"]})
             print(f"{seat['model']} offers no reasoning effort; {n['step']} runs at its default.", flush=True)
 
@@ -1774,17 +1877,26 @@ class Conductor:
             self.log("resume-failed", reason=reason, **{"for": n["step"]})
             print(f"Resume failed: {reason}. Starting a fresh session on the builder's model.", flush=True)
             prompt += TAKEOVER_GH if self.gh else TAKEOVER
+        unfit = []  # why each build seat was passed over before its prompt
         while True:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
                 raise Stop(1, f"conductor config maps no CLI to vendor {seat['vendor']}")
-            code, text, _ = self.attempt(n, cli, seat, prompt, fallback=fallback,
-                                         answer_ctx=answer_ctx, step_meta=step_meta)
-            if code == 0:
-                return
-            if code is not None and not REJECTED.search(text):
-                raise Stop(1, f"{n['step']} failed on {seat['model']}, exit {code}{self.why()}")
-            why = f"the CLI for {seat['model']} is not installed" if code is None else f"{seat['model']} was refused"
+            why = self.build_unfit(n, cli, seat, step_meta or {}) if n["step"] == "build" else None
+            if why:
+                unfit.append(why)
+            else:
+                code, text, _ = self.attempt(n, cli, seat, prompt, fallback=fallback,
+                                             answer_ctx=answer_ctx, step_meta=step_meta)
+                if code == 0:
+                    return
+                if code is not None and not REJECTED.search(text):
+                    raise Stop(1, f"{n['step']} failed on {seat['model']}, exit {code}{self.why()}")
+                why = (f"the CLI for {seat['model']} is not installed" if code is None else
+                       f"{seat['model']} was refused")
+            if seat["fallback"] is None and unfit:
+                raise Stop(1, f"No build seat can start, so conductor sent no build prompt: {'; '.join(unfit)}"
+                              f"{'' if why in unfit else '; ' + why}. {PROBE_HELP}")
             if seat["fallback"] is None:
                 raise Stop(1, f"the {n['step']} seat will not start, {why}, and its fallback is null{skipped}")
             nxt = seat["fallback"]
@@ -2082,11 +2194,7 @@ class Conductor:
 
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
-        # First, on every exit, before anything below can fail: a step's raw output can name its CLI, session and
-        # account, so none of it is kept. mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s
-        # folders alone; SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's prefix.
-        prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
-        prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
+        self.prune_own_logs()  # first, on every exit, before anything below can fail
         if self.gh and getattr(self, "gate_label", None) and stop.code in (0, 2):
             try:
                 self.sync_gate_label(add=stop.code == 2)
@@ -2104,6 +2212,13 @@ class Conductor:
             except Stop as failed:
                 return failed
         return stop
+
+    def prune_own_logs(self):
+        """Delete this run's step log folders and Codex TMPDIRs: a step's raw output can name its CLI, session and
+        account, so none of it is kept. mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s
+        folders alone; SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's prefix."""
+        prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
+        prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
 
     def push(self):
         """Push the branch from here, outside every sandbox, once done and the log commit are in; done itself has
@@ -2450,6 +2565,7 @@ def preflight(a):
     warnings, blockers = [], []
 
     def record(level, text):
+        text = redact(text)  # a line can quote a CLI's or gh's own words
         print(f"  {level:<4}  {text}")
         if level == "WARN":
             warnings.append(text)
@@ -2590,7 +2706,13 @@ def main(argv_=None):
                         "cleared --answer resumes and exit 0")
     parser.add_argument("--finding", metavar="FILE", help="a coordinator's finding and its reproduction, a UTF-8 text "
                         "file; conductor delivers it to the builder session once")
+    parser.add_argument("--attribution", metavar="CLI:MODEL[:EFFORT]", action="append",
+                        help="measure whether each named client's commits reach conductor's record, with one "
+                        "disposable commit through its own shell and sandbox; run it in a disposable repo; repeat for "
+                        "each client")
     a = parser.parse_args(argv_)
+    if a.attribution:
+        return measure(a)
     if a.check:
         disallowed = [flag for flag, val in (("--answer", a.answer), ("--lane", a.lane),
                                              ("--selection-policy", a.selection_policy), ("--events", a.events),
@@ -2660,6 +2782,54 @@ def main(argv_=None):
         sys.stdout = stdout
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
+
+
+def measure(a):
+    """--attribution: run the build's attribution probe on each named client in --repo, which should be a disposable
+    repo, and print PASS or FAIL with a safe reason for each. Exit 0 when every client passes. Nothing the clients
+    print is shown, logged or kept: the step log folder goes before exit, and the log stays in the git dir."""
+    others = [f for f, v in (("--check", a.check), ("--answer", a.answer), ("--lane", a.lane), ("--events", a.events),
+                             ("--selection-policy", a.selection_policy), ("--actor", a.actor),
+                             ("--gate-label", a.gate_label), ("--finding", a.finding)) if v]
+    if others:
+        print(f"--attribution cannot be used with {', '.join(others)}", file=sys.stderr)
+        return 1
+    seats = []
+    for spec in a.attribution:
+        cli, model, effort = (spec.split(":") + [""])[:3] if spec.count(":") in (1, 2) else ("", "", "")
+        if cli not in CLIS or not model.strip():
+            print(f"--attribution takes CLI:MODEL[:EFFORT] with CLI one of {', '.join(CLIS)}", file=sys.stderr)
+            return 1
+        seats.append((cli, {"model": model, "vendor": cli, "effort": effort or "medium", "fallback": None}))
+    a.slug, a.events = a.slug or "attribution", "plain"
+    try:
+        c = Conductor(a)
+    except Stop as stop:
+        print(stop.reason, file=sys.stderr)
+        return stop.code
+    c.run, c.log_path = c.state, c.state / "conductor.jsonl"  # never a run.jsonl in the checkout
+    failures = 0
+    try:
+        for cli, seat in seats:
+            n = {"step": "build", "n": None, "role": "builder"}
+            code, text, why = c.probe(n, cli, seat)
+            why = ("its CLI is not installed" if code is None else "the model was refused"
+                   if why and REJECTED.search(text) else why)
+            c.log("attribution", result="fail" if why else "pass", **({"reason": why} if why else {}),
+                  **{"for": "measure", "model": seat["model"], "effort": seat["effort"]})
+            print(f"{'FAIL' if why else 'PASS'}  {cli} {seat['model']} {seat['effort']}" + (f": {why}" if why else ""),
+                  flush=True)
+            failures += bool(why)
+    except Stop as stop:
+        print(stop.reason, file=sys.stderr)
+        return stop.code
+    finally:
+        shutil.rmtree(c.logs, ignore_errors=True)
+        c.prune_own_logs()
+        for fd in reversed(c.lock):
+            os.close(fd)
+    print(f"\nAttribution: {len(seats) - failures} of {len(seats)} client{'s' * (len(seats) != 1)} passed.")
+    return 1 if failures else 0
 
 
 def finding_error(a):

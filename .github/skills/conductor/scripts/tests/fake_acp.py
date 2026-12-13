@@ -11,7 +11,8 @@ permission request comes before
 any tool notification and has no title), acp_hold (steps that wait for a file named release beside FAKE_LOG
 after the tool call starts), no_options (session/new offers no config options), new_reject (models session/new
 refuses when given at launch), effort_start and effort_reset (the effort a new session reports, and the one a model
-change resets it to), acp_usage (step -> the result.usage its session/prompt reply carries). codex-acp reports mode INITIAL_AGENT_MODE only when its CODEX_PATH script passes the conductor
+change resets it to), acp_usage (step -> the result.usage its session/prompt reply carries), noise (text the adapter
+writes to stderr at start and adds to each error it sends). codex-acp reports mode INITIAL_AGENT_MODE only when its CODEX_PATH script passes the conductor
 profile to codex, as the real one does, and agent otherwise or under ignore_profile.
 """
 import json
@@ -36,6 +37,8 @@ def record(**fields):
 
 
 def send(message):
+    if "error" in message:
+        message = dict(message, error=dict(message["error"], message=message["error"]["message"] + noise))
     with lock:
         sys.stdout.write(json.dumps(dict(message, jsonrpc="2.0")) + "\n")
         sys.stdout.flush()
@@ -53,6 +56,9 @@ if scenario.get("record_env"):
     with lock, open(logs / "recorded_env.jsonl", "a") as f:
         f.write(json.dumps({"bin": name, "argv": args,
                             "env": {k: os.environ[k] for k in scenario["record_env"] if k in os.environ}}) + "\n")
+noise = f" {scenario['noise']}" if scenario.get("noise") else ""
+if noise:
+    print(noise.strip(), file=sys.stderr, flush=True)
 config = json.loads(os.environ.get("CODEX_CONFIG") or "{}") if cli == "codex" else {}
 session = {"model": config.get("model"), "effort": config.get("model_reasoning_effort") or scenario.get("effort_start")}
 
@@ -70,7 +76,8 @@ def options():
 
 
 def step_name(prompt):
-    return next((s for p, s in (("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"), ("Finish finding", "fix"),
+    return next((s for p, s in (("Conductor attribution probe", "probe"),
+                                ("jflow build", "build"), ("jflow check", "check"), ("Fix ", "fix"), ("Finish finding", "fix"),
                                 ("jflow done", "done")) if prompt.startswith(p)), "answer")
 
 
