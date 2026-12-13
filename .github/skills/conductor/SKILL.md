@@ -300,12 +300,20 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
 - **Delivery.** When a conductor already runs on the run, the submission exits 0 and that conductor
   sends the finding after its current step. Otherwise this invocation takes the run and sends it.
   Once a build has run, conductor sends each queued finding, oldest first, to the builder session as
-  a `fix` step before it acts on `jflow.py next`. A finding counts as delivered once a session has its
-  prompt, whatever that session's exit or the stop that follows, so a restart never sends it again:
-  over ACP once conductor sends `session/prompt`, headless once the CLI starts with it. A delivery no
-  session took stays queued for the next run: an interruption before the prompt, a missing CLI, a
-  refused model or a builder session that could not be resumed, on every seat. Once a finding is delivered or returned,
-  its record keeps the id and drops the text, which may quote errors or file names.
+  a `fix` step before it acts on `jflow.py next`.
+- **Acknowledgement.** The prompt asks the builder, before any work, to write the finding's id to
+  the file `$CONDUCTOR_FINDING_ACK` names, `<git-dir>/jflow/<id>/finding-ack`, and to name the id in
+  each commit that fixes it. Conductor counts a finding received only from its matching id in that
+  file, never from a prompt it wrote to a pipe. It reads the file after the step, whatever its exit,
+  and again at the start of the next run, so an acknowledgement a crash left there still counts.
+- **Retry and resume.** A finding the builder never acknowledged stays queued, and the next run sends
+  it again with the same id; a step that ends without the acknowledgement stops with exit 1. A
+  finding acknowledged in a step that failed or was interrupted gets a resume prompt with the same
+  id, which tells the builder to look for work already done with `git log --grep=<id>` and do only
+  what is left. A finding is done once the step that has its acknowledgement ends cleanly.
+- **Records.** `findings.jsonl` holds `submitted`, `acknowledged`, `done` and `returned` events, each
+  update an atomic rewrite under a lock file beside it. Once a finding is done or returned, its record
+  keeps the id and drops the text, which may quote errors or file names.
 - **No authority.** A finding approves no wait point, raises no check limit, accepts nothing and
   changes no spec, and its prompt tells the builder so. When the builder still writes a `Yes:`,
   `Checks allowed:` or `Live done:` line or changes `spec.md` after a finding, conductor stops with

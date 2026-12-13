@@ -3240,12 +3240,12 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(calls[2][calls[2].index("--resume") + 1], calls[0][calls[0].index("--session-id") + 1])
         self.assertEqual((self.repo / ".jflow" / SLUG / "spec.md").read_text(), spec.replace("Status: ready", "Status: done"))
         self.assertEqual(self.approvals(), [])
-        self.assertEqual([l["delivered"] for l in self.lines("finding")], [True])
+        self.assertEqual([l["state"] for l in self.lines("finding")], ["acknowledged", "done"])
         for args in ((), ("--finding", finding)):
             result = self.conduct(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(self.calls()), 5)
-        self.assertIn("was already delivered, so it is not queued again", result.stdout)
+        self.assertIn("was already done, so it is not queued again", result.stdout)
 
     def test_github_finding_after_handoff(self):
         """#40 row 1: after done readies the pull request, a finding reaches the builder once, and the changed code
@@ -3331,9 +3331,16 @@ class ConductorTests(unittest.TestCase):
                 result = self.conduct(target=target)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def resumed(self):
+        """The prompts that resumed an acknowledged finding, in order."""
+        return [p for p in (c[-1] if c[0] == "codex" else c[2] for c in self.calls()) if p.startswith("Finish finding")]
+
+    def fix_commits(self, fid):
+        return [l for l in self.git("log", "--format=%H", f"--grep={fid}", "--", "app.py").splitlines() if l]
+
     def test_failed_finding_step_not_resent(self):
-        """#40 check-1 defect 1: a finding's builder commits its fix, then exits 3; the restart does not send the
-        finding again."""
+        """#40 check-1 defect 1 and check-9: a finding's builder acknowledges it, commits its fix, then exits 3; the
+        restart resumes it by the same id, and the builder, finding the fix in, makes no second one."""
         checks = [["PROVED", "WAITING"]] * 4
         self.fixture(constraints="- Gate: deploy to staging", checks=checks)
         self.assertEqual(self.conduct().returncode, 2)
@@ -3342,8 +3349,12 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(self.conduct("--finding", self.finding("Fix the date parser.\n")).returncode, 1)
         (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks}))
         self.assertEqual(self.conduct().returncode, 2)
-        self.assertEqual(len(self.delivered()), 1)
-        self.assertEqual(self.git("log", "--format=%s").splitlines().count("fake fix"), 1)
+        (prompt,) = self.delivered()
+        fid = re.search(r"F-[0-9a-f]{12}", prompt)[0]
+        (resume,) = self.resumed()
+        self.assertIn(f"git log --grep={fid}", resume)
+        self.assertEqual(len(self.fix_commits(fid)), 1)
+        self.assertEqual([l["state"] for l in self.lines("finding")], ["acknowledged", "done"])
 
     def test_outside_commit_during_step_stops(self):
         """#40 check-1 defect 2, check-2 defect 2 and check-3 defect 1: a commit made while the build runs, in the
@@ -3389,7 +3400,42 @@ class ConductorTests(unittest.TestCase):
         (self.tmp / "scenario.json").write_text(json.dumps(scenario))
         result = self.conduct(target="#3")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.delivered()), 1)
+        (prompt,) = self.delivered()
+        fid = re.search(r"F-[0-9a-f]{12}", prompt)[0]
+        self.assertEqual(len(self.resumed()), 1)
+        self.assertEqual(len(self.fix_commits(fid)), 1)
+
+    def test_finding_needs_the_builders_acknowledgement(self):
+        """#40 check-9: a prompt lost in a pipe the adapter never read, or a builder that never acknowledges the id,
+        leaves the finding queued; the next run sends it again with the same id, and it is fixed once."""
+        for case in ("prompt lost in the pipe", "no acknowledgement"):
+            with self.subTest(case):
+                self.setUp()
+                self.gh_fixture(checks=ALL_PROVED * 3)
+                self.assertEqual(self.conduct(target="#3").returncode, 0)
+                scenario = json.loads((self.tmp / "scenario.json").read_text())
+                if case == "prompt lost in the pipe":
+                    self.acp_config()
+                broken = dict(scenario, **({"drop_prompt": True} if case.startswith("prompt") else {"no_ack": True}))
+                (self.tmp / "scenario.json").write_text(json.dumps(broken))
+                first = self.conduct("--finding", self.finding("Fix the date parser.\n"), target="#3")
+                self.assertEqual(first.returncode, 1, first.stderr)
+                state = [json.loads(l)["event"] for p in (self.tmp / "state").rglob("findings.jsonl")
+                         for l in p.read_text().splitlines()]
+                self.assertEqual(state, ["submitted"])
+                if case == "no acknowledgement":
+                    self.assertIn("did not acknowledge finding F-", first.stderr)
+                (self.tmp / "scenario.json").write_text(json.dumps(scenario))
+                (self.repo / ".git/jflow/3/outbox.jsonl").write_text("")
+                result = self.conduct(target="#3")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                prompts = ([l["prompt"] for l in self.acp_calls("session/prompt") if "coordinator finding" in l["prompt"]]
+                           if case.startswith("prompt") else self.delivered())
+                ids = {re.search(r"F-[0-9a-f]{12}", p)[0] for p in prompts}
+                self.assertEqual((len(ids), len(prompts)), (1, 1 if case.startswith("prompt") else 2))
+                self.assertEqual(len(self.fix_commits(ids.pop())), 1)
+                self.assertEqual([l["state"] for l in self.lines(path=self.repo / ".git/jflow/3/conductor.jsonl")
+                                  if l["event"] == "finding"], ["acknowledged", "done"])
 
     def ledger(self):
         return [json.loads(l) for p in (self.tmp / "state").rglob("contributions.jsonl") for l in p.read_text().splitlines()]
