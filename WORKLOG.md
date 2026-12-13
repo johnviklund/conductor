@@ -1,9 +1,9 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
-## 2026-12-12 · #40 · conductor takes coordinator findings and keeps every contributing vendor from checking · claude-opus-5-5
-- Each step's git runs a `post-commit` hook that records only the commits it creates, in a trusted ledger outside the repo. A code commit with no record stops the run before any check or completion, and the checker skips every vendor that wrote code, fallbacks and `other_vendor` included. `conductor.py SLUG --finding FILE` queues a coordinator's finding and hands it to the builder session exactly once, with no power to approve, raise the check limit or change the spec.
-- Commits: 2840c87, 20af58b, a9db7b7, 87f48e1, 80d33d0
-- jflow: 6 sessions · 3 fix rounds · 9 rows · 0 accepted · check 5 defects · net code +261 · tests +265 · docs +69
+## 2026-12-13 · #40 · conductor takes acknowledged coordinator findings, attributes commits and keeps execution details out · claude-opus-5-5
+- A per-step `post-commit` hook records only the commits each step creates, as step, model, effort, commit IDs and time, in a ledger outside the repo; vendors resolve from jflow's seats at runtime, unknown or unmapped authorship stops the run, and the checker and Jev skip every contributing vendor. `conductor.py SLUG --finding FILE` hands a finding to the builder, which must acknowledge its ID; unacknowledged findings retry with the same ID and acknowledged unfinished ones resume without duplicate fixes. Logs, events, messages and kept files no longer carry CLI, transport, vendor, session IDs or raw CLI output, and builder sessions live only in memory. Row 11 accepted with one open defect: an acknowledged finding whose fix fails keeps its text until done.
+- Commits: 2840c87, 20af58b, a9db7b7, 87f48e1, 80d33d0, c1ace92, f6b1cd0, f43aa10, a9e7cfd, 0e9ca00, 493f90a
+- jflow: 13 sessions · 9 fix rounds · 12 rows · 2 accepted · check 16 defects · net code +378 · tests +537 · docs +105
 
 ## 2026-12-12 · #37 · conductor passes HQ steering doc paths into build, check and fix prompts · claude-opus-5-5
 - Conductor reads the `docs` map from the checkout's own `<git-dir>/jflow/<id>/hq-context.json` and lists each path as a JSON string in the build, check and fix prompts, so unattended builders and checkers read the HQ's steering documents. No other HQ field reaches a prompt, a missing or empty context changes nothing, and a malformed file, including a `docs` value that is not a map, stops before any step. Documented in `SKILL.md`, with two regression tests.
