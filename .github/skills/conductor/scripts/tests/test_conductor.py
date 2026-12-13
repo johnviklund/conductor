@@ -471,7 +471,8 @@ class ConductorTests(unittest.TestCase):
         self.setUp()
         self.edits_fixture()
         got = self.jev_stub((("approve", 0.9), ("approve", 0.9)), vendor="typesafe")
-        self.assertEqual(self.conduct("--answer", "yes").returncode, 0)
+        result = self.conduct("--answer", "yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(self.notes(), r'Yes: edits · "yes" · ')
         self.assertEqual((got, self.lines("jev")), ([], []))
 
