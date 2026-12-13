@@ -3525,23 +3525,38 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual(self.lines("jev")[-1]["error"], error)
 
     def test_finding_interrupted_before_prompt_stays_queued(self):
-        """#40 check-7 defect 1: SIGTERM while the builder's ACP session/new is pending sends no prompt, so the finding
-        stays queued, and the next run delivers it once."""
+        """#40 check-7 defect 1 and check-8 defect 1: SIGTERM while the builder's ACP session/new is pending, or an
+        adapter gone before session/prompt, sends no prompt, so the finding stays queued, and the next run delivers it
+        once."""
+        for stop in ("sigterm", "closed adapter"):
+            with self.subTest(stop):
+                self.setUp()
+                self.finding_stopped_before_prompt(stop)
+
+    def finding_stopped_before_prompt(self, stop):
         self.gh_fixture(checks=ALL_PROVED * 2)
         self.assertEqual(self.conduct(target="#3").returncode, 0)
         self.acp_config()
         scenario = json.loads((self.tmp / "scenario.json").read_text())
-        (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, hold_new=True)))
-        proc = self.popen("--finding", self.finding("Fix the date parser.\n"), target="#3")
-        for _ in range(600):
-            if any(l.get("waiting_new") for l in self.acp_calls()):
-                break
-            time.sleep(0.05)
-        os.kill(proc.pid, signal.SIGTERM)
-        out, err = proc.communicate(timeout=60)
-        self.assertEqual(proc.returncode, 143, err)
-        self.assertEqual(self.acp_calls("session/prompt"), [])
-        (self.tmp / "release-new").write_text("")
+        if stop == "closed adapter":
+            (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, close_before_prompt=True)))
+            first = self.conduct("--finding", self.finding("Fix the date parser.\n"), target="#3")
+            self.assertEqual(first.returncode, 1, first.stderr)
+            self.assertTrue([l for l in self.acp_calls() if l.get("closed_before_prompt")])
+            self.assertEqual(self.acp_calls("session/prompt"), [])
+            (self.tmp / "scenario.json").write_text(json.dumps(scenario))
+        else:
+            (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, hold_new=True)))
+            proc = self.popen("--finding", self.finding("Fix the date parser.\n"), target="#3")
+            for _ in range(600):
+                if any(l.get("waiting_new") for l in self.acp_calls()):
+                    break
+                time.sleep(0.05)
+            os.kill(proc.pid, signal.SIGTERM)
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 143, err)
+            self.assertEqual(self.acp_calls("session/prompt"), [])
+            (self.tmp / "release-new").write_text("")
         result = self.conduct(target="#3")
         self.assertEqual(result.returncode, 0, result.stderr)
         delivered = [l for l in self.acp_calls("session/prompt") if "coordinator finding" in l["prompt"]]

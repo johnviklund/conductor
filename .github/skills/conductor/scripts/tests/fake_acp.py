@@ -5,7 +5,7 @@ for each session/prompt, with a tool call around it.
 fake_cli.py execs it as fake_acp.py NAME ARGS. Every message it receives, its argv and env, its pid and the step's pid
 go to acp.jsonl beside FAKE_LOG. Scenario keys, beside fake_cli.py's: fail_resume (session/load fails), reject (models
 session/set_config_option refuses; a model given at launch reaches fake_cli.py, which refuses it), permission (steps
-whose turn asks session/request_permission first), hold_new (session/new waits for a file named release-new beside FAKE_LOG), untitled_permission (steps whose
+whose turn asks session/request_permission first), close_before_prompt (session/new closes the adapter's stdin, replies and exits), hold_new (session/new waits for a file named release-new beside FAKE_LOG), untitled_permission (steps whose
 permission request comes before
 any tool notification and has no title), acp_hold (steps that wait for a file named release beside FAKE_LOG
 after the tool call starts), no_options (session/new offers no config options), new_reject (models session/new
@@ -136,6 +136,12 @@ for raw in sys.stdin:
         if session["model"] in scenario.get("new_reject", []):
             send({"id": rid, "error": {"code": -32602, "message": "Invalid model: unavailable"}})
             continue
+        if scenario.get("close_before_prompt"):  # the adapter loses its input before any prompt can reach it
+            os.close(0)
+            record(closed_before_prompt=True)
+            send({"id": rid, "result": {"sessionId": str(uuid.uuid4()), "configOptions": []}})
+            threading.Event().wait(1)
+            sys.exit(3)
         send({"id": rid, "result": {"sessionId": str(uuid.uuid4()), "configOptions": options()}})
     elif method == "session/load":
         if scenario.get("fail_resume"):

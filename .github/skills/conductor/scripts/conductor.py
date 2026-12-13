@@ -1689,9 +1689,10 @@ class Conductor:
                     raise AcpError(f"codex-acp runs in mode {mode}, not {CODEX_MODE}, so the step would run outside "
                                    "conductor's sandbox")
                 self.acp_choose(client, n, cli, seat, session_id, result, f)
-                live[0] = self.prompted = True
+                live[0] = True
                 prompt_id = client.start("session/prompt", {"sessionId": session_id,
                                                             "prompt": [{"type": "text", "text": prompt}]})
+                self.prompted = True  # only once the send went through: a server gone before it never had it
                 reply = client.wait(prompt_id)
                 stop, tokens = reply.get("stopReason"), token_counts(reply.get("usage"))
                 code = 0 if stop == "end_turn" else 1
