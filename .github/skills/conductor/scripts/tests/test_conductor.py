@@ -3517,6 +3517,30 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual((got, self.approvals()), ([], []))
         self.assertEqual(self.lines("jev")[-1]["error"], "contributor")
 
+    def test_output_deleted_and_ids_unlogged_on_edges(self):
+        """#40 check-6: a failed gate-label update still deletes the step output, and an untitled permission request
+        that comes before any tool notification is logged and shown by its call number, never the CLI's tool id."""
+        with self.subTest("label failure"):
+            self.gh_fixture(constraints="- Gate: deploy", checks=[["PROVED", "WAITING"]])
+            state = json.loads((self.tmp / "gh.json").read_text())
+            (self.tmp / "gh.json").write_text(json.dumps(dict(state, labels_down=True)))
+            result = self.conduct("--gate-label", "needs-human", target="#3")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("HTTP 503", result.stderr)
+            self.assertEqual([p for p in self.temp.rglob("*") if p.is_file()], [])
+        with self.subTest("untitled permission"):
+            self.setUp()
+            self.acp_config()
+            self.fixture(checks=ALL_PROVED, untitled_permission=["build"])
+            result = self.conduct("--events", "json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            tools = {l["tool"] for l in self.acp_calls() if "tool" in l}
+            text = (self.repo / ".jflow" / SLUG / "run.jsonl").read_text() + result.stdout + result.stderr
+            (logged,) = self.lines("permission")
+            self.assertEqual((logged["title"], logged["call"]), ("call 1", 1))
+            self.assertTrue(tools)
+            self.assertFalse([t for t in tools if t in text])
+
     def jflow_config(self, **config):
         (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, **config}))
         self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")

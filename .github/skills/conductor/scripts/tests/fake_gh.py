@@ -3,7 +3,7 @@
 GH_STATE. Each call appends [argv, JFLOW_GH_LOCAL] to GH_LOG when that is set, so a test sees who called gh.
 
 GH_STATE is a JSON file: nwo, private, issues ({number: {title}}; GET issues/N returns one), pulls ([{number, head, draft, body}]),
-comments ({number: [comment]}). Every comment is by the gh user, "me".
+comments ({number: [comment]}). Every comment is by the gh user, "me". labels_down makes every labels call fail with HTTP 503.
 """
 import json
 import os
@@ -112,6 +112,8 @@ elif m[2] == "pulls":
             out.append(view)
 elif m[4] == "/timeline":
     out = s.get("timeline", {}).get(m[3], [])
+elif m[4] and m[4].startswith("/labels") and s.get("labels_down"):
+    sys.exit(print("HTTP 503: label service unavailable", file=sys.stderr) or 1)
 elif m[4] and m[4].startswith("/labels"):
     issue = s["issues"][m[3]]
     labels = issue.setdefault("labels", [])

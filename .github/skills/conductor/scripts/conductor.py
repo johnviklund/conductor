@@ -1623,7 +1623,7 @@ class Conductor:
                     return None
                 if kind not in ("tool_call", "tool_call_update"):
                     return None
-                title = titles[tid] = update.get("title") or titles.get(tid) or tid
+                title = titles[tid] = update.get("title") or titles.get(tid) or f"call {number(tid)}"
                 status = update.get("status")
                 if kind == "tool_call":
                     self.emit("tool_start", n, call=number(tid), title=title, kind=update.get("kind"))
@@ -1643,7 +1643,7 @@ class Conductor:
                     return {"outcome": {"outcome": "cancelled"}}
                 decision = "allow" if str(pick.get("kind")).startswith("allow") else "reject"
                 tid = call.get("toolCallId")
-                title = call.get("title") or titles.get(tid) or tid
+                title = call.get("title") or titles.get(tid) or f"call {number(tid)}"
                 self.log("permission", call=number(tid), title=title, option_id=pick.get("optionId"), decision=decision,
                          **{"for": n["step"]})
                 self.emit("permission", n, call=number(tid), option_id=pick.get("optionId"), decision=decision)
@@ -2048,16 +2048,16 @@ class Conductor:
 
     def close(self, stop):
         self.log("stop", exit=stop.code, reason=stop.reason)
+        # First, on every exit, before anything below can fail: a step's raw output can name its CLI, session and
+        # account, so none of it is kept. mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s
+        # folders alone; SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's prefix.
+        prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
+        prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
         if self.gh and getattr(self, "gate_label", None) and stop.code in (0, 2):
             try:
                 self.sync_gate_label(add=stop.code == 2)
             except Stop as failed:
                 return failed
-        # On every exit: a step's raw output can name its CLI, session and account, so none of it is kept.
-        # mkdtemp's random part holds no "-", so run "demo" leaves run "demo-x"'s folders alone;
-        # SLUG starts with [A-Za-z0-9], so conductor-_<tag>- can never collide with any run's log prefix.
-        prefixes = (f"conductor-{self.run.name}-", f"conductor-_{tmp_tag(self.run)}-")
-        prune_logs(lambda d: any(d.name.startswith(p) and "-" not in d.name[len(p):] for p in prefixes))
         path = str(self.log_path)
         if not self.gh and self.git(self.repo, "status", "--porcelain", "--", path):
             self.git(self.repo, "add", "--", path)
