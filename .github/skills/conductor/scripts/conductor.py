@@ -191,12 +191,16 @@ REDACT = ((re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<account>"),
           (re.compile(f"(?:{SECRET.pattern})[\\w-]*"), "<secret>"),
           (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<id>"),
           (re.compile(r"\b[0-9a-f]{16,}\b", re.I), "<id>"), (re.compile(r"'[^'\s]+'='[^']*'"), "<config>"))
-SESSION_KEY = r"(?i:\bsession(?:[ _-]?id)?\b)"
+# Whitespace that stays on its line: \s less every character str.splitlines() breaks a line at.
+HSPACE = r"[^\S\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]"
+# session, session_id, session-id, sessionId, and "session id" with any run of spaces, tabs or both between the words.
+SESSION_KEY = rf"(?i:\bsession(?:[_-]|{HSPACE}*)(?:id)?\b)"
 # NAME=v, NAME: v, "name": "v", name='v': a quoted value whose closing quote ends it, else the rest of the line.
 KEY_VALUE = r"""(["']?\s*[:=]\s*)((?:"(?:[^"\\]|\\.)*"|'[^']*')(?=[\s,;)\]}]|$)|[^\n]+)"""
 # "session sess_1a2b", "session ID abc": the next word after a session key with no separator, whatever its characters.
 # Not the "ID" of "session ID: v", whose value the key rule already took.
-SESSION_WORD = re.compile(r"(?i)\b(session(?:[ _-]?id)?)(\s+)(?!<value>)(?!id\b)\S+")
+# The gap is horizontal whitespace only, so a key at the end of a line never takes the next line's first word.
+SESSION_WORD = re.compile(rf"(?i)\b(session(?:(?:[_-]|{HSPACE}*)id)?)({HSPACE}+)(?!<value>)(?!id\b)\S+")
 
 
 def redact(text):

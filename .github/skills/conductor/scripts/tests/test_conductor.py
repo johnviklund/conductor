@@ -3827,12 +3827,18 @@ class ConductorTests(unittest.TestCase):
         those values reaches stdout, stderr, the log, the events or a kept file."""
         values = ("/sentinel/hooks-5e1f", "sentinel.owner@example.com", "Zq8Lk2Vx9Pw4Rt7Ym3Nb6Hc1Jd5Fg0Ks8Lq2Wz6",
                   "5e1f0a2b-7c3d-4e5f-8a9b-0c1d2e3f4a5b", "sess_private_sentinel", "/private/sentinel-record",
-                  "sentinel-json-session", "sentinel-home", "privatesentinel", "/private/path with spaces/sentinel-record")
+                  "sentinel-json-session", "sentinel-home", "privatesentinel", "/private/path with spaces/sentinel-record",
+                  "tabkeysentinel", "twospacekeysentinel", "mixedkeysentinel", "nbspkeysentinel", "tabbaresentinel",
+                  "twospacebaresentinel", "mixedbaresentinel")
         # One form a line, since a key's unquoted value runs to the end of its line and would hide the forms after it.
+        # The last seven put tabs, repeated spaces, mixed spaces and tabs or a no-break space inside "session id".
         noise = "\n".join([f"GIT_CONFIG_PARAMETERS='core.hookspath'='{values[0]}'", f"account {values[1]}",
                             f"token ghp_{values[2]}", f"session {values[3]}", f"session_id={values[4]}",
                             f"CONDUCTOR_STEP_COMMITS: {values[5]}", f'{{"sessionId": "{values[6]}"}}',
-                            f"HOME: {values[7]}", f"session {values[8]} CONDUCTOR_STEP_COMMITS: {values[9]}"])
+                            f"HOME: {values[7]}", f"session {values[8]} CONDUCTOR_STEP_COMMITS: {values[9]}",
+                            f"session\tid: {values[10]}", f"session  id: {values[11]}", f"Session \t ID={values[12]}",
+                            f"session\u00a0id: {values[13]}", f"session\tid {values[14]}", f"session  id {values[15]}",
+                            f"SESSION\t \tId \t{values[16]}"])
 
         def assert_kept_out(*texts):
             roots = (self.tmp / "state", self.repo / ".git/jflow", self.repo / ".jflow", self.temp)
@@ -3875,6 +3881,22 @@ class ConductorTests(unittest.TestCase):
             self.assertIn("FAIL  probe codex / gpt-6.1-sol / high [check]: Invalid model: unavailable", res.stdout)
             self.assertEqual(self.acp_calls("session/prompt"), [])
             assert_kept_out(res.stdout, res.stderr)
+
+    def test_redact_session_key_horizontal_whitespace(self):
+        """#44 row 6: any run of spaces, tabs or other horizontal whitespace between "session" and "id", and between
+        a bare key and its value, masks the value. A line break never joins a key to the next line, so the text after
+        it stays."""
+        for line in ("session\tid: v1", "session  id: v1", "session \tid=v1", "session\t \tid : v1",
+                     "session\u00a0id: v1", "session\u2003id: v1", "session\tid v1", "session  id v1",
+                     "session \t id \t v1", "Session\tID v1", "session\t\tv1", "session id\tv1"):
+            with self.subTest(line=line):
+                self.assertNotIn("v1", conductor.redact(line))
+        for text in ("lost the session\nRetry later", "session\nid: shown", "session id\nnext line",
+                     "the session\r\nRetry later", "session\u2028Retry later"):
+            with self.subTest(text=text):
+                self.assertEqual(conductor.redact(text), text)
+        self.assertEqual(conductor.redact("session\tid: v1\nkeep this line"), "session\tid: <value>\nkeep this line")
+        self.assertEqual(conductor.redact("session  id v1 rest"), "session  id <value> rest")
 
     def test_foreman_config_defaults_and_skill_docs(self):
         """#2 Row 6: config.json ships disabled defaults for labels and steering, and SKILL.md documents every new
