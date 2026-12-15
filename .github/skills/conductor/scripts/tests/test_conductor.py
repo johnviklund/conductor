@@ -1941,7 +1941,7 @@ class ConductorTests(unittest.TestCase):
             self.fixture(checks=ALL_PROVED)
             result = self.conduct()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.lines("fallback")[0]["reason"], "claude is not installed")
+            self.assertEqual(self.lines("fallback")[0]["reason"], f"the CLI for {CLAUDE} is not installed")
             self.assert_usage(self.usage(), [("build", "fallback", None), ("check", None, None),
                                              ("done", "fallback", None)])
         with self.subTest("wait point"):
