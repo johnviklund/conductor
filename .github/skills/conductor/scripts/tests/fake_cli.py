@@ -28,6 +28,11 @@ for the test to interrupt conductor).
 usage (each CLI ends as the real one does with usage on: Claude Code's result object, Codex's two turn.completed
 lines, agy's JSON with input and output only, and Copilot's text summary, with its two models' metrics in the
 --usage-output-file it was given).
+strip_hooks (model -> "hookspath" or "record": that model's shell keeps only safe.directory in GIT_CONFIG_PARAMETERS,
+as Claude Code's sandbox shell did on hq#299, or unsets CONDUCTOR_STEP_COMMITS, for every git command it runs).
+noise (text every CLI prints on stdout and on stderr first, standing for account, session and environment values).
+An attribution probe prompt runs its last line in sh and changes nothing else; its argv goes to probe.jsonl beside
+FAKE_LOG, not FAKE_LOG.
 """
 import datetime as dt
 import json
@@ -46,8 +51,10 @@ scenario = json.loads(Path(os.environ["FAKE_SCENARIO"]).read_text())
 if args == ["--version"]:
     print(f"codex-cli {scenario.get('codex_version', '0.169.0')}")
     sys.exit(0)
+PROBE = "Conductor attribution probe"
+probe = any(a.startswith(PROBE) for a in args)
 if not os.environ.get("FAKE_ACP"):  # under fake_acp.py, acp.jsonl records the session instead
-    with open(os.environ["FAKE_LOG"], "a") as f:
+    with open(Path(os.environ["FAKE_LOG"]).with_name("probe.jsonl") if probe else os.environ["FAKE_LOG"], "a") as f:
         f.write(json.dumps([name] + args) + "\n")
     if scenario.get("record_env"):
         with open(Path(os.environ["FAKE_LOG"]).with_name("recorded_env.jsonl"), "a") as f:
@@ -72,6 +79,17 @@ else:
     session = opt("--resume") or opt("--session-id")
     effort = opt("--effort") or opt("--reasoning-effort")
 
+strip = scenario.get("strip_hooks", {}).get(model)
+if strip == "hookspath":
+    kept = re.findall(r"'safe\.directory'='[^']*'", os.environ.get("GIT_CONFIG_PARAMETERS", ""))
+    os.environ.pop("GIT_CONFIG_PARAMETERS", None)
+    if kept:
+        os.environ["GIT_CONFIG_PARAMETERS"] = " ".join(kept)
+elif strip == "record":
+    os.environ.pop("CONDUCTOR_STEP_COMMITS", None)
+if scenario.get("noise"):
+    print(scenario["noise"], flush=True)
+    print(scenario["noise"], file=sys.stderr, flush=True)
 if model in scenario.get("reject", []) and name == "agy":
     print(f'error: invalid model selection (--model "{model}" --effort "{effort}"): model not found')
     sys.exit(1)
@@ -97,6 +115,10 @@ elif resume and scenario.get("fail_resume"):
            "copilot": f"Error: No session, task, or name matched '{session}'."}[name])
     sys.exit(1)
 
+if probe:
+    subprocess.run(["sh", "-c", prompt.strip().splitlines()[-1]])
+    print(json.dumps({"session_id": session, "result": "done"}))
+    sys.exit(0)
 gh = scenario.get("target")
 slug = gh or re.search(r"jflow \w+ ([\w-]+(?:\.[\w-]+)*)|\.jflow/([^/]+)/|^jflow (\S+)\n", prompt)
 slug = gh or slug.group(1) or slug.group(2) or slug.group(3)

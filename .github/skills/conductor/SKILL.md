@@ -66,13 +66,21 @@ sending a prompt:
 python3 <this skill's folder>/scripts/conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE]
 ```
 
-`--check` is read-only. It never sends `session/prompt`, writes to GitHub, edits repo or git files,
-takes `conductor.lock`, or writes `conductor.jsonl` or `run.jsonl`. It places temporary Codex
+`--check` is read-only. It never sends `session/prompt`, runs the attribution probe, writes to
+GitHub, edits repo or git files, takes `conductor.lock`, or writes `conductor.jsonl` or `run.jsonl`.
+It places temporary Codex
 wrappers, Codex `TMPDIR` folders, isolated `COPILOT_HOME` folders, and stderr logs in one temp
 folder and deletes that folder before exit. It never touches `~/.copilot`,
 `~/.cache/conductor/copilot/`, or `COPILOT_CACHE_HOME`. One external side effect remains because
 `agy acp` creates one empty conversation database under `~/.gemini/antigravity-cli/conversations/`
 during `session/new`.
+
+Each check line that quotes a CLI's or `gh`'s own words, such as an ACP error, is redacted first:
+emails, key-like tokens, UUIDs and long hex ids and quoted git config pairs never reach the report.
+After a session key or an environment name followed by `=` or `:`, the whole value goes: a quoted
+value, else the rest of its line, so a path with spaces leaves nothing behind. A session key with no
+separator loses the word after it. A session key may hold any run of spaces or tabs between
+`session` and `id`, but never a line break, so a key at the end of a line leaves the next line alone.
 
 A `#N` or issue URL target forces GitHub mode. Without a target, `--check` reads `$JFLOW_CONFIG`
 anchored to the caller's working directory first, and then falls back to `git config jflow.mode`.
@@ -347,6 +355,28 @@ and commit trailers never establish a vendor.
   `git merge` runs `post-merge`, not `post-commit`, so its merge commit stops the run the same way. A
   CLI that drops `GIT_CONFIG_PARAMETERS` or `CONDUCTOR_STEP_COMMITS` from its commands' environment, or
   a sandbox that cannot write `<git-dir>/jflow/<id>/`, makes every commit it writes look outside.
+
+- **Attribution probe.** Before it sends `jflow build` to a seat, conductor starts that seat's CLI as
+  for the step, with the same sandbox and hook, and asks it to run one shell command: an empty commit
+  in a throwaway repo under `<git-dir>/jflow/<id>/`. The seat passes when the hook records that
+  commit. The throwaway repo, its hooks and its record are deleted at once, so the branch, its reflog,
+  the checkout, `git worktree list`, `contributions.jsonl` and GitHub never see the probe. Each probe
+  logs an `"event": "attribution"` line with `result` `pass` or `fail`, the model, the effort and a
+  safe `reason`; nothing the CLI printed is shown, logged or kept. A seat whose shell drops
+  `core.hooksPath` or `CONDUCTOR_STEP_COMMITS`, as Claude Code's sandbox shell did on `hq#299`, gets
+  no build prompt: build moves to the seat's named fallback, which is probed in turn, and its usage
+  records `selection_policy` `fallback`. With `different_vendors` true, a build seat whose vendor
+  would leave no check seat on another vendor with a mapped CLI is passed over the same way, without
+  a probe. When no seat is left, conductor stops with exit 1 before build, names each seat's reason
+  and says what to change. A missing CLI or a refused model falls back as for any step. The probe
+  costs one short model turn per build seat tried.
+
+- **Measuring a client.** `conductor.py --attribution CLI:MODEL[:EFFORT] [--attribution ...]
+  [--repo DIR]` runs the same probe on each named client, `claude`, `codex`, `copilot` or
+  `antigravity`, with `medium` effort unless given, and prints `PASS` or `FAIL` and a safe reason for
+  each. Run it in a disposable repo; it leaves no commit or file in the checkout and writes its log
+  to `<git-dir>/jflow/attribution/conductor.jsonl`. Exit 0 means every client passed. It spends one
+  real model turn per client.
 
 - **Unknown authorship.** Before each check and before it reports a run complete, conductor lists
   the commits since the spec's `Base` that change code, which is any path outside the `.jflow/` run

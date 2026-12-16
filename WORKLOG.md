@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-16 · #44 · conductor probes commit attribution before build and falls back when a client's shell drops the hook · claude-opus-5-5
+- Before `jflow build`, conductor has the build client make one disposable commit in a throwaway repo and checks that the step's post-commit hook recorded it. On a failure it falls back to the next named build seat that passes and keeps an independent checker, or stops before build with a reason. The probe leaves no commit, reflog entry, dirty file, ledger entry or GitHub write, `--check` stays read-only, and redaction masks a keyed value whole. `--attribution CLI:MODEL[:EFFORT]` measured the real clients once: Claude Code FAIL because its shell drops `core.hooksPath`, and Codex, Copilot and agy PASS. Copilot's model and every client's effort were requested, not confirmed.
+- Commits: b55492f, 6c3536a, 6d444df, 71d0503, e8da875, 812ad3f
+- jflow: 13 sessions · 4 fix rounds · 9 rows · 0 accepted · check 5 defects · net code +201 · tests +238 · docs +30
+
 ## 2026-12-13 · #40 · conductor takes acknowledged coordinator findings, attributes commits and keeps execution details out · claude-opus-5-5
 - A per-step `post-commit` hook records only the commits each step creates, as step, model, effort, commit IDs and time, in a ledger outside the repo; vendors resolve from jflow's seats at runtime, unknown or unmapped authorship stops the run, and the checker and Jev skip every contributing vendor. `conductor.py SLUG --finding FILE` hands a finding to the builder, which must acknowledge its ID; unacknowledged findings retry with the same ID and acknowledged unfinished ones resume without duplicate fixes. Logs, events, messages and kept files no longer carry CLI, transport, vendor, session IDs or raw CLI output, and builder sessions live only in memory. Row 11 accepted with one open defect: an acknowledged finding whose fix fails keeps its text until done.
 - Commits: 2840c87, 20af58b, a9db7b7, 87f48e1, 80d33d0, c1ace92, f6b1cd0, f43aa10, a9e7cfd, 0e9ca00, 493f90a
