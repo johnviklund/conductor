@@ -101,6 +101,56 @@ def read_jsonl(path):
         return _items(path)
 
 
+def _finding_states_and_digests(items):
+    states, digests = {}, {}
+    for item in items:
+        iid = item.get("id")
+        if not iid:
+            continue
+        states[iid] = item.get("event")
+        if item.get("sha256"):
+            digests[iid] = item["sha256"]
+        elif isinstance(item.get("text"), str) and iid not in digests:
+            digests[iid] = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
+    return states, digests
+
+
+def _scrub_items(items, states, digests):
+    drop_ids = {iid for iid, st in states.items() if st in ("acknowledged", "done", "returned")}
+    if not drop_ids:
+        return False
+    changed = False
+    for item in items:
+        iid = item.get("id")
+        if iid not in drop_ids:
+            continue
+        if "sha256" not in item and iid in digests:
+            item["sha256"] = digests[iid]
+            changed = True
+        if "text" in item:
+            item.pop("text", None)
+            changed = True
+    return changed
+
+
+def _rewrite_findings(findings_path, items):
+    tmp = findings_path.with_name(f"{findings_path.name}.{os.getpid()}.tmp")
+    tmp.write_text("".join(json.dumps(i, sort_keys=True) + "\n" for i in items), encoding="utf-8")
+    os.replace(tmp, findings_path)
+
+
+def scrub_acknowledged_findings(findings_path):
+    """Drop raw text left on disk for acknowledged, done or returned findings (e.g. after upgrading from an older
+    conductor), backfilling each finding's full SHA-256 digest before removing text."""
+    if not findings_path.is_file():
+        return
+    with _locked(findings_path, fcntl.LOCK_EX):
+        items = _items(findings_path)
+        states, digests = _finding_states_and_digests(items)
+        if _scrub_items(items, states, digests):
+            _rewrite_findings(findings_path, items)
+
+
 def update_finding(findings_path, fid, event, drop_text=False, **fields):
     """Add event to finding fid, dropping its text when asked, by an atomic rewrite under the lock: a crash leaves
     the old file or the new one, never half of either."""
@@ -112,9 +162,7 @@ def update_finding(findings_path, fid, event, drop_text=False, **fields):
                     item["sha256"] = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
                 item.pop("text", None)
         items.append(dict(fields, event=event, id=fid, at=_now()))
-        tmp = findings_path.with_name(f"{findings_path.name}.{os.getpid()}.tmp")
-        tmp.write_text("".join(json.dumps(i, sort_keys=True) + "\n" for i in items), encoding="utf-8")
-        os.replace(tmp, findings_path)
+        _rewrite_findings(findings_path, items)
 
 
 def submit_finding(findings_path, text):
@@ -129,16 +177,9 @@ def submit_finding(findings_path, text):
     fid = f"F-{digest[:12]}"
     with _locked(findings_path, fcntl.LOCK_EX):
         items = _items(findings_path)
-        states, digests = {}, {}
-        for item in items:
-            iid = item.get("id")
-            if not iid:
-                continue
-            states[iid] = item.get("event")
-            if item.get("sha256"):
-                digests[iid] = item["sha256"]
-            elif isinstance(item.get("text"), str) and iid not in digests:
-                digests[iid] = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
+        states, digests = _finding_states_and_digests(items)
+        if _scrub_items(items, states, digests):
+            _rewrite_findings(findings_path, items)
         acked = next((iid for iid, st in states.items() if st == "acknowledged"), None)
         if acked is not None:
             expected = digests.get(acked)
@@ -166,16 +207,8 @@ def finding_state(findings_path, fid):
 def pending_findings(findings_path):
     """Findings not yet done or returned, oldest first, with their sha256 digest and whether the builder acknowledged
     each. Acknowledged findings keep only their digest on disk and omit text here."""
-    items, state, digests = read_jsonl(findings_path), {}, {}
-    for item in items:
-        iid = item.get("id")
-        if not iid:
-            continue
-        state[iid] = item.get("event")
-        if item.get("sha256"):
-            digests[iid] = item["sha256"]
-        elif isinstance(item.get("text"), str) and iid not in digests:
-            digests[iid] = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
+    items = read_jsonl(findings_path)
+    state, digests = _finding_states_and_digests(items)
     out, seen = [], set()
     for item in items:
         iid = item.get("id")

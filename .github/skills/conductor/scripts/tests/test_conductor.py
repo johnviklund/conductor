@@ -3553,10 +3553,12 @@ class ConductorTests(unittest.TestCase):
         other_marker = "Provider account: account-check43-other"
         other_report = f"Fix a different bug.\n{other_marker}\n"
         other_fid = f"F-{hashlib.sha256(other_report.encode('utf-8')).hexdigest()[:12]}"
-        for label, bad_text in (("different report", other_report), ("whitespace edit", report + " ")):
+        for label, bad_text in (("different report", other_report), ("whitespace edit", report + " "),
+                                ("crlf bytes", report.replace("\n", "\r\n"))):
             with self.subTest(label):
-                bad_file = self.finding(bad_text, "other.md")
-                res = self.conduct("--finding", bad_file)
+                bad_path = self.tmp / "other.md"
+                bad_path.write_bytes(bad_text.encode("utf-8"))
+                res = self.conduct("--finding", str(bad_path))
                 self.assertEqual(res.returncode, 1)
                 self.assertIn(fid, res.stderr)
                 self.assertIn("--finding", res.stderr)
@@ -3578,6 +3580,72 @@ class ConductorTests(unittest.TestCase):
         for rec in self.finding_records():
             self.assertNotIn("text", rec)
         self.assertNotIn(orig_marker, findings_path.read_text(encoding="utf-8") + contended.stdout + contended.stderr)
+
+    def test_legacy_and_crash_acknowledged_finding_scrubbed_before_submission(self):
+        """#43 check-1 defects 1 and 2: a legacy acknowledged finding with raw text on disk is scrubbed on plain rerun
+        and still resumes on exact resubmission; a SIGKILL after finding-ack recovers and drops raw text before
+        refusing an unrelated --finding report without queuing it."""
+        with self.subTest("legacy upgrade"):
+            checks = [["PROVED", "WAITING"]] * 4
+            self.fixture(constraints="- Gate: deploy to staging", checks=checks)
+            self.assertEqual(self.conduct().returncode, 2)
+            marker = "Provider account: account-check43-legacy"
+            report = f"Fix parser.\n{marker}\n"
+            digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+            fid = f"F-{digest[:12]}"
+            same_file = self.finding(report, "legacy.md")
+            common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+            trust = (self.tmp / "state" / "conductor"
+                     / hashlib.sha256(str(common).encode("utf-8")).hexdigest()[:16] / f"file-{SLUG}")
+            trust.mkdir(parents=True, exist_ok=True)
+            (trust / "findings.jsonl").write_text(
+                json.dumps({"at": "2026-12-16T00:00:00+00:00", "event": "submitted", "id": fid, "text": report}) + "\n"
+                + json.dumps({"at": "2026-12-16T00:00:01+00:00", "event": "acknowledged", "id": fid}) + "\n",
+                encoding="utf-8",
+            )
+            log = self.repo / ".jflow" / SLUG / "run.jsonl"
+            plain = self.conduct()
+            self.assertEqual(plain.returncode, 1)
+            self.assertIn(fid, plain.stderr)
+            self.assertIn("--finding", plain.stderr)
+            self.assert_digest_only_finding(fid, digest, (marker,), log, plain.stdout, plain.stderr)
+            resumed = self.conduct("--finding", same_file)
+            self.assertEqual(resumed.returncode, 2, resumed.stderr)
+            self.assertEqual(len(self.resumed()), 1)
+            for rec in self.finding_records():
+                self.assertNotIn("text", rec)
+            self.assertNotIn(marker, (trust / "findings.jsonl").read_text(encoding="utf-8"))
+        with self.subTest("sigkill recovery before submission"):
+            self.setUp()
+            checks = [["PROVED", "WAITING"]] * 4
+            self.fixture(constraints="- Gate: deploy to staging", checks=checks)
+            self.assertEqual(self.conduct().returncode, 2)
+            marker = "Provider account: account-check43-crash"
+            report = f"Fix parser.\n{marker}\n"
+            digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+            fid = f"F-{digest[:12]}"
+            orig_file = self.finding(report, "orig.md")
+            (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks, "hold": ["fix"]}))
+            proc = self.popen("--finding", orig_file)
+            child = self.held_step()
+            try:
+                os.kill(proc.pid, signal.SIGKILL)
+                os.kill(child, signal.SIGKILL)
+            finally:
+                proc.communicate(timeout=30)
+            (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks}))
+            other_marker = "Provider account: account-check43-unrelated"
+            other_report = f"Fix unrelated bug.\n{other_marker}\n"
+            other_fid = f"F-{hashlib.sha256(other_report.encode('utf-8')).hexdigest()[:12]}"
+            other_file = self.finding(other_report, "other.md")
+            calls_before = len(self.calls())
+            res = self.conduct("--finding", other_file)
+            log = self.repo / ".jflow" / SLUG / "run.jsonl"
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(fid, res.stderr)
+            self.assertIn("--finding", res.stderr)
+            self.assert_digest_only_finding(fid, digest, (marker, other_marker, other_fid), log, res.stdout, res.stderr)
+            self.assertEqual(len(self.calls()), calls_before)
 
     def test_finding_needs_the_builders_acknowledgement(self):
         """#40 check-9: a prompt lost in a pipe the adapter never read, or a builder that never acknowledges the id,

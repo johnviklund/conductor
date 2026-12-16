@@ -668,11 +668,6 @@ class Conductor:
         self.contributions_path = self.trust_dir / "contributions.jsonl"
         self.findings_path = self.trust_dir / "findings.jsonl"
         self.starter_path = state / "starter.json"
-        # Queued before the locks, so a conductor already running on the run delivers it after its current step.
-        # A matching resubmission for an unfinished acknowledged finding stays in memory only, so lock contention
-        # exits 1 instead of claiming a running conductor will deliver it.
-        queued, provided = (self.submit_finding(a.finding_text)
-                            if getattr(a, "finding_text", None) is not None else (None, None))
         self.run = state if self.gh else self.repo / ".jflow" / a.slug
         # First of all the run's writes, so a refused second conductor changes nothing.
         # Three locks prevent: (1) duplicate same run in checkout, (2) same issue across linked worktrees,
@@ -690,9 +685,13 @@ class Conductor:
         except BaseException as e:
             for fd in reversed(acquired):
                 os.close(fd)
-            if queued and isinstance(e, Stop):
-                raise Stop(0, f"{queued} {e.reason}. A running conductor delivers each queued finding to the builder "
-                              "after its current step; otherwise the next conductor run does.")
+            # Only queue on lock contention; when we acquire the locks, drive() recovers crash-left acknowledgements
+            # before accepting a new finding. A matching resubmission stays in memory only, so contention exits 1.
+            if isinstance(e, Stop) and getattr(a, "finding_text", None) is not None:
+                queued, _ = self.submit_finding(a.finding_text)
+                if queued:
+                    raise Stop(0, f"{queued} {e.reason}. A running conductor delivers each queued finding to the "
+                                  "builder after its current step; otherwise the next conductor run does.")
             raise
         self.lock = tuple(acquired)
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
@@ -712,8 +711,9 @@ class Conductor:
         self.count, self.jev_approved, self.done = 0, set(), False
         self.live_builder, self._chains, self.reason = None, None, None
         self.ack_path = state / "finding-ack"  # where a builder acknowledges a finding by its id
-        self.queued_finding = queued
-        self.provided_finding = provided  # (fid, sha256, text) kept in memory only, never written for resubmission
+        self.finding_text = getattr(a, "finding_text", None)
+        self.queued_finding = None
+        self.provided_finding = None  # (fid, sha256, text) kept in memory only, never written for resubmission
 
     @staticmethod
     def git(repo, *args):
@@ -2145,7 +2145,9 @@ class Conductor:
     def collect_acks(self):
         """Record each queued finding whose id a builder wrote to the acknowledgement file, dropping its raw text from
         findings.jsonl and keeping only its id and full SHA-256 digest, then clear the file: read again at every start,
-        so an acknowledgement a crash left there still counts."""
+        so an acknowledgement a crash left there still counts. Also scrubs any raw text left on legacy acknowledged
+        records."""
+        guards.scrub_acknowledged_findings(self.findings_path)
         if not self.ack_path.exists():
             return
         said = set(self.ack_path.read_text(encoding="utf-8", errors="replace").split())
@@ -2161,9 +2163,12 @@ class Conductor:
 
     def drive(self):
         before, first = None, True
+        self.collect_acks()
+        if self.finding_text is not None:
+            self.queued_finding, self.provided_finding = self.submit_finding(self.finding_text)
+            self.finding_text = None
         if self.queued_finding:
             print(self.queued_finding, flush=True)
-        self.collect_acks()
         if self.answer is not None:
             self.check_steering_guard(require_starter=False)
         else:
@@ -2909,11 +2914,12 @@ def measure(a):
 
 
 def finding_error(a):
-    """Read --finding into a.finding_text; the reason it is refused, or None. Never echoes a key-like value."""
+    """Read --finding into a.finding_text; the reason it is refused, or None. Never echoes a key-like value.
+    Read raw UTF-8 bytes without universal-newline translation so CRLF vs LF reports never share a digest."""
     if a.answer is not None:
         return "--finding cannot be used with --answer: a finding carries no human reply"
     try:
-        text = Path(a.finding).read_text(encoding="utf-8")
+        text = Path(a.finding).read_bytes().decode("utf-8")
     except (OSError, UnicodeError):
         return f"--finding {a.finding}: cannot read it as a UTF-8 text file"
     if not text.strip() or len(text) > FINDING_MAX:
