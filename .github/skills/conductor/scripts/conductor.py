@@ -668,8 +668,6 @@ class Conductor:
         self.contributions_path = self.trust_dir / "contributions.jsonl"
         self.findings_path = self.trust_dir / "findings.jsonl"
         self.starter_path = state / "starter.json"
-        # Queued before the locks, so a conductor already running on the run delivers it after its current step.
-        queued = self.submit_finding(a.finding_text) if getattr(a, "finding_text", None) is not None else None
         self.run = state if self.gh else self.repo / ".jflow" / a.slug
         # First of all the run's writes, so a refused second conductor changes nothing.
         # Three locks prevent: (1) duplicate same run in checkout, (2) same issue across linked worktrees,
@@ -687,9 +685,13 @@ class Conductor:
         except BaseException as e:
             for fd in reversed(acquired):
                 os.close(fd)
-            if queued and isinstance(e, Stop):
-                raise Stop(0, f"{queued} {e.reason}. A running conductor delivers each queued finding to the builder "
-                              "after its current step; otherwise the next conductor run does.")
+            # Only queue on lock contention; when we acquire the locks, drive() recovers crash-left acknowledgements
+            # before accepting a new finding. A matching resubmission stays in memory only, so contention exits 1.
+            if isinstance(e, Stop) and getattr(a, "finding_text", None) is not None:
+                queued, _ = self.submit_finding(a.finding_text)
+                if queued:
+                    raise Stop(0, f"{queued} {e.reason}. A running conductor delivers each queued finding to the "
+                                  "builder after its current step; otherwise the next conductor run does.")
             raise
         self.lock = tuple(acquired)
         self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
@@ -709,7 +711,9 @@ class Conductor:
         self.count, self.jev_approved, self.done = 0, set(), False
         self.live_builder, self._chains, self.reason = None, None, None
         self.ack_path = state / "finding-ack"  # where a builder acknowledges a finding by its id
-        self.queued_finding = queued
+        self.finding_text = getattr(a, "finding_text", None)
+        self.queued_finding = None
+        self.provided_finding = None  # (fid, sha256, text) kept in memory only, never written for resubmission
 
     @staticmethod
     def git(repo, *args):
@@ -785,15 +789,33 @@ class Conductor:
                       f"{model} exactly one vendor in a seat, fallback or other_vendor of $JFLOW_CONFIG or "
                       ".jflow/config.json, then rerun conductor.")
 
+    @staticmethod
+    def resubmit_prompt(fid):
+        return (f"Finding {fid} was acknowledged and its text was dropped from findings.jsonl; "
+                "resubmit the original finding report with --finding FILE so conductor can match it and resume.")
+
+    def resubmitted_text(self, fid, expected_sha256):
+        if not self.provided_finding:
+            return None
+        pfid, pdigest, ptext = self.provided_finding
+        if pfid == fid and expected_sha256 and pdigest == expected_sha256:
+            return ptext
+        return None
+
     def submit_finding(self, text):
-        """Queue a coordinator's finding in the trusted state folder, once per text; return what happened."""
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        fid = f"F-{digest[:12]}"
-        state = guards.finding_state(self.findings_path, fid)
-        if state:
-            return f"Finding {fid} was already {state}, so it is not queued again."
-        guards.append_jsonl(self.findings_path, {"event": "submitted", "id": fid, "text": text})
-        return f"Queued finding {fid}."
+        """Queue a coordinator's finding in the trusted state folder, once per text; match or refuse against an
+        unfinished acknowledged finding without writing text to disk. Return (queued_message, in_memory_finding)."""
+        action, fid, info = guards.submit_finding(self.findings_path, text)
+        if action == "conflict":
+            raise Stop(1, f"Finding {fid} was acknowledged and is waiting for resubmission, so conductor refused this "
+                          f"non-matching --finding report without queuing it. {self.resubmit_prompt(fid)}")
+        if action == "resubmit":
+            return None, (fid, info, text)
+        if action == "existing":
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            provided = (fid, digest, text) if info == "submitted" else None
+            return f"Finding {fid} was already {info}, so it is not queued again.", provided
+        return f"Queued finding {fid}.", (fid, info, text)
 
     def step_hooks(self, env, probe=False):
         """Give one step a post-commit hook, through GIT_CONFIG_PARAMETERS, that writes each commit its own git
@@ -2072,12 +2094,20 @@ class Conductor:
         pending = guards.pending_findings(self.findings_path)
         if not pending or n["step"] in ("spec", "build") or meta.get("blocker_kind") in ("approach", "ask_first_code"):
             return False
-        fid, text, acked = pending[0]["id"], pending[0]["text"].strip("\n"), pending[0]["acknowledged"]
+        item = next((p for p in pending if p["acknowledged"]), pending[0])
+        fid, acked = item["id"], item["acknowledged"]
         if not self.gh and n["step"] is None:
             guards.update_finding(self.findings_path, fid, "returned", drop_text=True, reason=n["why"])
             self.log("finding", id=fid, state="returned", reason=n["why"])
             raise Stop(1, f"Finding {fid} was not delivered: {n['why']}, and a .jflow/ run cannot check a change after "
                           "done. Start a new jflow run for it.")
+        if acked:
+            text = self.resubmitted_text(fid, item.get("sha256"))
+            if text is None:
+                raise Stop(1, self.resubmit_prompt(fid))
+        else:
+            text = item["text"]
+        text = text.strip("\n")
         fence = "`" * max([3] + [len(r) + 1 for r in re.findall(r"`{3,}", text)])
         head = self.git(self.repo, "rev-parse", "HEAD")
         print(f"{'Resuming' if acked else 'Delivering'} finding {fid} to the builder.", flush=True)
@@ -2085,12 +2115,21 @@ class Conductor:
         try:
             self.step({"step": "fix", "n": None, "role": "builder", "session": "builder", "finding": fid,
                        "command": template.format(slug=self.slug, id=fid, text=text, fence=fence)}, step_meta=meta)
-        finally:  # a failed or interrupted step's acknowledgement counts too: the next run resumes, never repeats
+        except Stop as e:
             self.collect_acks()
+            if guards.finding_state(self.findings_path, fid) == "acknowledged":
+                sep = " " if e.reason.rstrip().endswith(".") else ". "
+                raise Stop(e.code, f"{e.reason.rstrip()}{sep}{self.resubmit_prompt(fid)}")
+            raise
+        except BaseException:
+            self.collect_acks()
+            raise
+        self.collect_acks()
         if guards.finding_state(self.findings_path, fid) != "acknowledged":
             raise Stop(1, f"The builder did not acknowledge finding {fid}, so conductor cannot count it received. It "
                           "stays queued, and the next conductor run sends it again with the same id.")
         guards.update_finding(self.findings_path, fid, "done", drop_text=True)
+        self.provided_finding = None
         self.log("finding", id=fid, state="done")
         if not self.gh:  # GitHub mode's queue validation refuses the same lines before they are sent
             notes, spec = (f".jflow/{self.slug}/{name}" for name in ("notes.md", "spec.md"))
@@ -2104,19 +2143,30 @@ class Conductor:
         return True
 
     def collect_acks(self):
-        """Record each queued finding whose id a builder wrote to the acknowledgement file, then clear the file: read
-        again at every start, so an acknowledgement a crash left there still counts."""
+        """Record each queued finding whose id a builder wrote to the acknowledgement file, dropping its raw text from
+        findings.jsonl and keeping only its id and full SHA-256 digest, then clear the file: read again at every start,
+        so an acknowledgement a crash left there still counts. Also scrubs any raw text left on legacy acknowledged
+        records."""
+        guards.scrub_acknowledged_findings(self.findings_path)
         if not self.ack_path.exists():
             return
         said = set(self.ack_path.read_text(encoding="utf-8", errors="replace").split())
         for item in guards.pending_findings(self.findings_path):
             if item["id"] in said and not item["acknowledged"]:
-                guards.update_finding(self.findings_path, item["id"], "acknowledged")
+                digest = item.get("sha256")
+                if not digest and isinstance(item.get("text"), str):
+                    digest = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
+                guards.update_finding(self.findings_path, item["id"], "acknowledged", drop_text=True,
+                                      **({"sha256": digest} if digest else {}))
                 self.log("finding", id=item["id"], state="acknowledged")
         self.ack_path.unlink(missing_ok=True)
 
     def drive(self):
         before, first = None, True
+        self.collect_acks()
+        if self.finding_text is not None:
+            self.queued_finding, self.provided_finding = self.submit_finding(self.finding_text)
+            self.finding_text = None
         if self.queued_finding:
             print(self.queued_finding, flush=True)
         if self.answer is not None:
@@ -2864,11 +2914,12 @@ def measure(a):
 
 
 def finding_error(a):
-    """Read --finding into a.finding_text; the reason it is refused, or None. Never echoes a key-like value."""
+    """Read --finding into a.finding_text; the reason it is refused, or None. Never echoes a key-like value.
+    Read raw UTF-8 bytes without universal-newline translation so CRLF vs LF reports never share a digest."""
     if a.answer is not None:
         return "--finding cannot be used with --answer: a finding carries no human reply"
     try:
-        text = Path(a.finding).read_text(encoding="utf-8")
+        text = Path(a.finding).read_bytes().decode("utf-8")
     except (OSError, UnicodeError):
         return f"--finding {a.finding}: cannot read it as a UTF-8 text file"
     if not text.strip() or len(text) > FINDING_MAX:

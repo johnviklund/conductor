@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import http.server
 import json
 import os
@@ -3207,10 +3208,28 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.acp_calls(), [])
 
-    def finding(self, text):
-        path = self.tmp / "finding.md"
+    def finding(self, text, name="finding.md"):
+        path = self.tmp / name
         path.write_text(text)
         return str(path)
+
+    def finding_records(self):
+        return [json.loads(l) for p in (self.tmp / "state").rglob("findings.jsonl") for l in p.read_text().splitlines()]
+
+    def assert_digest_only_finding(self, fid, digest, markers, log, out="", err=""):
+        records = self.finding_records()
+        self.assertEqual([r["event"] for r in records], ["submitted", "acknowledged"])
+        for rec in records:
+            self.assertEqual(rec["id"], fid)
+            self.assertEqual(rec.get("sha256"), digest)
+            self.assertRegex(rec["sha256"], r"^[0-9a-f]{64}$")
+            self.assertNotIn("text", rec)
+        kept = [p for p in self.temp.rglob("*") if p.is_file()]
+        self.assertEqual(kept, [])
+        blob = ("".join(p.read_text(errors="replace") for p in (self.tmp / "state").rglob("findings.jsonl"))
+                + (log.read_text(errors="replace") if log.exists() else "") + out + err)
+        for marker in markers:
+            self.assertNotIn(marker, blob)
 
     def delivered(self):
         """The prompts that carried a coordinator finding, in order."""
@@ -3343,22 +3362,47 @@ class ConductorTests(unittest.TestCase):
         return [l for l in self.git("log", "--format=%H", f"--grep={fid}", "--", "app.py").splitlines() if l]
 
     def test_failed_finding_step_not_resent(self):
-        """#40 check-1 defect 1 and check-9: a finding's builder acknowledges it, commits its fix, then exits 3; the
-        restart resumes it by the same id, and the builder, finding the fix in, makes no second one."""
+        """#43 row 1 (file mode): an acknowledged finding's failed fix drops text from findings.jsonl, keeps only id
+        and full SHA-256 digest, prompts to resubmit with --finding on failure and plain rerun, and resumes once when
+        the exact original report is resubmitted."""
         checks = [["PROVED", "WAITING"]] * 4
         self.fixture(constraints="- Gate: deploy to staging", checks=checks)
         self.assertEqual(self.conduct().returncode, 2)
+        marker, err_line = "Provider account: account-check43-file-ack-failure", "Error: quoted-file-failure-43"
+        report = f"Fix the date parser.\n{marker}\n{err_line}\n"
+        digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+        fid = f"F-{digest[:12]}"
+        finding_file = self.finding(report)
+        log = self.repo / ".jflow" / SLUG / "run.jsonl"
         (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks, "exit": {"fix": {
-            "commit": True, "text": "connection failed after committing"}}}))
-        self.assertEqual(self.conduct("--finding", self.finding("Fix the date parser.\n")).returncode, 1)
+            "commit": True, "text": f"connection failed {marker}"}}}))
+        failed = self.conduct("--events", "json", "--finding", finding_file)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn(fid, failed.stderr)
+        self.assertIn("--finding", failed.stderr)
+        for event in map(json.loads, failed.stdout.splitlines()):
+            self.assertNotIn(marker, json.dumps(event))
+            self.assertNotIn(err_line, json.dumps(event))
+        self.assert_digest_only_finding(fid, digest, (marker, err_line), log, failed.stdout, failed.stderr)
         (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks}))
-        self.assertEqual(self.conduct().returncode, 2)
+        calls_before = len(self.calls())
+        plain = self.conduct()
+        self.assertEqual(plain.returncode, 1)
+        self.assertIn(fid, plain.stderr)
+        self.assertIn("--finding", plain.stderr)
+        self.assertEqual(len(self.calls()), calls_before)
+        resumed = self.conduct("--finding", finding_file)
+        self.assertEqual(resumed.returncode, 2, resumed.stderr)
         (prompt,) = self.delivered()
-        fid = re.search(r"F-[0-9a-f]{12}", prompt)[0]
+        self.assertIn(fid, prompt)
         (resume,) = self.resumed()
         self.assertIn(f"git log --grep={fid}", resume)
         self.assertEqual(len(self.fix_commits(fid)), 1)
         self.assertEqual([l["state"] for l in self.lines("finding")], ["acknowledged", "done"])
+        for rec in self.finding_records():
+            self.assertNotIn("text", rec)
+        self.assertNotIn(marker, log.read_text() + resumed.stdout + resumed.stderr)
+        self.assertNotIn(err_line, log.read_text() + resumed.stdout + resumed.stderr)
 
     def test_outside_commit_during_step_stops(self):
         """#40 check-1 defect 2, check-2 defect 2 and check-3 defect 1: a commit made while the build runs, in the
@@ -3393,21 +3437,215 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(self.lines("unknown-authorship", path=log)[0]["commits"], [outside])
 
     def test_github_failed_finding_step_not_resent(self):
-        """#40 check-2 defect 1: a GitHub-mode finding fix that commits and queues a note, then exits 3, is not sent
-        again once the queued writes are cleared and conductor reruns."""
+        """#43 row 1 (GitHub mode): a GitHub-mode finding fix that acknowledges, commits, queues a note and exits 3
+        drops raw text from findings.jsonl, keeps only id and full SHA-256 digest, prompts to resubmit on failure and
+        plain rerun, and resumes once when the exact original report is resubmitted."""
         self.gh_fixture(checks=ALL_PROVED * 2)
         self.assertEqual(self.conduct(target="#3").returncode, 0)
+        marker, err_line = "Provider account: account-check43-gh-ack-failure", "Error: quoted-gh-failure-43"
+        report = f"Fix the date parser.\n{marker}\n{err_line}\n"
+        digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+        fid = f"F-{digest[:12]}"
+        finding_file = self.finding(report)
+        log = self.repo / ".git/jflow/3/conductor.jsonl"
         scenario = {"target": "#3", "checks": ALL_PROVED * 2}
         (self.tmp / "scenario.json").write_text(json.dumps(dict(scenario, queue_fail=["fix"])))
-        self.assertEqual(self.conduct("--finding", self.finding("Fix the date parser.\n"), target="#3").returncode, 1)
+        failed = self.conduct("--events", "json", "--finding", finding_file, target="#3")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn(fid, failed.stderr)
+        self.assertIn("--finding", failed.stderr)
+        for event in map(json.loads, failed.stdout.splitlines()):
+            self.assertNotIn(marker, json.dumps(event))
+            self.assertNotIn(err_line, json.dumps(event))
+        self.assert_digest_only_finding(fid, digest, (marker, err_line), log, failed.stdout, failed.stderr)
         (self.repo / ".git/jflow/3/outbox.jsonl").write_text("")
         (self.tmp / "scenario.json").write_text(json.dumps(scenario))
-        result = self.conduct(target="#3")
+        calls_before = len(self.calls())
+        plain = self.conduct(target="#3")
+        self.assertEqual(plain.returncode, 1)
+        self.assertIn(fid, plain.stderr)
+        self.assertIn("--finding", plain.stderr)
+        self.assertEqual(len(self.calls()), calls_before)
+        result = self.conduct("--finding", finding_file, target="#3")
         self.assertEqual(result.returncode, 0, result.stderr)
         (prompt,) = self.delivered()
-        fid = re.search(r"F-[0-9a-f]{12}", prompt)[0]
-        self.assertEqual(len(self.resumed()), 1)
+        self.assertIn(fid, prompt)
+        (resume,) = self.resumed()
+        self.assertIn(f"git log --grep={fid}", resume)
         self.assertEqual(len(self.fix_commits(fid)), 1)
+        self.assertEqual([l["state"] for l in self.lines("finding", path=log)], ["acknowledged", "done"])
+        for rec in self.finding_records():
+            self.assertNotIn("text", rec)
+        self.assertNotIn(marker, log.read_text() + result.stdout + result.stderr)
+        self.assertNotIn(err_line, log.read_text() + result.stdout + result.stderr)
+
+    def test_acknowledged_finding_repeated_failure_and_sigterm_keep_no_text(self):
+        """#43 row 2: a repeated failure on a resubmitted finding and a SIGTERM interruption after acknowledgement both
+        leave zero raw finding text on disk in file and GitHub modes."""
+        for mode in ("file", "github"):
+            for case in ("repeat-fail", "sigterm"):
+                with self.subTest(mode=mode, case=case):
+                    self.setUp()
+                    marker = f"Provider account: account-check43-{mode}-{case}"
+                    report = f"Fix the date parser.\n{marker}\n"
+                    digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+                    fid = f"F-{digest[:12]}"
+                    finding_file = self.finding(report)
+                    if mode == "github":
+                        self.gh_fixture(checks=ALL_PROVED * 2)
+                        target, log = "#3", self.repo / ".git/jflow/3/conductor.jsonl"
+                        self.assertEqual(self.conduct(target=target).returncode, 0)
+                        base_scenario = {"target": "#3", "checks": ALL_PROVED * 2}
+                        fail_scenario = dict(base_scenario, queue_fail=["fix"])
+                    else:
+                        checks = [["PROVED", "WAITING"]] * 4
+                        self.fixture(constraints="- Gate: deploy to staging", checks=checks)
+                        target, log = SLUG, self.repo / ".jflow" / SLUG / "run.jsonl"
+                        self.assertEqual(self.conduct(target=target).returncode, 2)
+                        base_scenario = {"checks": checks}
+                        fail_scenario = dict(base_scenario, exit={"fix": {"commit": True, "text": f"boom {marker}"}})
+                    if case == "repeat-fail":
+                        (self.tmp / "scenario.json").write_text(json.dumps(fail_scenario))
+                        first = self.conduct("--finding", finding_file, target=target)
+                        self.assertEqual(first.returncode, 1)
+                        if mode == "github":
+                            (self.repo / ".git/jflow/3/outbox.jsonl").write_text("")
+                        second = self.conduct("--finding", finding_file, target=target)
+                        self.assertEqual(second.returncode, 1)
+                        self.assertIn(fid, second.stderr)
+                        self.assertIn("--finding", second.stderr)
+                        self.assert_digest_only_finding(fid, digest, (marker,), log, second.stdout, second.stderr)
+                        if mode == "github":
+                            (self.repo / ".git/jflow/3/outbox.jsonl").write_text("")
+                    else:
+                        (self.tmp / "scenario.json").write_text(json.dumps(dict(base_scenario, hold=["fix"])))
+                        proc = self.popen("--finding", finding_file, target=target)
+                        self.held_step()
+                        os.kill(proc.pid, signal.SIGTERM)
+                        out, err = proc.communicate(timeout=60)
+                        self.assertEqual(proc.returncode, 143, err)
+                        self.assert_digest_only_finding(fid, digest, (marker,), log, out, err)
+                    (self.tmp / "scenario.json").write_text(json.dumps(base_scenario))
+                    calls_before = len(self.calls())
+                    plain = self.conduct(target=target)
+                    self.assertEqual(plain.returncode, 1)
+                    self.assertIn(fid, plain.stderr)
+                    self.assertIn("--finding", plain.stderr)
+                    self.assertEqual(len(self.calls()), calls_before)
+
+    def test_acknowledged_finding_refuses_mismatch_and_lock_contention(self):
+        """#43 row 3: while an unfinished acknowledged finding waits for resubmission, a non-matching --finding report
+        is refused before any write, and lock contention on a matching resubmission exits 1 without writing text."""
+        checks = [["PROVED", "WAITING"]] * 4
+        self.fixture(constraints="- Gate: deploy to staging", checks=checks)
+        self.assertEqual(self.conduct().returncode, 2)
+        orig_marker = "Provider account: account-check43-orig"
+        report = f"Fix the date parser.\n{orig_marker}\n"
+        digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+        fid = f"F-{digest[:12]}"
+        same_file = self.finding(report, "same.md")
+        (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks, "exit": {"fix": {
+            "commit": True, "text": "failed after committing"}}}))
+        self.assertEqual(self.conduct("--finding", same_file).returncode, 1)
+        (findings_path,) = list((self.tmp / "state").rglob("findings.jsonl"))
+        before_bytes = findings_path.read_text(encoding="utf-8")
+        calls_before = len(self.calls())
+        other_marker = "Provider account: account-check43-other"
+        other_report = f"Fix a different bug.\n{other_marker}\n"
+        other_fid = f"F-{hashlib.sha256(other_report.encode('utf-8')).hexdigest()[:12]}"
+        for label, bad_text in (("different report", other_report), ("whitespace edit", report + " "),
+                                ("crlf bytes", report.replace("\n", "\r\n"))):
+            with self.subTest(label):
+                bad_path = self.tmp / "other.md"
+                bad_path.write_bytes(bad_text.encode("utf-8"))
+                res = self.conduct("--finding", str(bad_path))
+                self.assertEqual(res.returncode, 1)
+                self.assertIn(fid, res.stderr)
+                self.assertIn("--finding", res.stderr)
+                self.assertNotIn(other_marker, res.stdout + res.stderr)
+                self.assertEqual(findings_path.read_text(encoding="utf-8"), before_bytes)
+                self.assertNotIn(other_fid, findings_path.read_text(encoding="utf-8"))
+                self.assertNotIn(other_marker, findings_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(self.calls()), calls_before)
+        lock_path = self.repo / ".git/jflow" / SLUG / "conductor.lock"
+        fds = conductor.take_lock(lock_path, SLUG, self.repo)
+        try:
+            contended = self.conduct("--finding", same_file)
+        finally:
+            for fd in reversed(fds):
+                os.close(fd)
+        self.assertEqual(contended.returncode, 1)
+        self.assertIn("another conductor is running", contended.stderr)
+        self.assertEqual(findings_path.read_text(encoding="utf-8"), before_bytes)
+        for rec in self.finding_records():
+            self.assertNotIn("text", rec)
+        self.assertNotIn(orig_marker, findings_path.read_text(encoding="utf-8") + contended.stdout + contended.stderr)
+
+    def test_legacy_and_crash_acknowledged_finding_scrubbed_before_submission(self):
+        """#43 check-1 defects 1 and 2: a legacy acknowledged finding with raw text on disk is scrubbed on plain rerun
+        and still resumes on exact resubmission; a SIGKILL after finding-ack recovers and drops raw text before
+        refusing an unrelated --finding report without queuing it."""
+        with self.subTest("legacy upgrade"):
+            checks = [["PROVED", "WAITING"]] * 4
+            self.fixture(constraints="- Gate: deploy to staging", checks=checks)
+            self.assertEqual(self.conduct().returncode, 2)
+            marker = "Provider account: account-check43-legacy"
+            report = f"Fix parser.\n{marker}\n"
+            digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+            fid = f"F-{digest[:12]}"
+            same_file = self.finding(report, "legacy.md")
+            common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+            trust = (self.tmp / "state" / "conductor"
+                     / hashlib.sha256(str(common).encode("utf-8")).hexdigest()[:16] / f"file-{SLUG}")
+            trust.mkdir(parents=True, exist_ok=True)
+            (trust / "findings.jsonl").write_text(
+                json.dumps({"at": "2026-12-16T00:00:00+00:00", "event": "submitted", "id": fid, "text": report}) + "\n"
+                + json.dumps({"at": "2026-12-16T00:00:01+00:00", "event": "acknowledged", "id": fid}) + "\n",
+                encoding="utf-8",
+            )
+            log = self.repo / ".jflow" / SLUG / "run.jsonl"
+            plain = self.conduct()
+            self.assertEqual(plain.returncode, 1)
+            self.assertIn(fid, plain.stderr)
+            self.assertIn("--finding", plain.stderr)
+            self.assert_digest_only_finding(fid, digest, (marker,), log, plain.stdout, plain.stderr)
+            resumed = self.conduct("--finding", same_file)
+            self.assertEqual(resumed.returncode, 2, resumed.stderr)
+            self.assertEqual(len(self.resumed()), 1)
+            for rec in self.finding_records():
+                self.assertNotIn("text", rec)
+            self.assertNotIn(marker, (trust / "findings.jsonl").read_text(encoding="utf-8"))
+        with self.subTest("sigkill recovery before submission"):
+            self.setUp()
+            checks = [["PROVED", "WAITING"]] * 4
+            self.fixture(constraints="- Gate: deploy to staging", checks=checks)
+            self.assertEqual(self.conduct().returncode, 2)
+            marker = "Provider account: account-check43-crash"
+            report = f"Fix parser.\n{marker}\n"
+            digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+            fid = f"F-{digest[:12]}"
+            orig_file = self.finding(report, "orig.md")
+            (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks, "hold": ["fix"]}))
+            proc = self.popen("--finding", orig_file)
+            child = self.held_step()
+            try:
+                os.kill(proc.pid, signal.SIGKILL)
+                os.kill(child, signal.SIGKILL)
+            finally:
+                proc.communicate(timeout=30)
+            (self.tmp / "scenario.json").write_text(json.dumps({"checks": checks}))
+            other_marker = "Provider account: account-check43-unrelated"
+            other_report = f"Fix unrelated bug.\n{other_marker}\n"
+            other_fid = f"F-{hashlib.sha256(other_report.encode('utf-8')).hexdigest()[:12]}"
+            other_file = self.finding(other_report, "other.md")
+            calls_before = len(self.calls())
+            res = self.conduct("--finding", other_file)
+            log = self.repo / ".jflow" / SLUG / "run.jsonl"
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(fid, res.stderr)
+            self.assertIn("--finding", res.stderr)
+            self.assert_digest_only_finding(fid, digest, (marker, other_marker, other_fid), log, res.stdout, res.stderr)
+            self.assertEqual(len(self.calls()), calls_before)
 
     def test_finding_needs_the_builders_acknowledgement(self):
         """#40 check-9: a prompt lost in a pipe the adapter never read, or a builder that never acknowledges the id,
