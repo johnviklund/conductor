@@ -108,11 +108,50 @@ def update_finding(findings_path, fid, event, drop_text=False, **fields):
         items = _items(findings_path)
         for item in items:
             if drop_text and item.get("id") == fid:
+                if "sha256" not in item and isinstance(item.get("text"), str):
+                    item["sha256"] = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
                 item.pop("text", None)
         items.append(dict(fields, event=event, id=fid, at=_now()))
         tmp = findings_path.with_name(f"{findings_path.name}.{os.getpid()}.tmp")
         tmp.write_text("".join(json.dumps(i, sort_keys=True) + "\n" for i in items), encoding="utf-8")
         os.replace(tmp, findings_path)
+
+
+def submit_finding(findings_path, text):
+    """Queue text once under the findings lock, or match/refuse against an unfinished acknowledged finding.
+    Returns (action, fid, info):
+      - ('resubmit', fid, digest): exact SHA-256 match for an unfinished acknowledged finding (nothing written)
+      - ('conflict', acked_id, expected_digest): non-matching text while acked_id waits (nothing written)
+      - ('existing', fid, state): fid was already submitted, done or returned (nothing written)
+      - ('queued', fid, digest): appended new submitted record with sha256 and text
+    """
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    fid = f"F-{digest[:12]}"
+    with _locked(findings_path, fcntl.LOCK_EX):
+        items = _items(findings_path)
+        states, digests = {}, {}
+        for item in items:
+            iid = item.get("id")
+            if not iid:
+                continue
+            states[iid] = item.get("event")
+            if item.get("sha256"):
+                digests[iid] = item["sha256"]
+            elif isinstance(item.get("text"), str) and iid not in digests:
+                digests[iid] = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
+        acked = next((iid for iid, st in states.items() if st == "acknowledged"), None)
+        if acked is not None:
+            expected = digests.get(acked)
+            if fid == acked and expected and expected == digest:
+                return "resubmit", acked, digest
+            return "conflict", acked, expected
+        state = states.get(fid)
+        if state:
+            return "existing", fid, state
+        with findings_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"event": "submitted", "id": fid, "sha256": digest, "text": text, "at": _now()},
+                               sort_keys=True) + "\n")
+        return "queued", fid, digest
 
 
 def finding_state(findings_path, fid):
@@ -125,12 +164,32 @@ def finding_state(findings_path, fid):
 
 
 def pending_findings(findings_path):
-    """Findings not yet done or returned, oldest first, each with its text and whether the builder acknowledged it."""
-    items, state = read_jsonl(findings_path), {}
+    """Findings not yet done or returned, oldest first, with their sha256 digest and whether the builder acknowledged
+    each. Acknowledged findings keep only their digest on disk and omit text here."""
+    items, state, digests = read_jsonl(findings_path), {}, {}
     for item in items:
-        state[item.get("id")] = item.get("event")
-    return [dict(i, acknowledged=state[i.get("id")] == "acknowledged") for i in items
-            if i.get("event") == "submitted" and state.get(i.get("id")) in ("submitted", "acknowledged")]
+        iid = item.get("id")
+        if not iid:
+            continue
+        state[iid] = item.get("event")
+        if item.get("sha256"):
+            digests[iid] = item["sha256"]
+        elif isinstance(item.get("text"), str) and iid not in digests:
+            digests[iid] = hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
+    out, seen = [], set()
+    for item in items:
+        iid = item.get("id")
+        if not iid or iid in seen or state.get(iid) not in ("submitted", "acknowledged"):
+            continue
+        seen.add(iid)
+        acked = state[iid] == "acknowledged"
+        entry = dict(item, acknowledged=acked)
+        if iid in digests:
+            entry["sha256"] = digests[iid]
+        if acked:
+            entry.pop("text", None)
+        out.append(entry)
+    return out
 
 
 def append_decision(decisions_path, *, repo_id, nwo, target_id, spec_sha256, question_sha256,

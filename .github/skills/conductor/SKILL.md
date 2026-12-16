@@ -159,7 +159,9 @@ sees any lock file and `.jflow/<slug>/` stays clean.
   exits 1 at once, without waiting. That covers `--answer` reruns and both `#N` and the issue URL.
   Its stderr names the running conductor's `pid` and `started_at`, or says it is still starting. It writes no log line, touches no `outbox.jsonl` or temp
   folder, and runs no `jflow.py`, `git commit` or `git push`. A second start with `--finding` queues
-  the finding first, then exits 0 with the same names on stdout.
+  the finding first, then exits 0 with the same names on stdout, except while an unfinished
+  acknowledged finding waits for resubmission: a non-matching `--finding` or a lock-contended
+  resubmission exits 1 without writing finding text.
 - **Stopping it from outside.** Check that the lock is held, read `pid` from the file, and send
   `SIGTERM` to that pid alone, never to its process group. Conductor stops as *Stopping* under
   *ACP* says, exits 143 and releases the lock.
@@ -303,25 +305,37 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
 
 - **Queue.** Conductor saves the finding in its trusted state folder, `$XDG_STATE_HOME/conductor/` or
   `~/.local/state/conductor/`, outside the repo and `.git`. Its id is `F-` and the first 12 hex
-  digits of the text's SHA-256, so the same text is never queued twice. The submission changes no
-  code, spec, note or approval.
-- **Delivery.** When a conductor already runs on the run, the submission exits 0 and that conductor
-  sends the finding after its current step. Otherwise this invocation takes the run and sends it.
+  digits of the text's SHA-256, stored alongside the full 64-hex SHA-256 digest, so the same text is
+  never queued twice. The submission changes no code, spec, note or approval.
+- **Delivery.** When a conductor already runs on the run, a new finding queues and exits 0, and that
+  conductor sends it after its current step. Otherwise this invocation takes the run and sends it.
   Once a build has run, conductor sends each queued finding, oldest first, to the builder session as
   a `fix` step before it acts on `jflow.py next`.
 - **Acknowledgement.** The prompt asks the builder, before any work, to write the finding's id to
   the file `$CONDUCTOR_FINDING_ACK` names, `<git-dir>/jflow/<id>/finding-ack`, and to name the id in
   each commit that fixes it. Conductor counts a finding received only from its matching id in that
   file, never from a prompt it wrote to a pipe. It reads the file after the step, whatever its exit,
-  and again at the start of the next run, so an acknowledgement a crash left there still counts.
-- **Retry and resume.** A finding the builder never acknowledged stays queued, and the next run sends
-  it again with the same id; a step that ends without the acknowledgement stops with exit 1. A
-  finding acknowledged in a step that failed or was interrupted gets a resume prompt with the same
-  id, which tells the builder to look for work already done with `git log --grep=<id>` and do only
-  what is left. A finding is done once the step that has its acknowledgement ends cleanly.
+  and again at the start of the next run, so an acknowledgement a crash left there still counts. As
+  soon as a finding is acknowledged, conductor drops its raw text from `findings.jsonl` and keeps
+  only its id and full SHA-256 digest, so no quoted account or error detail survives a failed or
+  interrupted fix step on disk.
+- **Retry and resume.** A finding the builder never acknowledged stays queued with its text, and the
+  next run sends it again with the same id; a step that ends without the acknowledgement stops with
+  exit 1. When an acknowledged finding's fix fails, and on any later run without the matching
+  `--finding FILE`, conductor stops with exit 1 and prompts the coordinator to resubmit the original
+  finding report with `--finding FILE`. When the coordinator resubmits a report whose exact UTF-8
+  SHA-256 digest matches the unfinished finding, conductor keeps the text in memory only (never
+  writing it to `findings.jsonl`), sends a resume prompt with the same id telling the builder to look
+  for work already done with `git log --grep=<id>` and do only what is left, and marks the finding
+  `done` once the step ends cleanly. If the resumed fix fails or is interrupted again, no raw finding
+  text is left on disk. While an unfinished acknowledged finding waits for resubmission, a
+  non-matching `--finding FILE` is refused with exit 1 before anything is written to `findings.jsonl`,
+  and a matching resubmission while another conductor holds the run lock exits 1 without writing text
+  instead of claiming the running conductor will deliver it.
 - **Records.** `findings.jsonl` holds `submitted`, `acknowledged`, `done` and `returned` events, each
-  update an atomic rewrite under a lock file beside it. Once a finding is done or returned, its record
-  keeps the id and drops the text, which may quote errors or file names.
+  update an atomic rewrite under a lock file beside it. Once a finding is acknowledged, done or
+  returned, its records keep only the id and full SHA-256 digest and drop the text, which may quote
+  accounts, errors or file names.
 - **No authority.** A finding approves no wait point, raises no check limit, accepts nothing and
   changes no spec, and its prompt tells the builder so. When the builder still writes a `Yes:`,
   `Checks allowed:` or `Live done:` line or changes `spec.md` after a finding, conductor stops with
