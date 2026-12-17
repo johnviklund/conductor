@@ -1,6 +1,6 @@
 T4 live verification: FAIL, 2026-10-31
 Writer: GPT-6.1 Sol
-Trial repo: /home/john/conductor-trial
+Trial repo: ~/conductor-trial
 Trial HEAD: 77d49bdab2b3903398fcccfb19c9125fba29eb10
 
 Wrap transcript supplied by human:
@@ -12,7 +12,7 @@ Operator execute transcript, inspected in full via t3_thread_read activity:
 Review transcript, metadata and first messages read:
 <t3-thread://v2/235ac3f6-079c-486b-ae3f-e6d92de0cc6d/6665704a-f39f-4cf2-a311-6e8f9c47a7b0>
 
-Acceptance 1: partial. next-step.py trial --repo /home/john/conductor-trial --json
+Acceptance 1: partial. next-step.py trial --repo ~/conductor-trial --json
 returns phase done, and the standalone wrap thread prints a summary.
 The conductor itself did not drive the run to done or print that summary.
 Acceptance 2: FAIL. D1 Status is answered, but Answer is literally
@@ -26,8 +26,8 @@ the conductor activity. Project thread inventory shows user-created,
 parentless workflow threads. Review did use claude-sonnet-5-5, but it was
 started by the human with 'workflow review trial', not by the conductor.
 
-Observed setup gap: /home/john/.claude/skills/conductor was absent when
-checked on 2026-10-31; /home/john/.agents/skills/conductor existed.
+Observed setup gap: ~/.claude/skills/conductor was absent when
+checked on 2026-10-31; ~/.agents/skills/conductor existed.
 The original Claude conductor thread did not load conductor. Its first
 response said workflow needed an explicit workflow command, then its second
 turn loaded workflow and recorded D1. This is a failed conductor trial,

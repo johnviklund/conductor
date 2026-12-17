@@ -8,21 +8,21 @@ The preparation and human steps below are retained as the handoff record.
 ## Preparation
 
 The human approved a fresh trial after the first attempt failed verification.
-The completed first repo remains `/home/john/conductor-trial` at `77d49bdab2b3903398fcccfb19c9125fba29eb10`, with a clean tree.
+The completed first repo remains `~/conductor-trial` at `77d49bdab2b3903398fcccfb19c9125fba29eb10`, with a clean tree.
 Its evidence remains in `receipts/t4-trial-1-failed.txt`.
 
-The fresh repo is `/home/john/conductor-trial-2`, with local bare origin `/home/john/conductor-trial-2-origin.git`.
+The fresh repo is `~/conductor-trial-2`, with local bare origin `~/conductor-trial-2-origin.git`.
 Main is pushed at `c222f0e`. The fixture is restored from the original seed in a new repository with a valid new Base.
 It contains one passing default-greeting test, an unattended brief, waiting D1, and `review | Anthropic · Sonnet 5.5 | xhigh` in `.workflow/trial/routing.md`.
 
-Both `/home/john/.claude/skills/conductor` and `/home/john/.agents/skills/conductor` contain SKILL.md and route.py identical to this repo.
+Both `~/.claude/skills/conductor` and `~/.agents/skills/conductor` contain SKILL.md and route.py identical to this repo.
 Both have a sibling workflow/scripts/next-step.py. The Claude Code installation gap is repaired.
 These file checks prove installation, not runtime invocation. The fresh thread must actually load conductor.
 No live child or wake-up task has started in this retry.
 
 ## Human action
 
-1. Open a fresh T3 Code thread rooted at `/home/john/conductor-trial-2`.
+1. Open a fresh T3 Code thread rooted at `~/conductor-trial-2`.
 2. Send `conductor trial`. Verify that the agent reads the conductor skill and asks D1.
 3. Answer D1 with option a and your own words.
 4. Let that same conductor thread start the phases. Its dispatch lines must appear before child delegation.

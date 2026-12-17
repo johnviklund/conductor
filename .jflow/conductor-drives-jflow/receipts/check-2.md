@@ -1,15 +1,15 @@
 # check-2 @ 7b65ee7df545e23c585340fcc3e7cdb214ee32e8 · gpt-6.1-sol high
 | # | Verdict | Evidence |
 |---|---|---|
-| 1 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → build=claude-opus-5.5/medium; check=gpt-6.1-sol/high; next=null |
+| 1 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → build=claude-opus-5.5/medium; check=gpt-6.1-sol/high; next=null |
 | 2 | BROKEN | defect 1 |
-| 3 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → draft/gate/BLOCKED/cap stop; reruns start no CLI |
-| 4 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → notes-only Yes: gate commit; next stops for Yes: done |
-| 5 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → gpt-6-astra fallback logged; null fallback stops naming check |
+| 3 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → draft/gate/BLOCKED/cap stop; reruns start no CLI |
+| 4 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → notes-only Yes: gate commit; next stops for Yes: done |
+| 5 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → gpt-6-astra fallback logged; null fallback stops naming check |
 | 6 | BROKEN | defect 2 |
-| 7 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → starts/stops logged; summary identical without conductor lines |
-| 8 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → all seats use copilot -p with --model and --reasoning-effort |
-| 9 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Python 3.9.25 passes; imports are stdlib or local conductor |
+| 7 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → starts/stops logged; summary identical without conductor lines |
+| 8 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → all seats use copilot -p with --model and --reasoning-effort |
+| 9 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Python 3.9.25 passes; imports are stdlib or local conductor |
 | 10 | PROVED | `python3 .jflow/conductor-drives-jflow/drive.py router` → no workflow/next-step.py hits; skill describes jflow loop |
 | 11 | PROVED | `python3 .jflow/conductor-drives-jflow/drive.py live` → real Claude/Codex finish; next.step=null; receipt and conductor records exist; clean repo; no remote |
 

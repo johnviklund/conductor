@@ -1,15 +1,15 @@
 # check-4 @ 78e5c999325d924bdfc72c736269a4df0f734621 · gpt-6.1-sol high
 | # | Verdict | Evidence |
 |---|---|---|
-| 1 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 1,7: PASS test_unattended_run_and_log |
-| 2 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 2: PASS test_fix_resumes_builder |
-| 3 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 3: PASS test_human_stops |
-| 4 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 4: PASS test_answer_clears_only_its_point |
-| 5 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 5: PASS test_fallback |
+| 1 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 1,7: PASS test_unattended_run_and_log |
+| 2 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 2: PASS test_fix_resumes_builder |
+| 3 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 3: PASS test_human_stops |
+| 4 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 4: PASS test_answer_clears_only_its_point |
+| 5 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 5: PASS test_fallback |
 | 6 | BROKEN | defect 1 |
-| 7 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 1,7: PASS test_unattended_run_and_log |
-| 8 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 8: PASS test_copilot_for_both_vendors |
-| 9 | PROVED | `/home/john/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 -m unittest discover -s .github/skills/conductor/scripts/tests` → Ran 10 tests; OK; proof also verifies stdlib imports |
+| 7 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 1,7: PASS test_unattended_run_and_log |
+| 8 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 .jflow/conductor-drives-jflow/drive.py proof` → Rows 8: PASS test_copilot_for_both_vendors |
+| 9 | PROVED | `~/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 -m unittest discover -s .github/skills/conductor/scripts/tests` → Ran 10 tests; OK; proof also verifies stdlib imports |
 | 10 | PROVED | `python3 .jflow/conductor-drives-jflow/drive.py router` → Row 10: PASS no workflow/next-step.py hits; skill describes jflow loop |
 | 11 | PROVED | `python3 .jflow/conductor-drives-jflow/drive.py live` → Row 11: PASS real claude/codex; next.step=null; receipt and conductor records exist; clean repo; no remote |
 

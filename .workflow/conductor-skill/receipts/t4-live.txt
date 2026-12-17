@@ -1,6 +1,6 @@
 T4 live verification: PASS, 2026-10-31
 Writer: GPT-6.1 Sol
-Trial repo: /home/john/conductor-trial-2
+Trial repo: ~/conductor-trial-2
 Trial HEAD: e5a27da4b383ac70020712d5474d259172718dd3
 Conductor transcript:
 <t3-thread://v2/235ac3f6-079c-486b-ae3f-e6d92de0cc6d/74df7060-0d6f-453d-9503-077d59663b18>
