@@ -67,6 +67,42 @@ class ConductorTests(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
                               env=self.env).stdout.strip()
 
+    def hide_tool(self, *names):
+        """Hide only the named executables from self.env['PATH'] while keeping sibling tools like git usable."""
+        import shlex
+        import shutil
+        hidden = set(names)
+        if not hidden or "PATH" not in self.env:
+            return
+        shell = "/bin/sh" if os.access("/bin/sh", os.X_OK) else (shutil.which("sh") or "/bin/sh")
+        shadows, entries = {}, []
+        for entry in self.env["PATH"].split(os.pathsep):
+            directory = Path(entry) if entry else Path(".")
+            if not directory.is_dir() or not any(os.path.lexists(directory / name) for name in hidden):
+                entries.append(entry)
+                continue
+            key = os.path.abspath(directory)
+            if key not in shadows:
+                shadow = Path(tempfile.mkdtemp(dir=self.tmp, prefix="hide-tool-"))
+                with os.scandir(key) as it:
+                    for item in it:
+                        if item.name in hidden:
+                            continue
+                        try:
+                            if item.is_dir() or not os.access(item.path, os.X_OK):
+                                continue
+                        except OSError:
+                            continue
+                        wrapper = shadow / item.name
+                        fd = os.open(wrapper, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
+                        with os.fdopen(fd, "wb") as fh:
+                            # Exec the original path so invocation-relative wrappers keep their directory.
+                            fh.write(os.fsencode(f"#!{shell}\nexec {shlex.quote(item.path)} \"$@\"\n"))
+                            os.fchmod(fh.fileno(), 0o755)
+                shadows[key] = str(shadow)
+            entries.append(shadows[key])
+        self.env["PATH"] = os.pathsep.join(entries)
+
     def fixture(self, status="ready", constraints="", extra="", **scenario):
         (self.tmp / "scenario.json").write_text(json.dumps(scenario))
         self.repo.mkdir()
@@ -655,9 +691,8 @@ class ConductorTests(unittest.TestCase):
                 (self.tmp / "conductor.json").write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": {"google": "antigravity"}}))
                 self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
                 if case == "missing agy":
-                    # Leave out every PATH folder with an agy in it, the machine's real one included.
-                    self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
-                                                       if not (Path(d) / "agy").exists())
+                    # Hide only agy from PATH so git and sibling tools in the same folder stay usable.
+                    self.hide_tool("agy")
                 else:
                     (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
                 self.fixture(**scenario)
@@ -687,6 +722,9 @@ class ConductorTests(unittest.TestCase):
                     why = ("the CLI for gemini-4-neon is not installed" if case == "missing agy" else
                            "gemini-4-neon was refused")
                     self.assertEqual((line["reason"], line["to"]), (why, fallback["model"]))
+                    if case == "missing agy":
+                        self.assertIsNone(ends[0]["exit"])
+                        self.assertEqual(calls[0][0], "claude")
                     self.assertEqual(ends[1]["model"], fallback["model"])
                     self.assertEqual(ends[1]["exit"], 0)
 
@@ -1934,15 +1972,16 @@ class ConductorTests(unittest.TestCase):
             self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
             (self.tmp / "headless.json").write_text(json.dumps({"schema_version": 1, "transport": "headless",
                                                                 "clis": {"google": "antigravity"}}))
-            # Leave out every PATH folder with a claude in it, the machine's real one included.
+            # Hide only claude from PATH so git and sibling tools in the same folder stay usable.
             (self.bin / "claude").unlink()
             (self.bin / "agy").symlink_to(HERE / "fake_cli.py")
-            self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
-                                               if not (Path(d) / "claude").exists())
+            self.hide_tool("claude")
             self.fixture(checks=ALL_PROVED)
             result = self.conduct()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.lines("fallback")[0]["reason"], f"the CLI for {CLAUDE} is not installed")
+            self.assertIsNone(self.lines("end")[0]["exit"])
+            self.assertEqual(self.calls()[0][0], "agy")
             self.assert_usage(self.usage(), [("build", "fallback", None), ("check", None, None),
                                              ("done", "fallback", None)])
         with self.subTest("wait point"):
@@ -4146,6 +4185,102 @@ class ConductorTests(unittest.TestCase):
         for want in ("--actor", "--gate-label", "service_accounts", "gate_label", "fork pull request",
                      "Head-SHA freshness", "stale-head", "starter.json"):
             self.assertIn(want, skill_doc)
+
+    def test_hide_tool_path_layouts(self):
+        """#45 Row 2: hiding a missing CLI keeps git and sibling tools usable across shared-with-git,
+        shared-with-wrapped-git, separate-directory, and absent-tool PATH layouts without executing any canary
+        or requiring real accounts."""
+        configs = (
+            ("agy", "gemini-4-neon", "google", "claude", CLAUDE, "anthropic"),
+            ("claude", CLAUDE, "anthropic", "agy", "gemini-4-neon", "google"),
+        )
+        real_git, real_sh = shutil.which("git"), shutil.which("sh")
+        self.assertTrue(real_git and real_sh)
+        for target, primary_model, primary_vendor, fallback_cli, fallback_model, fallback_vendor in configs:
+            for layout in ("shared with git", "shared with wrapped git", "separate dir", "absent"):
+                with self.subTest(target=target, layout=layout):
+                    self.setUp()
+                    (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
+                        "model": primary_model, "vendor": primary_vendor, "effort": "high", "fallback": {
+                            "model": fallback_model, "vendor": fallback_vendor, "effort": "medium",
+                            "fallback": None}}}}))
+                    (self.tmp / "conductor.json").write_text(json.dumps({
+                        "schema_version": 1, "transport": "headless", "clis": {"google": "antigravity"}}))
+                    self.env["JFLOW_CONFIG"] = str(self.tmp / "jflow.json")
+
+                    fake_bin = self.tmp / "fake-bin"
+                    fake_bin.mkdir()
+                    for tool in (fallback_cli, "codex"):
+                        (fake_bin / tool).symlink_to(HERE / "fake_cli.py")
+
+                    def write_exe(path, body):
+                        path.write_text(body)
+                        path.chmod(0o755)
+
+                    if layout == "shared with wrapped git":
+                        pkg_dir = self.tmp / "pkg"
+                        sys_dir, libexec_dir = pkg_dir / "bin", pkg_dir / "libexec"
+                        sys_dir.mkdir(parents=True)
+                        libexec_dir.mkdir()
+                        (libexec_dir / "git").symlink_to(real_git)
+                        write_exe(sys_dir / "git", f'#!{real_sh}\nexec "${{0%/*}}/../libexec/git" "$@"\n')
+                    else:
+                        sys_dir = self.tmp / "sys-bin"
+                        sys_dir.mkdir()
+                        (sys_dir / "git").symlink_to(real_git)
+                    for sys_tool, resolved in (("env", shutil.which("env")), ("python3", sys.executable),
+                                               ("sh", real_sh)):
+                        if resolved:
+                            (sys_dir / sys_tool).symlink_to(resolved)
+
+                    canary_log = self.tmp / "canary.log"
+                    canary_code = ("#!/usr/bin/env python3\nimport pathlib, sys\n"
+                                   f"pathlib.Path({str(canary_log)!r}).write_text('ran')\nsys.exit(99)\n")
+
+                    path_dirs = [str(fake_bin)]
+                    if layout in ("shared with git", "shared with wrapped git"):
+                        write_exe(sys_dir / target, canary_code)
+                        keep_dir = sys_dir
+                        path_dirs.append(str(sys_dir))
+                    elif layout == "separate dir":
+                        canary_dir = self.tmp / "canary-bin"
+                        canary_dir.mkdir()
+                        write_exe(canary_dir / target, canary_code)
+                        keep_dir = canary_dir
+                        path_dirs.extend([str(canary_dir), str(sys_dir)])
+                    else:
+                        keep_dir = sys_dir
+                        path_dirs.append(str(sys_dir))
+                    write_exe(keep_dir / "keep-tool", "#!/usr/bin/env python3\nprint('ok')\n")
+
+                    self.env["PATH"] = os.pathsep.join(path_dirs)
+                    if layout == "absent":
+                        self.assertIsNone(shutil.which(target, path=self.env["PATH"]))
+                    else:
+                        self.assertIsNotNone(shutil.which(target, path=self.env["PATH"]))
+                    self.assertEqual(subprocess.run(["git", "--version"], capture_output=True, text=True,
+                                                    env=self.env).returncode, 0)
+
+                    self.hide_tool(target)
+                    self.assertIsNone(shutil.which(target, path=self.env["PATH"]))
+                    self.assertIsNotNone(shutil.which("git", path=self.env["PATH"]))
+                    self.assertIsNotNone(shutil.which("keep-tool", path=self.env["PATH"]))
+                    self.assertEqual(subprocess.run(["keep-tool"], check=True, capture_output=True, text=True,
+                                                    env=self.env).stdout.strip(), "ok")
+
+                    self.fixture(checks=ALL_PROVED)
+                    result = self.conduct("--config", str(self.tmp / "conductor.json"))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(canary_log.exists(), f"canary {target} ran in {layout} layout")
+                    (line,) = self.lines("fallback")
+                    self.assertEqual((line["reason"], line["to"]),
+                                     (f"the CLI for {primary_model} is not installed", fallback_model))
+                    ends = self.lines("end")
+                    self.assertIsNone(ends[0]["exit"])
+                    self.assertEqual((ends[1]["model"], ends[1]["exit"]), (fallback_model, 0))
+                    calls = self.calls()
+                    self.assertEqual(calls[0][0], fallback_cli)
+                    self.assertNotIn(target, [c[0] for c in calls])
 
 
 if __name__ == "__main__":
