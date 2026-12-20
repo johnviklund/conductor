@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-20 · #45 · hide missing CLIs from PATH without dropping git or breaking git wrappers · gemini-4-neon
+- Added `ConductorTests.hide_tool` in `test_conductor.py` so `test_antigravity` and `test_usage_fallback_and_wait_point` hide only the targeted CLI from `PATH` with thin `sh` `exec` forwarders that keep `git` and invocation-relative `../libexec/git` wrappers usable, and added `test_hide_tool_path_layouts` covering shared-with-git, shared-with-wrapped-git, separate-directory, and absent-tool layouts for both `agy` and `claude` without real accounts or running canaries.
+- Commits: 6e1a144, 349d632
+- jflow: 5 sessions · 1 fix rounds · 3 rows · 0 accepted · check 1 defects · net code +0 · tests +135 · docs +0
+
 ## 2026-12-16 · #43 · conductor drops raw finding text on acknowledgement and resumes from exact SHA-256 resubmission · gemini-4-neon
 - When a builder acknowledges a finding, conductor strips `text` from `findings.jsonl` and keeps only the finding id and full 64-hex SHA-256 digest, scrubbing legacy acknowledged records as well. After a failed or interrupted fix, conductor stops with exit 1 until the coordinator resubmits an exact UTF-8 byte match with `--finding FILE`, keeps the resubmitted text in memory only while resuming without duplicating commits, and refuses non-matching or lock-contended submissions without writing text. Documented in `SKILL.md`, with file- and GitHub-mode tests. One `[edge]` defect stays open: after a `SIGKILL` following `finding-ack` while another run holds `checkout.lock`, contention skips acknowledgement recovery and queues an unrelated report.
 - Commits: df68df3, f87a43d
