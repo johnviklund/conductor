@@ -69,24 +69,38 @@ class ConductorTests(unittest.TestCase):
 
     def hide_tool(self, *names):
         """Hide only the named executables from self.env['PATH'] while keeping sibling tools like git usable."""
+        import shlex
+        import shutil
         hidden = set(names)
         if not hidden or "PATH" not in self.env:
             return
+        shell = "/bin/sh" if os.access("/bin/sh", os.X_OK) else (shutil.which("sh") or "/bin/sh")
         shadows, entries = {}, []
         for entry in self.env["PATH"].split(os.pathsep):
             directory = Path(entry) if entry else Path(".")
             if not directory.is_dir() or not any(os.path.lexists(directory / name) for name in hidden):
                 entries.append(entry)
                 continue
-            real = os.path.realpath(directory)
-            if real not in shadows:
+            key = os.path.abspath(directory)
+            if key not in shadows:
                 shadow = Path(tempfile.mkdtemp(dir=self.tmp, prefix="hide-tool-"))
-                with os.scandir(real) as it:
+                with os.scandir(key) as it:
                     for item in it:
-                        if item.name not in hidden:
-                            (shadow / item.name).symlink_to(item.path)
-                shadows[real] = str(shadow)
-            entries.append(shadows[real])
+                        if item.name in hidden:
+                            continue
+                        try:
+                            if item.is_dir() or not os.access(item.path, os.X_OK):
+                                continue
+                        except OSError:
+                            continue
+                        wrapper = shadow / item.name
+                        fd = os.open(wrapper, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
+                        with os.fdopen(fd, "wb") as fh:
+                            # Exec the original path so invocation-relative wrappers keep their directory.
+                            fh.write(os.fsencode(f"#!{shell}\nexec {shlex.quote(item.path)} \"$@\"\n"))
+                            os.fchmod(fh.fileno(), 0o755)
+                shadows[key] = str(shadow)
+            entries.append(shadows[key])
         self.env["PATH"] = os.pathsep.join(entries)
 
     def fixture(self, status="ready", constraints="", extra="", **scenario):
@@ -4174,13 +4188,16 @@ class ConductorTests(unittest.TestCase):
 
     def test_hide_tool_path_layouts(self):
         """#45 Row 2: hiding a missing CLI keeps git and sibling tools usable across shared-with-git,
-        separate-directory, and absent-tool PATH layouts without executing any canary or requiring real accounts."""
+        shared-with-wrapped-git, separate-directory, and absent-tool PATH layouts without executing any canary
+        or requiring real accounts."""
         configs = (
             ("agy", "gemini-4-neon", "google", "claude", CLAUDE, "anthropic"),
             ("claude", CLAUDE, "anthropic", "agy", "gemini-4-neon", "google"),
         )
+        real_git, real_sh = shutil.which("git"), shutil.which("sh")
+        self.assertTrue(real_git and real_sh)
         for target, primary_model, primary_vendor, fallback_cli, fallback_model, fallback_vendor in configs:
-            for layout in ("shared with git", "separate dir", "absent"):
+            for layout in ("shared with git", "shared with wrapped git", "separate dir", "absent"):
                 with self.subTest(target=target, layout=layout):
                     self.setUp()
                     (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {"build": {
@@ -4196,10 +4213,23 @@ class ConductorTests(unittest.TestCase):
                     for tool in (fallback_cli, "codex"):
                         (fake_bin / tool).symlink_to(HERE / "fake_cli.py")
 
-                    sys_dir = self.tmp / "sys-bin"
-                    sys_dir.mkdir()
-                    for sys_tool, resolved in (("git", shutil.which("git")), ("env", shutil.which("env")),
-                                               ("python3", sys.executable), ("sh", shutil.which("sh"))):
+                    def write_exe(path, body):
+                        path.write_text(body)
+                        path.chmod(0o755)
+
+                    if layout == "shared with wrapped git":
+                        pkg_dir = self.tmp / "pkg"
+                        sys_dir, libexec_dir = pkg_dir / "bin", pkg_dir / "libexec"
+                        sys_dir.mkdir(parents=True)
+                        libexec_dir.mkdir()
+                        (libexec_dir / "git").symlink_to(real_git)
+                        write_exe(sys_dir / "git", f'#!{real_sh}\nexec "${{0%/*}}/../libexec/git" "$@"\n')
+                    else:
+                        sys_dir = self.tmp / "sys-bin"
+                        sys_dir.mkdir()
+                        (sys_dir / "git").symlink_to(real_git)
+                    for sys_tool, resolved in (("env", shutil.which("env")), ("python3", sys.executable),
+                                               ("sh", real_sh)):
                         if resolved:
                             (sys_dir / sys_tool).symlink_to(resolved)
 
@@ -4207,12 +4237,8 @@ class ConductorTests(unittest.TestCase):
                     canary_code = ("#!/usr/bin/env python3\nimport pathlib, sys\n"
                                    f"pathlib.Path({str(canary_log)!r}).write_text('ran')\nsys.exit(99)\n")
 
-                    def write_exe(path, body):
-                        path.write_text(body)
-                        path.chmod(0o755)
-
                     path_dirs = [str(fake_bin)]
-                    if layout == "shared with git":
+                    if layout in ("shared with git", "shared with wrapped git"):
                         write_exe(sys_dir / target, canary_code)
                         keep_dir = sys_dir
                         path_dirs.append(str(sys_dir))
@@ -4232,6 +4258,8 @@ class ConductorTests(unittest.TestCase):
                         self.assertIsNone(shutil.which(target, path=self.env["PATH"]))
                     else:
                         self.assertIsNotNone(shutil.which(target, path=self.env["PATH"]))
+                    self.assertEqual(subprocess.run(["git", "--version"], capture_output=True, text=True,
+                                                    env=self.env).returncode, 0)
 
                     self.hide_tool(target)
                     self.assertIsNone(shutil.which(target, path=self.env["PATH"]))
