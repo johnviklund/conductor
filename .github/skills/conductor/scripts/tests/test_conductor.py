@@ -1752,6 +1752,10 @@ class ConductorTests(unittest.TestCase):
         ):
             with self.subTest(case):
                 self.setUp()
+                if case == "sandboxed":
+                    slirp = self.bin / "slirp4netns"
+                    slirp.write_text("#!/bin/sh\nexit 0\n")
+                    slirp.chmod(0o755)
                 self.acp_config(clis={"anthropic": "copilot", "openai": "copilot"}, sandbox=sandbox)
                 (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {
                     seat: {"model": build, "vendor": "anthropic", "effort": "medium", "fallback": None}
