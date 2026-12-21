@@ -563,6 +563,14 @@ def acp_launch(cli, seat, box):
     if cli == "codex":
         config = {"model": model, "model_reasoning_effort": effort, "default_permissions": "conductor",
                   "permissions": {"conductor": codex_profile(box)}, **({"features": {"network_proxy": True}} if on else {})}
+        local_ep = box.get("local_endpoint")
+        if local_ep:
+            config.update(
+                model_provider="conductor_local",
+                model_providers={"conductor_local": {"name": "conductor_local", "base_url": local_ep,
+                                                     "wire_api": "responses", "requires_openai_auth": False}},
+                openai_base_url=local_ep,
+            )
         return [ACP_BIN[cli]], None, {"CODEX_CONFIG": json.dumps(config), "INITIAL_AGENT_MODE": CODEX_MODE}
     if cli == "copilot":
         return ["copilot", "--acp", *(["--sandbox"] if on else [])], None, {}
@@ -570,9 +578,17 @@ def acp_launch(cli, seat, box):
 
 
 def codex_overrides(box):
-    """The -c flags that put Codex in conductor's permission profile."""
-    return ["-c", 'default_permissions="conductor"', *(["-c", "features.network_proxy=true"] if box["enabled"] else []),
-            "-c", "permissions.conductor=" + toml_inline(codex_profile(box))]
+    """The -c flags that put Codex in conductor's permission profile and optional local-only provider."""
+    flags = ["-c", 'default_permissions="conductor"', *(["-c", "features.network_proxy=true"] if box["enabled"] else []),
+             "-c", "permissions.conductor=" + toml_inline(codex_profile(box))]
+    local_ep = box.get("local_endpoint")
+    if local_ep:
+        provider = {"name": "conductor_local", "base_url": local_ep, "wire_api": "responses",
+                    "requires_openai_auth": False}
+        flags += ["-c", 'model_provider="conductor_local"',
+                  "-c", "model_providers.conductor_local=" + toml_inline(provider),
+                  "-c", "openai_base_url=" + toml_string(local_ep)]
+    return flags
 
 
 def codex_wrapper(path, codex, box):
@@ -1029,7 +1045,7 @@ class Conductor:
                 policy_mod.check_config_path_trusted(
                     self.config_path, self.repo, self.git_dir, self.common_git_dir
                 )
-            return policy_mod.verify_seat_route(
+            return policy_mod.verify_seat_binding(
                 self.active_policy, self.config, seat, cli,
                 config_path=self.config_path, base_env=os.environ,
             )
@@ -1037,7 +1053,7 @@ class Conductor:
             self.log_policy_denial(denial, for_step=n["step"])
             raise Stop(1, str(denial))
 
-    def probe(self, n, cli, seat, route_env=None):
+    def probe(self, n, cli, seat, route_binding=None):
         """Check, before any build work, that a commit made in this seat's shell reaches the step's record: the CLI
         runs one disposable commit through the launch, sandbox and hook a step gets, in a throwaway repo in the git
         dir, so this branch, its reflog, the checkout and the ledger never see it, whatever git routing the caller's
@@ -1049,7 +1065,7 @@ class Conductor:
         before = self.tree()
         self.count += 1
         out, self.reason = self.logs / f"{self.count}-probe.out", None
-        box, env, _ = self.launch(n, cli, "", route_env=route_env)
+        box, env, _ = self.launch(n, cli, "", route_binding=route_binding)
         clean = {k: v for k, v in os.environ.items() if k not in GIT_ROUTING}
         for key in GIT_ROUTING:
             env.pop(key, None)
@@ -1089,7 +1105,7 @@ class Conductor:
             return code, REFUSED
         return code, f"its session made no probe commit, exit {code}{self.why()}"
 
-    def build_unfit(self, n, cli, seat, meta, route_env=None):
+    def build_unfit(self, n, cli, seat, meta, route_binding=None):
         """Why build must pass over this seat before its prompt, or None: with different_vendors true, a seat whose
         code would leave no check seat on another vendor that maps to a CLI; then one whose commits the attribution
         probe cannot credit to it. A missing CLI or a refused model passes here, so the build attempt meets it and
@@ -1099,7 +1115,7 @@ class Conductor:
             vendors = {self.vendor_of(m, strict=False) for m in models} | {seat["vendor"]}
             if not [s for s, _ in self.check_chain(vendors)[1] if self.config["clis"].get(s["vendor"])]:
                 return f"{seat['model']} would leave no check seat on another vendor with a CLI to check its code"
-        code, failed = self.probe(n, cli, seat, route_env=route_env)
+        code, failed = self.probe(n, cli, seat, route_binding=route_binding)
         if code is None or failed == REFUSED:
             return None
         self.log("attribution", result="fail" if failed else "pass", **({"reason": failed} if failed else {}),
@@ -1704,7 +1720,7 @@ class Conductor:
         return effects
 
     def attempt(self, n, cli, seat, prompt, session_id=None, fallback=False, answer_ctx=None, step_meta=None,
-                route_env=None):
+                route_binding=None):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output. fallback: the
         seat is a fallback seat, which its usage record says whatever --selection-policy is."""
         step_name = "answer" if answer_ctx else n["step"]
@@ -1740,7 +1756,7 @@ class Conductor:
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
         out, self.reason = self.logs / f"{self.count}-{n['step']}.out", None
-        box, env, prompt = self.launch(n, cli, prompt, route_env=route_env)
+        box, env, prompt = self.launch(n, cli, prompt, route_binding=route_binding)
         # Active time is the CLI's run alone: stage, sync, next, Jev and a human's wait point all fall outside it.
         hooks, record = self.step_hooks(env)
         started, load_failed = time.monotonic(), False
@@ -1807,12 +1823,15 @@ class Conductor:
             self.record_answer_effects(answer_ctx, file_effects)
         return code, text, load_failed
 
-    def launch(self, n, cli, prompt, route_env=None):
+    def launch(self, n, cli, prompt, route_binding=None):
         """The sandbox and environment step n's CLI starts in, and the prompt with the sandbox's note added."""
         box, env = self.box, dict(os.environ)
         env.pop("JFLOW_TRUSTED_DECISIONS", None)
+        route_env, local_ep = route_binding if route_binding else ({}, None)
         if route_env:
             env.update(route_env)
+        if local_ep and cli == "codex":
+            box = dict(box, local_endpoint=local_ep)
         if box["enabled"]:
             env["CONDUCTOR_SANDBOX"] = "1"
         if self.gh:
@@ -2022,9 +2041,9 @@ class Conductor:
             fallback = prev.get("selection_policy") == "fallback"
         if n["session"] == "builder":
             if prev and prev["session_id"]:
-                route_env = self.enforce_seat_policy(n, prev["cli"], seat)
+                binding = self.enforce_seat_policy(n, prev["cli"], seat)
                 code, text, load_failed = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback,
-                                                       answer_ctx=answer_ctx, step_meta=step_meta, route_env=route_env)
+                                                       answer_ctx=answer_ctx, step_meta=step_meta, route_binding=binding)
                 if code == 0:
                     return
                 # Over ACP, a failed session/load happens before session/prompt is ever sent, so pre-existing
@@ -2053,14 +2072,14 @@ class Conductor:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
                 raise Stop(1, f"conductor config maps no CLI to vendor {seat['vendor']}")
-            route_env = self.enforce_seat_policy(n, cli, seat)
-            why = self.build_unfit(n, cli, seat, step_meta or {}, route_env=route_env) if n["step"] == "build" else None
+            binding = self.enforce_seat_policy(n, cli, seat)
+            why = self.build_unfit(n, cli, seat, step_meta or {}, route_binding=binding) if n["step"] == "build" else None
             if why:
                 unfit.append(why)
             else:
-                route_env = self.enforce_seat_policy(n, cli, seat)
+                binding = self.enforce_seat_policy(n, cli, seat)
                 code, text, _ = self.attempt(n, cli, seat, prompt, fallback=fallback,
-                                             answer_ctx=answer_ctx, step_meta=step_meta, route_env=route_env)
+                                             answer_ctx=answer_ctx, step_meta=step_meta, route_binding=binding)
                 if code == 0:
                     return
                 if code is not None and not REJECTED.search(text):
@@ -2623,10 +2642,11 @@ def acp_select_options(client, cli, seat, session_id, result):
     return "thought_level" in options
 
 
-def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root, route_env=None):
+def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root, route_binding=None):
     """Run a read-only ACP handshake for one seat (initialize, session/new, Codex mode check, model and
     thought_level selection) and close without session/prompt. Return (ok, detail, has_effort)."""
     env = dict(base_env)
+    route_env, local_ep = route_binding if route_binding else ({}, None)
     if route_env:
         env.update(route_env)
     if gh:
@@ -2634,7 +2654,7 @@ def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root, route_env=
     if cli == "antigravity":
         for key in AGY_STRIP_ENV:
             env.pop(key, None)
-    probe_box = box
+    probe_box = dict(box, local_endpoint=local_ep) if (local_ep and cli == "codex") else box
     if cli == "codex":
         codex = shutil.which("codex", path=env.get("PATH"))
         if not codex:
@@ -2783,13 +2803,13 @@ def preflight(a):
     probe_decisions = {}
     for key, probe in probes.items():
         try:
-            route_env = policy_mod.verify_seat_route(
+            binding = policy_mod.verify_seat_binding(
                 active_policy, config, probe, probe["cli"],
                 config_path=config_path, base_env=env,
             )
-            probe_decisions[key] = (None, route_env)
+            probe_decisions[key] = (None, binding)
         except policy_mod.PolicyDenial as denial:
-            probe_decisions[key] = (denial, {})
+            probe_decisions[key] = (denial, None)
 
     fmt = lambda items: ", ".join(items) if items else "(none)"
     jev = config["jev"]
@@ -2907,7 +2927,7 @@ def preflight(a):
             cli, model, effort = probe["cli"], probe["model"], probe["effort"]
             tag = f"probe {cli} / {model} / {effort} [{', '.join(probe['labels'])}]"
             fail_level = "FAIL" if probe["primary"] else "WARN"
-            denial, route_env = probe_decisions[key]
+            denial, binding = probe_decisions[key]
             if denial is not None:
                 record(fail_level, f"{tag}: skipped ({denial})")
                 continue
@@ -2930,7 +2950,7 @@ def preflight(a):
                     record(fail_level, f"{tag}: skipped ACP probe ({slirp_err})")
                     continue
                 ok, detail, has_effort = probe_acp_seat(idx, cli, probe, repo, box, env, gh, tmp_root,
-                                                        route_env=route_env)
+                                                        route_binding=binding)
                 if not ok:
                     record(fail_level, f"{tag}: {detail}")
                 elif not has_effort:
@@ -3083,8 +3103,8 @@ def measure(a):
         c.init_policy(persist=False)
         for cli, seat in seats:
             n = {"step": "build", "n": None, "role": "builder"}
-            route_env = c.enforce_seat_policy(n, cli, seat)
-            code, why = c.probe(n, cli, seat, route_env=route_env)
+            binding = c.enforce_seat_policy(n, cli, seat)
+            code, why = c.probe(n, cli, seat, route_binding=binding)
             why = "its CLI is not installed" if code is None else why
             c.log("attribution", result="fail" if why else "pass", **({"reason": why} if why else {}),
                   **{"for": "measure", "model": seat["model"], "effort": seat["effort"]})

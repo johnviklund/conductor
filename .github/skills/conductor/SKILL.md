@@ -97,12 +97,15 @@ policy, standalone defaults apply unchanged.
   `permissions.git_push` is false, conductor stops with exit 1 before any GitHub or push call.
 - **Bound local routes.** When `permissions.hosted_agents` is false, every primary, fallback,
   resumed, and probe call requires a matching entry in the host config's `routes` map with
-  `local_only: true`, a loopback `endpoint` URL, and a matching CLI destination binding via
-  `endpoint_env` or `env`. Each CLI requires its own destination variable matching `endpoint`:
-  `ANTHROPIC_BASE_URL` for `claude`, `OPENAI_BASE_URL` or `OPENAI_API_BASE` for `codex`,
-  `COPILOT_API_URL` for `copilot`, and `GEMINI_API_BASE` or `GOOGLE_GEMINI_BASE_URL` for
-  `antigravity`. Optional `cli` and `models` fields bind the route further. Before every call,
-  conductor re-reads the host config routes, checks loopback resolution, sends a no-redirect
+  `local_only: true` and a loopback `endpoint` URL, bound in the form the real CLI honors. `claude`
+  requires `ANTHROPIC_BASE_URL` matching `endpoint` via `endpoint_env` or `env`. `copilot` requires
+  `COPILOT_PROVIDER_BASE_URL` matching `endpoint` via `endpoint_env` or `env`, with
+  `COPILOT_PROVIDERS_CONFIG` unset. `codex` ignores `OPENAI_API_BASE` and `OPENAI_BASE_URL`, so
+  conductor binds `codex` routes itself through `-c model_provider="conductor_local"`,
+  `model_providers.conductor_local`, `openai_base_url`, and `CODEX_CONFIG`, and rejects `endpoint_env`
+  on `codex` routes. `antigravity` has no local-only provider override and is always denied when
+  `hosted_agents` is false. Optional `cli` and `models` fields bind the route further. Before every
+  call, conductor re-reads the host config routes, checks loopback resolution, sends a no-redirect
   loopback verification probe, verifies the CLI destination binding matches `endpoint`, and checks
   that child proxy and provider base-URL variables stay on loopback. An unbound local route, a
   hosted fallback, or a local endpoint that redirects to a non-local target exits 1 with zero probe

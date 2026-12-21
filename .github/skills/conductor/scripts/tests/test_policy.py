@@ -358,7 +358,7 @@ class PolicyTests(unittest.TestCase):
             routes = {
                 "local": {
                     "local_only": True, "cli": "codex", "models": ["local-coder"],
-                    "endpoint": endpoint, "endpoint_env": "OPENAI_BASE_URL",
+                    "endpoint": endpoint,
                 },
             }
             clis = {"local": "codex", "openai": "codex"}
@@ -371,18 +371,22 @@ class PolicyTests(unittest.TestCase):
             self.write_config({"schema_version": 1, "transport": "headless", "clis": clis, "routes": routes})
             self.file_fixture(checks=checks, reject=list(reject))
             pol = self.write_policy({"schema_version": 1, "permissions": {"hosted_agents": False}})
-            return state, pol
+            return state, pol, endpoint
 
-        # 3a. Control: bound local primary + bound local checker completes end-to-end.
+        # 3a. Control: bound local primary + bound local checker completes end-to-end with real codex config binding.
         with self.subTest("bound local control passes"):
-            _, pol = setup_local_seats(local_check=True)
+            _, pol, endpoint = setup_local_seats(local_check=True)
             r = self.conduct("--policy", str(pol))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertGreaterEqual(len(self.calls()), 3)
+            calls = self.calls()
+            self.assertGreaterEqual(len(calls), 3)
+            codex_call = next(c for c in calls if c[0] == "codex")
+            self.assertIn('model_provider="conductor_local"', codex_call)
+            self.assertTrue(any(f'base_url="{endpoint}"' in arg for arg in codex_call), codex_call)
 
         # 3b. Denied hosted fallback: primary model rejected -> fallback to hosted openai exits 1, 0 fallback calls.
         with self.subTest("denied hosted fallback"):
-            _, pol = setup_local_seats(reject=["local-coder"], local_check=True)
+            _, pol, _ = setup_local_seats(reject=["local-coder"], local_check=True)
             r = self.conduct("--policy", str(pol))
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             all_calls = self.calls("argv.jsonl") + self.calls("probe.jsonl")
@@ -392,7 +396,7 @@ class PolicyTests(unittest.TestCase):
 
         # 3c. Redirected local target: local endpoint redirects to hosted URL -> exits 1, 0 probe or step calls.
         with self.subTest("hosted HTTP redirect"):
-            state, pol = setup_local_seats(local_check=True)
+            state, pol, _ = setup_local_seats(local_check=True)
             state["redirect"] = "https://hosted.invalid/v1"
             r = self.conduct("--policy", str(pol))
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -404,26 +408,43 @@ class PolicyTests(unittest.TestCase):
 
         # 3d. Ambient proxy/base-URL redirect to hosted host -> exits 1, 0 probe or step calls.
         with self.subTest("hosted proxy env redirect"):
-            _, pol = setup_local_seats(local_check=True)
+            _, pol, _ = setup_local_seats(local_check=True)
             r = self.conduct("--policy", str(pol), env_extra={"HTTPS_PROXY": "http://hosted.invalid:8080"})
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertEqual(self.calls("probe.jsonl"), [])
             self.assertEqual(self.calls("argv.jsonl"), [])
 
-        # 3e. Unbound local route (no CLI destination env binding) -> exits 1, 0 probe or step calls.
-        with self.subTest("unbound local route missing cli env binding"):
-            _, pol = setup_local_seats(local_check=True)
-            cfg_path = Path(self.env["CONDUCTOR_CONFIG"])
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            cfg["routes"]["local"].pop("endpoint_env", None)
-            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-            r = self.conduct("--policy", str(pol))
-            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertEqual(self.calls("probe.jsonl"), [])
-            self.assertEqual(self.calls("argv.jsonl"), [])
-            denials = self.conductor_lines(event="policy-denied")
-            self.assertEqual(denials[-1]["capability"], "hosted_agents")
-            self.assertIn("bind", denials[-1]["reason"])
+        # 3e. Real CLI destination binding matrix: ignored env vars and hosted-only CLIs are denied.
+        with self.subTest("cli destination binding matrix"):
+            _, _, endpoint = setup_local_seats(local_check=True)
+            ceiling = policy_mod.validate_policy({"schema_version": 1, "permissions": {"hosted_agents": False}})
+            cases = (
+                ("codex OPENAI_API_BASE denied", "codex", {"endpoint_env": "OPENAI_API_BASE"}, {}, False),
+                ("codex OPENAI_BASE_URL denied", "codex", {"endpoint_env": "OPENAI_BASE_URL"}, {}, False),
+                ("codex config-bound allowed", "codex", {}, {}, True),
+                ("copilot COPILOT_API_URL denied", "copilot", {"endpoint_env": "COPILOT_API_URL"}, {}, False),
+                ("copilot COPILOT_PROVIDER_BASE_URL allowed", "copilot", {"endpoint_env": "COPILOT_PROVIDER_BASE_URL"}, {}, True),
+                ("copilot COPILOT_PROVIDERS_CONFIG denied", "copilot", {"endpoint_env": "COPILOT_PROVIDER_BASE_URL"},
+                 {"COPILOT_PROVIDERS_CONFIG": "/tmp/providers.json"}, False),
+                ("claude unbound denied", "claude", {}, {}, False),
+                ("claude ANTHROPIC_BASE_URL allowed", "claude", {"endpoint_env": "ANTHROPIC_BASE_URL"}, {}, True),
+                ("antigravity hosted-only denied", "antigravity", {"endpoint_env": "GEMINI_API_BASE"}, {}, False),
+            )
+            for label, cli, route_extra, base_env, want_ok in cases:
+                with self.subTest(label):
+                    cfg = {"clis": {"local": cli}, "routes": {"local": {
+                        "local_only": True, "cli": cli, "endpoint": endpoint, **route_extra}}}
+                    if want_ok:
+                        env_out, local_ep = policy_mod.verify_seat_binding(
+                            ceiling, cfg, {"vendor": "local", "model": "local-coder"}, cli, base_env=base_env)
+                        self.assertEqual(local_ep, endpoint)
+                        if cli == "codex":
+                            self.assertEqual(env_out, {})
+                    else:
+                        with self.assertRaises(policy_mod.PolicyDenial) as ctx:
+                            policy_mod.verify_seat_binding(
+                                ceiling, cfg, {"vendor": "local", "model": "local-coder"}, cli, base_env=base_env)
+                        self.assertEqual(ctx.exception.capability, "hosted_agents")
 
     # ------------------------------------------------------------------ Row 4
 

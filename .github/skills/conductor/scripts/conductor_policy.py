@@ -38,13 +38,17 @@ PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https
 BASE_URL_ENV_VARS = (
     "OPENAI_BASE_URL", "OPENAI_API_BASE", "ANTHROPIC_BASE_URL",
     "GEMINI_API_BASE", "GOOGLE_GEMINI_BASE_URL", "COPILOT_API_URL",
+    "COPILOT_PROVIDER_BASE_URL",
 )
+# Only environment bindings actually honored by each real CLI.
+# Codex ignores OPENAI_API_BASE and OPENAI_BASE_URL and is bound via conductor's -c / CODEX_CONFIG overrides.
+# Antigravity (agy) has no local-only provider override and is always treated as hosted.
 CLI_ENDPOINT_ENVS = {
     "claude": ("ANTHROPIC_BASE_URL",),
-    "codex": ("OPENAI_BASE_URL", "OPENAI_API_BASE"),
-    "copilot": ("COPILOT_API_URL",),
-    "antigravity": ("GEMINI_API_BASE", "GOOGLE_GEMINI_BASE_URL"),
+    "copilot": ("COPILOT_PROVIDER_BASE_URL",),
 }
+CONFIG_BOUND_CLIS = frozenset({"codex"})
+HOSTED_ONLY_CLIS = frozenset({"antigravity"})
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 DENY_REASONS = {
     "hosted_agents": "hosted agents are denied by policy",
@@ -510,19 +514,19 @@ def _canonical_endpoint(url):
     return (parsed.scheme.lower(), (parsed.hostname or "").lower(), port, parsed.path or "/", parsed.query)
 
 
-def verify_seat_route(policy, config, seat, cli, *, config_path=None, base_env=None):
-    """Enforce sandbox capability and hosted vs bound local-only route before every CLI call.
-    Returns a dict of route environment variables to merge into the child process environment.
-    """
+def _resolve_verified_local_route(policy, config, seat, cli, *, config_path=None, base_env=None):
+    """Verify sandbox enforcement and local-only route binding; return (extra_env, local_endpoint_or_None)."""
     check_cli_sandbox_enforcement(cli, policy)
     vendor = seat["vendor"]
     routes = config.get("routes") or {}
     if policy is None or policy["permissions"]["hosted_agents"]:
         route = routes.get(vendor)
-        return _route_env(route) if isinstance(route, dict) else {}
+        return (_route_env(route) if isinstance(route, dict) else {}), None
 
     # Hosted agents are denied: re-read host config routes if present, require bound local_only route,
-    # verify its local destination, and require an effective CLI destination env binding matching endpoint.
+    # verify its local destination, and require a binding the real CLI honors.
+    if cli in HOSTED_ONLY_CLIS:
+        raise PolicyDenial("hosted_agents", "cli has no local-only destination binding")
     live_routes = _reload_routes_from_config(config_path, routes, config.get("clis") or {})
     route = live_routes.get(vendor)
     if not isinstance(route, dict) or not route.get("local_only"):
@@ -540,22 +544,47 @@ def verify_seat_route(policy, config, seat, cli, *, config_path=None, base_env=N
     for val in extra_env.values():
         if URL_SCHEME_RE.match(val.strip()):
             _parse_loopback_url(val, reason_non_local="local route environment points to non-local destination")
-    cli_vars = CLI_ENDPOINT_ENVS.get(cli, ())
-    bound_vars = [v for v in cli_vars if extra_env.get(v, "").strip()]
-    if not bound_vars:
-        raise PolicyDenial("hosted_agents", "local route does not bind cli destination")
-    expected_ep = _canonical_endpoint(endpoint)
     merged_env = dict(os.environ if base_env is None else base_env)
     merged_env.update(extra_env)
     for var in (*PROXY_ENV_VARS, *BASE_URL_ENV_VARS):
         val = merged_env.get(var, "").strip()
         if val:
             _parse_loopback_url(val, reason_non_local="local route environment points to non-local destination")
+
+    if cli in CONFIG_BOUND_CLIS:
+        if route.get("endpoint_env"):
+            raise PolicyDenial("hosted_agents", "local route does not bind cli destination")
+        return extra_env, endpoint
+
+    cli_vars = CLI_ENDPOINT_ENVS.get(cli, ())
+    bound_vars = [v for v in cli_vars if extra_env.get(v, "").strip()]
+    if not bound_vars:
+        raise PolicyDenial("hosted_agents", "local route does not bind cli destination")
+    if cli == "copilot" and merged_env.get("COPILOT_PROVIDERS_CONFIG", "").strip():
+        raise PolicyDenial("hosted_agents", "local route environment overrides cli destination")
+    expected_ep = _canonical_endpoint(endpoint)
     for var in cli_vars:
         val = merged_env.get(var, "").strip()
         if val and _canonical_endpoint(val) != expected_ep:
             raise PolicyDenial("hosted_agents", "local route destination binding mismatch")
+    return extra_env, endpoint
+
+
+def verify_seat_route(policy, config, seat, cli, *, config_path=None, base_env=None):
+    """Enforce sandbox capability and hosted vs bound local-only route before every CLI call.
+    Returns a dict of route environment variables to merge into the child process environment.
+    """
+    extra_env, _ = _resolve_verified_local_route(
+        policy, config, seat, cli, config_path=config_path, base_env=base_env,
+    )
     return extra_env
+
+
+def verify_seat_binding(policy, config, seat, cli, *, config_path=None, base_env=None):
+    """Return (route_env, local_endpoint) after enforcing sandbox capability and local-only route binding."""
+    return _resolve_verified_local_route(
+        policy, config, seat, cli, config_path=config_path, base_env=base_env,
+    )
 
 
 def _route_env(route):
