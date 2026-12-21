@@ -310,12 +310,24 @@ class Acp:
 
 
 def find_jflow(explicit):
+    if explicit is not None:
+        if explicit:
+            path = Path(os.path.join(os.getcwd(), explicit))
+            if path.is_file():
+                return path
+        raise Stop(1, f"--jflow does not point to a file: {explicit or '<empty>'}")
+    env_path = os.environ.get("CONDUCTOR_JFLOW")
+    if env_path is not None and env_path != "":
+        path = Path(os.path.join(os.getcwd(), env_path))
+        if path.is_file():
+            return path
+        raise Stop(1, f"CONDUCTOR_JFLOW does not point to a file: {env_path}")
     here = Path(__file__).absolute().parents[2]
-    for path in [explicit, os.environ.get("CONDUCTOR_JFLOW"), here / "jflow/scripts/jflow.py",
+    for path in [here / "jflow/scripts/jflow.py",
                  SKILL.parent / "jflow/scripts/jflow.py",
                  *(Path.home() / d / "skills/jflow/scripts/jflow.py" for d in (".claude", ".agents", ".codex", ".copilot"))]:
-        if path and Path(path).is_file():
-            return Path(path)
+        if path.is_file():
+            return path
     raise Stop(1, "cannot find jflow's scripts/jflow.py; pass --jflow or set CONDUCTOR_JFLOW")
 
 

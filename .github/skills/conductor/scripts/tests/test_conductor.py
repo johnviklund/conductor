@@ -1262,8 +1262,8 @@ class ConductorTests(unittest.TestCase):
         self.assertTrue(all("--sandbox" in c for c in self.calls()))
         path.write_text(json.dumps({"schema_version": 1, "transport": "headless", "clis": {"openai": "copilot"},
                                     "sandbox": {"allowed_hosts": ["example.com"]}}))
-        self.env["PATH"] = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep)
-                                           if not (Path(d) / "slirp4netns").exists())
+        # Hide only slirp4netns from PATH so git and sibling tools in the same folder stay usable.
+        self.hide_tool("slirp4netns")
         self.git("reset", "-q", "--hard", self.git("log", "--format=%H", "--grep", "^spec$"))
         calls = len(self.calls())
         result = self.conduct("--config", str(path))
@@ -1752,6 +1752,10 @@ class ConductorTests(unittest.TestCase):
         ):
             with self.subTest(case):
                 self.setUp()
+                if case == "sandboxed":
+                    slirp = self.bin / "slirp4netns"
+                    slirp.write_text("#!/bin/sh\nexit 0\n")
+                    slirp.chmod(0o755)
                 self.acp_config(clis={"anthropic": "copilot", "openai": "copilot"}, sandbox=sandbox)
                 (self.tmp / "jflow.json").write_text(json.dumps({"schema_version": 1, "seats": {
                     seat: {"model": build, "vendor": "anthropic", "effort": "medium", "fallback": None}

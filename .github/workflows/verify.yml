@@ -1,0 +1,32 @@
+name: verify
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out conductor
+        uses: actions/checkout@v4
+        with:
+          path: conductor
+
+      - name: Check out pinned j-skills
+        uses: actions/checkout@v4
+        with:
+          repository: johnviklund/j-skills
+          ref: 6c49497c863fea6f4cf75afa465ca648e7f5ea60
+          path: j-skills
+          sparse-checkout: |
+            .github/skills/jflow
+
+      - name: Run Conductor verification
+        working-directory: conductor
+        run: python3 .github/skills/conductor/scripts/verify.py --jflow ../j-skills/.github/skills/jflow/scripts/jflow.py
