@@ -2662,8 +2662,8 @@ def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root, route_bind
         ctmp = tmp_root / f"probe-{idx}-tmp"
         ctmp.mkdir()
         env["TMPDIR"] = str(ctmp)
-        if box["enabled"]:
-            probe_box = dict(box, write=box["write"] + [env["TMPDIR"]])
+        if probe_box["enabled"]:
+            probe_box = dict(probe_box, write=probe_box["write"] + [env["TMPDIR"]])
     elif cli == "copilot":
         chome = tmp_root / f"probe-{idx}-copilot"
         if box["enabled"]:

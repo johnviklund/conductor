@@ -699,6 +699,34 @@ class PolicyTests(unittest.TestCase):
             for marker in markers:
                 self.assertNotIn(marker, r_chk.stdout + r_chk.stderr)
 
+        # 6c. --check --policy with ACP, sandbox enabled, hosted_agents=false, and Codex local route keeps local binding.
+        with self.subTest("check --policy acp codex local binding with sandbox"):
+            self.setUp()
+            self.file_fixture(checks=ALL_PROVED)
+            endpoint, hits = self.start_local_route_stub({"redirect": None})
+            self.write_config({
+                "schema_version": 1, "transport": "acp",
+                "sandbox": {"enabled": True},
+                "routes": {"openai": {"local_only": True, "cli": "codex", "endpoint": endpoint}},
+            })
+            pol = self.write_policy({
+                "schema_version": 1,
+                "permissions": {"hosted_agents": False},
+                "sandbox": {"required": True},
+            })
+            r_chk = self.run_check(SLUG, "--policy", str(pol))
+            starts = [r for r in self.calls("acp.jsonl") if r.get("bin") == "codex-acp" and "env" in r]
+            self.assertTrue(starts, r_chk.stdout + r_chk.stderr)
+            self.assertEqual(len(hits), len(starts))
+            for r in starts:
+                cfg = json.loads(r["env"]["CODEX_CONFIG"])
+                self.assertEqual(cfg.get("model_provider"), "conductor_local")
+                self.assertEqual(cfg["model_providers"]["conductor_local"]["base_url"], endpoint)
+                self.assertEqual(cfg.get("openai_base_url"), endpoint)
+                self.assertEqual(cfg["permissions"]["conductor"]["filesystem"].get(r["env"]["TMPDIR"]), "write")
+                self.assertIn('model_provider="conductor_local"', r["wrapper"])
+                self.assertIn(endpoint, r["wrapper"])
+
 
 if __name__ == "__main__":
     unittest.main()
