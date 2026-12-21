@@ -1,5 +1,10 @@
 # Worklog — bounded, rolling, newest first; points into git, never a source of truth.
 
+## 2026-12-21 · #55 · conductor verification script, strict find_jflow, slirp4netns stub, and pinned CI workflow · gemini-4-neon
+- Added `.github/skills/conductor/scripts/verify.py` (documented in `AGENTS.md`) to check JFlow compatibility for `seat` and `next --json --meta`, run an offline standalone fixture through build and independent check, report executed integration and skipped counts, and fail when zero integration tests execute while allowing optional skips. Updated `find_jflow` in `conductor.py` to reject broken `--jflow` or `CONDUCTOR_JFLOW` paths without `HOME` fallback, added a test-only `slirp4netns` stub inside `test_acp_copilot`, and added `.github/workflows/verify.yml` with sibling checkouts for Conductor and `johnviklund/j-skills` pinned at `6c49497c863fea6f4cf75afa465ca648e7f5ea60`.
+- Commits: eb12963
+- jflow: 3 sessions · 0 fix rounds · 7 rows · 0 accepted · check clean · net code +312 · tests +253 · docs +6
+
 ## 2026-12-20 · #45 · hide missing CLIs from PATH without dropping git or breaking git wrappers · gemini-4-neon
 - Added `ConductorTests.hide_tool` in `test_conductor.py` so `test_antigravity` and `test_usage_fallback_and_wait_point` hide only the targeted CLI from `PATH` with thin `sh` `exec` forwarders that keep `git` and invocation-relative `../libexec/git` wrappers usable, and added `test_hide_tool_path_layouts` covering shared-with-git, shared-with-wrapped-git, separate-directory, and absent-tool layouts for both `agy` and `claude` without real accounts or running canaries.
 - Commits: 6e1a144, 349d632
