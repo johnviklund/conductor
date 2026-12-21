@@ -42,7 +42,7 @@ Done when the script exits. Report its last line to the human as it stands:
 From a terminal, alias the script as `conductor`. Only one conductor runs on a run at a time, as
 *Is it running?* below says.
 
-Four optional flags control usage metadata, steering identity, and Kanban gate labels:
+Five optional flags control usage metadata, steering identity, Kanban gate labels, and caller policy:
 
 - `--lane LANE` names the lane the run belongs to, such as `jflow`. It must be one non-empty line
   that does not look like a secret. Without it, the records have no `lane`.
@@ -53,9 +53,64 @@ Four optional flags control usage metadata, steering identity, and Kanban gate l
   *Steering guard* below says. It must be one non-empty line that does not look like a secret.
 - `--gate-label LABEL` names the GitHub issue label synced on exit 2 human stops, overriding
   `labels.gate_label`. It must be one non-empty line that does not look like a secret.
+- `--policy FILE` loads a versioned JSON policy file outside the repository and `.git`, as
+  *Caller policy* below says.
 
 A bad value for any of these flags exits 1 before any step runs. The error never repeats a
 secret-like value.
+
+## Caller policy
+
+A trusted caller can cap what one run may reach with `--policy FILE`. Without a saved or supplied
+policy, standalone defaults apply unchanged.
+
+```json
+{
+  "schema_version": 1,
+  "permissions": {
+    "hosted_agents": true,
+    "jev": true,
+    "github": true,
+    "git_push": true
+  },
+  "sandbox": {
+    "required": false,
+    "allowed_hosts": null,
+    "allow_write": null,
+    "deny_read": [],
+    "allow_unix_sockets": null,
+    "allow_local_unix_sockets": true
+  }
+}
+```
+
+- **Trust and persistence.** `--policy FILE` must lie outside the repository, its `.git` folder, and
+  the common git folder, after resolving symlinks. Conductor rejects `--policy` under any sandbox
+  context marker and rejects a `--config` file inside the repository or `.git` while a policy is
+  active. On a run, conductor persists the validated policy in its host-only state folder as
+  `policy.json`. On resume, an omitted `--policy` keeps the saved ceiling, an equal or tighter
+  `--policy` updates it, and any looser `--policy` exits 1 with zero calls. Repo or `.git` files
+  never override a saved policy.
+- **Permissions and unknown keys.** Conductor rejects unknown keys or unknown permissions before any
+  data leaves. Built-in CLIs count as hosted by default. When `permissions.jev` is false, conductor
+  skips Jev with zero requests and exits 2 for the human. When `permissions.github` or
+  `permissions.git_push` is false, conductor stops with exit 1 before any GitHub or push call.
+- **Bound local routes.** When `permissions.hosted_agents` is false, every primary, fallback,
+  resumed, and probe call requires a matching entry in the host config's `routes` map with
+  `local_only: true` and a loopback `endpoint` URL. Optional `cli`, `models`, `endpoint_env`, and
+  `env` fields bind the route further. Before every call, conductor re-reads the host config routes,
+  checks loopback DNS resolution, sends a no-redirect loopback verification probe, and verifies
+  child proxy and provider base-URL variables stay on loopback. A hosted fallback or a local
+  endpoint that redirects to a non-local target exits 1 with zero probe or step calls.
+- **Sandbox intersection.** Policy sandbox ceilings intersect with host sandbox settings across all
+  calls. `required: true` or any policy sandbox ceiling enables the sandbox even when host config
+  disables it, intersects `allowed_hosts`, `allow_write`, and `allow_unix_sockets`, unions
+  `deny_read`, and intersects `allow_local_unix_sockets`. `claude`, `codex`, and `copilot` enforce
+  these limits. `antigravity` cannot enforce policy sandbox limits, so conductor exits 1 with zero
+  launches.
+- **Safe denial logs.** Every denial writes a `policy-denied` record to `conductor.jsonl` or
+  `run.jsonl` with only a safe `capability` and conductor-authored `reason`, and prints only that
+  safe summary to stderr. No denial logs payloads, file paths, URLs, secrets, or accounts.
 
 ## Preflight check
 
@@ -63,11 +118,11 @@ Run `--check` before the first unattended run on a repo or host to catch setup m
 sending a prompt:
 
 ```bash
-python3 <this skill's folder>/scripts/conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE]
+python3 <this skill's folder>/scripts/conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE] [--policy FILE]
 ```
 
 `--check` is read-only. It never sends `session/prompt`, runs the attribution probe, writes to
-GitHub, edits repo or git files, takes `conductor.lock`, or writes `conductor.jsonl` or `run.jsonl`.
+GitHub, edits repo or git files, takes `conductor.lock`, writes `policy.json`, or writes `conductor.jsonl` or `run.jsonl`. With `--policy FILE` or a saved policy for the target slug, `--check` validates the policy read-only, skips denied seat probes and denied `gh auth status` checks, and exits 1 when a primary seat or policy check is denied.
 It places temporary Codex
 wrappers, Codex `TMPDIR` folders, isolated `COPILOT_HOME` folders, and stderr logs in one temp
 folder and deletes that folder before exit. It never touches `~/.copilot`,
