@@ -3,8 +3,8 @@
 
   conductor.py <slug|#N|issue URL> [--repo DIR] [--config FILE] [--jflow FILE] [--answer TEXT] [--events json]
                [--lane LANE] [--selection-policy incumbent|challenger|fallback|manual]
-               [--actor ACTOR] [--gate-label LABEL] [--finding FILE]
-  conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE]
+               [--actor ACTOR] [--gate-label LABEL] [--finding FILE] [--policy FILE]
+  conductor.py --check [slug|#N|issue URL] [--repo DIR] [--config FILE] [--jflow FILE] [--policy FILE]
 
 Standard library only, Python 3.9+. Exits 0 when nothing is next, 2 when the human decides, 1 on an error, and
 130 or 143 after SIGINT or SIGTERM. claude, codex, copilot and agy steps run over ACP, the Agent Client Protocol,
@@ -47,6 +47,7 @@ SKILL = Path(__file__).resolve().parents[1]
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import conductor_guards as guards  # noqa: E402
+import conductor_policy as policy_mod  # noqa: E402
 CLIS = ("claude", "codex", "copilot", "antigravity")
 # Step log folders older than this many days go on any run, whichever run made them.
 LOG_DAYS = 7
@@ -393,6 +394,7 @@ def load_config(explicit):
     config = json.loads((SKILL / "config.json").read_text(encoding="utf-8"))
     config.setdefault("labels", {"gate_label": None})
     config.setdefault("steering", {"service_accounts": []})
+    config.setdefault("routes", {})
     path = explicit or os.environ.get("CONDUCTOR_CONFIG")
     if path:
         try:
@@ -401,7 +403,7 @@ def load_config(explicit):
             raise Stop(1, f"{path}: cannot read valid config JSON")
         if not isinstance(data, dict) or data.get("schema_version") != 1:
             raise Stop(1, f"{path}: needs schema_version 1")
-        for key in ("clis", "jev", "sandbox", "labels", "steering"):
+        for key in ("clis", "jev", "sandbox", "labels", "steering", "routes"):
             if key in data and not isinstance(data[key], dict):
                 raise Stop(1, f"{path}: {key} must be an object")
             config[key].update(data.get(key, {}))
@@ -445,6 +447,9 @@ def load_config(explicit):
         err = validate_single_line("steering.service_accounts", item)
         if err:
             raise Stop(1, err)
+    route_err = policy_mod.validate_routes(config["routes"], config["clis"])
+    if route_err:
+        raise Stop(1, route_err)
     return config
 
 
@@ -558,6 +563,14 @@ def acp_launch(cli, seat, box):
     if cli == "codex":
         config = {"model": model, "model_reasoning_effort": effort, "default_permissions": "conductor",
                   "permissions": {"conductor": codex_profile(box)}, **({"features": {"network_proxy": True}} if on else {})}
+        local_ep = box.get("local_endpoint")
+        if local_ep:
+            config.update(
+                model_provider="conductor_local",
+                model_providers={"conductor_local": {"name": "conductor_local", "base_url": local_ep,
+                                                     "wire_api": "responses", "requires_openai_auth": False}},
+                openai_base_url=local_ep,
+            )
         return [ACP_BIN[cli]], None, {"CODEX_CONFIG": json.dumps(config), "INITIAL_AGENT_MODE": CODEX_MODE}
     if cli == "copilot":
         return ["copilot", "--acp", *(["--sandbox"] if on else [])], None, {}
@@ -565,9 +578,17 @@ def acp_launch(cli, seat, box):
 
 
 def codex_overrides(box):
-    """The -c flags that put Codex in conductor's permission profile."""
-    return ["-c", 'default_permissions="conductor"', *(["-c", "features.network_proxy=true"] if box["enabled"] else []),
-            "-c", "permissions.conductor=" + toml_inline(codex_profile(box))]
+    """The -c flags that put Codex in conductor's permission profile and optional local-only provider."""
+    flags = ["-c", 'default_permissions="conductor"', *(["-c", "features.network_proxy=true"] if box["enabled"] else []),
+             "-c", "permissions.conductor=" + toml_inline(codex_profile(box))]
+    local_ep = box.get("local_endpoint")
+    if local_ep:
+        provider = {"name": "conductor_local", "base_url": local_ep, "wire_api": "responses",
+                    "requires_openai_auth": False}
+        flags += ["-c", 'model_provider="conductor_local"',
+                  "-c", "model_providers.conductor_local=" + toml_inline(provider),
+                  "-c", "openai_base_url=" + toml_string(local_ep)]
+    return flags
 
 
 def codex_wrapper(path, codex, box):
@@ -664,6 +685,7 @@ class Conductor:
         git_dir, common = self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir",
                                    "--git-common-dir").splitlines()
         self.gh = github_mode(a.slug, self.repo)
+        self.git_dir = str(Path(git_dir).resolve())
         self.common_git_dir = str(Path(common).resolve())
         self.target_id = str(int(issue[1] or issue[2])) if issue else a.slug
         # GitHub mode keeps no .jflow/ files on the branch: the log sits in the git dir, beside jflow's drive.py.
@@ -679,6 +701,11 @@ class Conductor:
         self.trusted_starter_path = self.trust_dir / "starter.json"
         self.contributions_path = self.trust_dir / "contributions.jsonl"
         self.findings_path = self.trust_dir / "findings.jsonl"
+        self.policy_path = self.trust_dir / "policy.json"
+        self.policy_arg = getattr(a, "policy", None)
+        raw_cfg = a.config or os.environ.get("CONDUCTOR_CONFIG")
+        self.config_path = os.path.join(os.getcwd(), os.path.expanduser(raw_cfg)) if raw_cfg else None
+        self.active_policy = None
         self.starter_path = state / "starter.json"
         self.run = state if self.gh else self.repo / ".jflow" / a.slug
         # First of all the run's writes, so a refused second conductor changes nothing.
@@ -700,32 +727,45 @@ class Conductor:
             # Only queue on lock contention; when we acquire the locks, drive() recovers crash-left acknowledgements
             # before accepting a new finding. A matching resubmission stays in memory only, so contention exits 1.
             if isinstance(e, Stop) and getattr(a, "finding_text", None) is not None:
+                if self.policy_arg is not None:
+                    try:
+                        policy_mod.resolve_policy(
+                            self.policy_arg, self.policy_path, repo=self.repo, git_dir=self.git_dir,
+                            common_git_dir=self.common_git_dir, sandbox_marker=sandbox_context_marker(),
+                            persist=False,
+                        )
+                    except policy_mod.PolicyDenial as denial:
+                        raise Stop(1, str(denial))
                 queued, _ = self.submit_finding(a.finding_text)
                 if queued:
                     raise Stop(0, f"{queued} {e.reason}. A running conductor delivers each queued finding to the "
                                   "builder after its current step; otherwise the next conductor run does.")
             raise
         self.lock = tuple(acquired)
-        self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
-        self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
-        gate_label = getattr(a, "gate_label", None)
-        if gate_label is None:
-            gate_label = self.config["labels"]["gate_label"]
-        self.gate_label = gate_label.strip() if gate_label is not None else None
-        self._gh_target = None
-        # The git dir and the common dir are the same folder outside a linked worktree.
-        self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}),
-                                  common if common != git_dir else None)
-        self.outbox = self.run / "outbox.jsonl"  # jflow.py's queue of GitHub writes, beside its snapshot.json
-        self.sync_context_path = self.run / "sync-context.json"
-        prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
-        self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
-        self.count, self.jev_approved, self.done = 0, set(), False
-        self.live_builder, self._chains, self.reason = None, None, None
-        self.ack_path = state / "finding-ack"  # where a builder acknowledges a finding by its id
-        self.finding_text = getattr(a, "finding_text", None)
-        self.queued_finding = None
-        self.provided_finding = None  # (fid, sha256, text) kept in memory only, never written for resubmission
+        try:
+            self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
+            self.jflow = find_jflow(a.jflow)
+            self._config_arg = a.config
+            self._gate_label_arg = getattr(a, "gate_label", None)
+            self._sandbox_git_dirs = (sorted({git_dir, common}), common if common != git_dir else None)
+            self.config, self.box, self.gate_label = None, None, None
+            if self.policy_arg is None and not self.policy_path.exists():
+                self._load_host_config()
+            self._gh_target = None
+            self.outbox = self.run / "outbox.jsonl"  # jflow.py's queue of GitHub writes, beside its snapshot.json
+            self.sync_context_path = self.run / "sync-context.json"
+            prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
+            self.logs = Path(tempfile.mkdtemp(prefix=f"conductor-{self.run.name}-"))
+            self.count, self.jev_approved, self.done = 0, set(), False
+            self.live_builder, self._chains, self.reason = None, None, None
+            self.ack_path = state / "finding-ack"  # where a builder acknowledges a finding by its id
+            self.finding_text = getattr(a, "finding_text", None)
+            self.queued_finding = None
+            self.provided_finding = None  # (fid, sha256, text) kept in memory only, never written for resubmission
+        except BaseException:
+            for fd in reversed(self.lock):
+                os.close(fd)
+            raise
 
     @staticmethod
     def git(repo, *args):
@@ -945,7 +985,75 @@ class Conductor:
             chain, depth = chain["fallback"], depth + 1
         return seats, [(s, d) for s, d in seats if s["vendor"] not in contributors]
 
-    def probe(self, n, cli, seat):
+    def log_policy_denial(self, denial, *, for_step=None, extra=None):
+        """Log a policy denial with safe capability and reason only: never payloads, paths, secrets, or accounts."""
+        fields = {"capability": denial.capability, "reason": denial.reason}
+        if for_step:
+            fields["for"] = for_step
+        if extra:
+            fields.update(extra)
+        self.log("policy-denied", **fields)
+
+    def _load_host_config(self):
+        """Load host conductor config, gate label, and base sandbox policy for this repo."""
+        self.config = load_config(self._config_arg)
+        gate_label = self._gate_label_arg if self._gate_label_arg is not None else self.config["labels"]["gate_label"]
+        self.gate_label = gate_label.strip() if gate_label is not None else None
+        # The git dir and the common dir are the same folder outside a linked worktree.
+        git_dirs, common_dir = self._sandbox_git_dirs
+        self.box = sandbox_policy(self.config, self.repo, git_dirs, common_dir)
+
+    def init_policy(self, persist=True):
+        """Load saved host-only policy and optional --policy FILE, validate host config safely, and intersect sandbox."""
+        if self.policy_arg is None and not self.policy_path.exists():
+            return
+        try:
+            candidate = policy_mod.resolve_policy(
+                self.policy_arg, self.policy_path, repo=self.repo, git_dir=self.git_dir,
+                common_git_dir=self.common_git_dir, sandbox_marker=sandbox_context_marker(),
+                persist=False,
+            )
+            if candidate is not None:
+                policy_mod.check_config_path_trusted(
+                    self.config_path, self.repo, self.git_dir, self.common_git_dir
+                )
+            try:
+                self._load_host_config()
+            except Stop:
+                raise policy_mod.PolicyDenial("policy", "host config is invalid")
+            if persist and self.policy_arg is not None and candidate is not None:
+                guards.atomic_write_json(self.policy_path, candidate)
+            self.active_policy = candidate
+        except policy_mod.PolicyDenial as denial:
+            self.log_policy_denial(denial, for_step="policy")
+            raise Stop(1, str(denial))
+        if self.active_policy is not None:
+            self.box = policy_mod.intersect_sandbox(self.box, self.active_policy)
+
+    def require_permission(self, capability, *, for_step=None, extra=None):
+        """Enforce a named permission; fail closed on unknown capabilities or policy denial."""
+        try:
+            policy_mod.require_permission(self.active_policy, capability)
+        except policy_mod.PolicyDenial as denial:
+            self.log_policy_denial(denial, for_step=for_step, extra=extra)
+            raise Stop(1, str(denial))
+
+    def enforce_seat_policy(self, n, cli, seat):
+        """Re-verify sandbox enforcement and bound local-only destination before every probe or step call."""
+        try:
+            if self.active_policy is not None:
+                policy_mod.check_config_path_trusted(
+                    self.config_path, self.repo, self.git_dir, self.common_git_dir
+                )
+            return policy_mod.verify_seat_binding(
+                self.active_policy, self.config, seat, cli,
+                config_path=self.config_path, base_env=os.environ,
+            )
+        except policy_mod.PolicyDenial as denial:
+            self.log_policy_denial(denial, for_step=n["step"])
+            raise Stop(1, str(denial))
+
+    def probe(self, n, cli, seat, route_binding=None):
         """Check, before any build work, that a commit made in this seat's shell reaches the step's record: the CLI
         runs one disposable commit through the launch, sandbox and hook a step gets, in a throwaway repo in the git
         dir, so this branch, its reflog, the checkout and the ledger never see it, whatever git routing the caller's
@@ -957,7 +1065,7 @@ class Conductor:
         before = self.tree()
         self.count += 1
         out, self.reason = self.logs / f"{self.count}-probe.out", None
-        box, env, _ = self.launch(n, cli, "")
+        box, env, _ = self.launch(n, cli, "", route_binding=route_binding)
         clean = {k: v for k, v in os.environ.items() if k not in GIT_ROUTING}
         for key in GIT_ROUTING:
             env.pop(key, None)
@@ -997,7 +1105,7 @@ class Conductor:
             return code, REFUSED
         return code, f"its session made no probe commit, exit {code}{self.why()}"
 
-    def build_unfit(self, n, cli, seat, meta):
+    def build_unfit(self, n, cli, seat, meta, route_binding=None):
         """Why build must pass over this seat before its prompt, or None: with different_vendors true, a seat whose
         code would leave no check seat on another vendor that maps to a CLI; then one whose commits the attribution
         probe cannot credit to it. A missing CLI or a refused model passes here, so the build attempt meets it and
@@ -1007,7 +1115,7 @@ class Conductor:
             vendors = {self.vendor_of(m, strict=False) for m in models} | {seat["vendor"]}
             if not [s for s, _ in self.check_chain(vendors)[1] if self.config["clis"].get(s["vendor"])]:
                 return f"{seat['model']} would leave no check seat on another vendor with a CLI to check its code"
-        code, failed = self.probe(n, cli, seat)
+        code, failed = self.probe(n, cli, seat, route_binding=route_binding)
         if code is None or failed == REFUSED:
             return None
         self.log("attribution", result="fail" if failed else "pass", **({"reason": failed} if failed else {}),
@@ -1027,6 +1135,10 @@ class Conductor:
 
     def jflow_live(self, command, extra_args=()):
         """jflow.py stage or sync, run here with this process's GitHub access; Stop on a failure."""
+        self.require_permission("github", for_step=command)
+        if command == "sync" and any(it.get("op") == "pr" and it.get("do") in ("create", "push", "ready")
+                                     for it in self.outbox_items()):
+            self.require_permission("git_push", for_step="sync")
         result = subprocess.run([sys.executable, str(self.jflow), command, self.slug, "--repo", str(self.repo), *extra_args],
                                 capture_output=True, text=True)
         if result.returncode:
@@ -1036,6 +1148,7 @@ class Conductor:
 
     def remote_ref_sha(self, ref, remote="origin"):
         """Current commit SHA of ref on remote via git ls-remote, or None if the ref does not exist."""
+        self.require_permission("github", for_step="github")
         res = subprocess.run(["git", "-C", str(self.repo), "ls-remote", "--heads", remote, ref],
                              capture_output=True, text=True)
         if res.returncode != 0:
@@ -1063,6 +1176,7 @@ class Conductor:
 
     def gh_api(self, path, body=None, method=None, missing=False):
         """Run gh api with conductor's own GitHub access and parse its JSON response."""
+        self.require_permission("github", for_step="github")
         if body is not None:
             write = ["-X", method or "POST", "--input", "-"]
         elif method:
@@ -1433,6 +1547,7 @@ class Conductor:
         """In GitHub mode with a gate label configured, add or remove that label on the issue."""
         if not (self.gh and self.gate_label):
             return
+        self.require_permission("github", for_step="labels")
         nwo, issue = self.gh_target()
         if not nwo or not issue:
             return
@@ -1604,7 +1719,8 @@ class Conductor:
             effects["accepted_items"].append(f"{am.group(1)} {am.group(2)}")
         return effects
 
-    def attempt(self, n, cli, seat, prompt, session_id=None, fallback=False, answer_ctx=None, step_meta=None):
+    def attempt(self, n, cli, seat, prompt, session_id=None, fallback=False, answer_ctx=None, step_meta=None,
+                route_binding=None):
         """Run one CLI session; return its exit code, None when the binary is missing, and its output. fallback: the
         seat is a fallback seat, which its usage record says whatever --selection-policy is."""
         step_name = "answer" if answer_ctx else n["step"]
@@ -1640,7 +1756,7 @@ class Conductor:
               f"{'resuming the builder session' if resume else 'fresh session'}.", flush=True)
         self.count += 1
         out, self.reason = self.logs / f"{self.count}-{n['step']}.out", None
-        box, env, prompt = self.launch(n, cli, prompt)
+        box, env, prompt = self.launch(n, cli, prompt, route_binding=route_binding)
         # Active time is the CLI's run alone: stage, sync, next, Jev and a human's wait point all fall outside it.
         hooks, record = self.step_hooks(env)
         started, load_failed = time.monotonic(), False
@@ -1707,10 +1823,17 @@ class Conductor:
             self.record_answer_effects(answer_ctx, file_effects)
         return code, text, load_failed
 
-    def launch(self, n, cli, prompt):
+    def launch(self, n, cli, prompt, route_binding=None):
         """The sandbox and environment step n's CLI starts in, and the prompt with the sandbox's note added."""
         box, env = self.box, dict(os.environ)
         env.pop("JFLOW_TRUSTED_DECISIONS", None)
+        route_env, local_ep = route_binding if route_binding else ({}, None)
+        if route_env:
+            env.update(route_env)
+        if local_ep and cli == "codex":
+            box = dict(box, local_endpoint=local_ep)
+        if box["enabled"]:
+            env["CONDUCTOR_SANDBOX"] = "1"
         if self.gh:
             env["JFLOW_GH_LOCAL"] = "1"  # with the sandbox off too: a step never holds the GitHub login's writes
         if cli == "antigravity":
@@ -1918,8 +2041,9 @@ class Conductor:
             fallback = prev.get("selection_policy") == "fallback"
         if n["session"] == "builder":
             if prev and prev["session_id"]:
+                binding = self.enforce_seat_policy(n, prev["cli"], seat)
                 code, text, load_failed = self.attempt(n, prev["cli"], seat, prompt, prev["session_id"], fallback,
-                                                       answer_ctx=answer_ctx, step_meta=step_meta)
+                                                       answer_ctx=answer_ctx, step_meta=step_meta, route_binding=binding)
                 if code == 0:
                     return
                 # Over ACP, a failed session/load happens before session/prompt is ever sent, so pre-existing
@@ -1948,12 +2072,14 @@ class Conductor:
             cli = self.config["clis"].get(seat["vendor"])
             if not cli:
                 raise Stop(1, f"conductor config maps no CLI to vendor {seat['vendor']}")
-            why = self.build_unfit(n, cli, seat, step_meta or {}) if n["step"] == "build" else None
+            binding = self.enforce_seat_policy(n, cli, seat)
+            why = self.build_unfit(n, cli, seat, step_meta or {}, route_binding=binding) if n["step"] == "build" else None
             if why:
                 unfit.append(why)
             else:
+                binding = self.enforce_seat_policy(n, cli, seat)
                 code, text, _ = self.attempt(n, cli, seat, prompt, fallback=fallback,
-                                             answer_ctx=answer_ctx, step_meta=step_meta)
+                                             answer_ctx=answer_ctx, step_meta=step_meta, route_binding=binding)
                 if code == 0:
                     return
                 if code is not None and not REJECTED.search(text):
@@ -1980,6 +2106,7 @@ class Conductor:
         words = " ".join(words.split())
         line = f'Yes: {point} · "{words}" · {dt.date.today().isoformat()}'
         if self.gh:
+            self.require_permission("github", for_step="answer")
             self.guard_pr()
             # The human's yes at this prompt, which says it posts to GitHub, is the approval a public repo needs.
             with tempfile.NamedTemporaryFile("w", suffix=".md", dir=self.logs, delete=False, encoding="utf-8") as f:
@@ -2002,6 +2129,7 @@ class Conductor:
     def context(self):
         """The run as the checker reads it: spec.md and notes.md, or in GitHub mode what jflow.py show prints."""
         if self.gh:
+            self.require_permission("github", for_step="jev")
             result = subprocess.run([sys.executable, str(self.jflow), "show", self.slug, "--repo", str(self.repo)],
                                     capture_output=True, text=True)
             return result.stdout
@@ -2014,6 +2142,15 @@ class Conductor:
         jev, key = self.config["jev"], os.environ.get("TYPESAFE_API_KEY", "").strip()
         if not (jev["enabled"] and key and point in JEV_POINTS) or point in self.jev_approved:
             return None
+        if self.active_policy is not None:
+            try:
+                policy_mod.require_permission(self.active_policy, "jev")
+            except policy_mod.PolicyDenial as denial:
+                self.log_policy_denial(denial, for_step="jev", extra={"point": point})
+                self.log("jev", point=point, decision=None, agreed=False, confidence=None,
+                         who="human", error="policy denied")
+                print("Jev is denied by policy; the human decides.", flush=True)
+                return None
         blocked = self.reviewer_blocked(jev["model"], jev["vendor"], meta)
         if blocked:
             self.log("jev", point=point, decision=None, agreed=False, confidence=None, who="human", error=blocked)
@@ -2175,6 +2312,9 @@ class Conductor:
 
     def drive(self):
         before, first = None, True
+        self.init_policy(persist=True)
+        if self.gh:
+            self.require_permission("github", for_step="conductor")
         self.collect_acks()
         if self.finding_text is not None:
             self.queued_finding, self.provided_finding = self.submit_finding(self.finding_text)
@@ -2321,6 +2461,7 @@ class Conductor:
         if not remotes:
             print("No git remote, so nothing was pushed.", flush=True)
             return
+        self.require_permission("git_push", for_step="push")
         branch, remote = self.git(self.repo, "branch", "--show-current"), "origin" if "origin" in remotes else remotes[0]
         try:
             scan = subprocess.run(["gitleaks", "git", "--no-banner", "--redact", "--log-opts",
@@ -2501,16 +2642,19 @@ def acp_select_options(client, cli, seat, session_id, result):
     return "thought_level" in options
 
 
-def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root):
+def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root, route_binding=None):
     """Run a read-only ACP handshake for one seat (initialize, session/new, Codex mode check, model and
     thought_level selection) and close without session/prompt. Return (ok, detail, has_effort)."""
     env = dict(base_env)
+    route_env, local_ep = route_binding if route_binding else ({}, None)
+    if route_env:
+        env.update(route_env)
     if gh:
         env["JFLOW_GH_LOCAL"] = "1"
     if cli == "antigravity":
         for key in AGY_STRIP_ENV:
             env.pop(key, None)
-    probe_box = box
+    probe_box = dict(box, local_endpoint=local_ep) if (local_ep and cli == "codex") else box
     if cli == "codex":
         codex = shutil.which("codex", path=env.get("PATH"))
         if not codex:
@@ -2518,8 +2662,8 @@ def probe_acp_seat(idx, cli, seat, repo, box, base_env, gh, tmp_root):
         ctmp = tmp_root / f"probe-{idx}-tmp"
         ctmp.mkdir()
         env["TMPDIR"] = str(ctmp)
-        if box["enabled"]:
-            probe_box = dict(box, write=box["write"] + [env["TMPDIR"]])
+        if probe_box["enabled"]:
+            probe_box = dict(probe_box, write=probe_box["write"] + [env["TMPDIR"]])
     elif cli == "copilot":
         chome = tmp_root / f"probe-{idx}-copilot"
         if box["enabled"]:
@@ -2585,9 +2729,34 @@ def preflight(a):
         # Anchor relative $JFLOW_CONFIG to the caller's cwd before reading or launching children in the repo.
         env["JFLOW_CONFIG"] = os.path.join(os.getcwd(), env["JFLOW_CONFIG"])
     jflow = find_jflow(a.jflow)
-    config = load_config(a.config)
-    box = sandbox_policy(config, repo, sorted({git_dir, common}), common if common != git_dir else None)
+    raw_cfg = a.config or os.environ.get("CONDUCTOR_CONFIG")
+    config_path = os.path.join(os.getcwd(), os.path.expanduser(raw_cfg)) if raw_cfg else None
     gh = github_mode(a.slug, repo, env.get("JFLOW_CONFIG"))
+    issue = ISSUE.fullmatch(a.slug) if a.slug else None
+    saved_policy_path = None
+    if a.slug:
+        target_id = str(int(issue[1] or issue[2])) if issue else a.slug
+        saved_policy_path = guards.run_trust_dir(str(Path(common).resolve()), target_id, gh) / "policy.json"
+    try:
+        active_policy = policy_mod.resolve_policy(
+            getattr(a, "policy", None), saved_policy_path,
+            repo=repo, git_dir=git_dir, common_git_dir=common,
+            sandbox_marker=sandbox_context_marker(), persist=False,
+        )
+        if active_policy is not None:
+            policy_mod.check_config_path_trusted(config_path, repo, git_dir, common)
+    except policy_mod.PolicyDenial as denial:
+        raise Stop(1, str(denial))
+    if active_policy is not None:
+        try:
+            config = load_config(a.config)
+            box = sandbox_policy(config, repo, sorted({git_dir, common}), common if common != git_dir else None)
+        except Stop:
+            raise Stop(1, str(policy_mod.PolicyDenial("policy", "host config is invalid")))
+        box = policy_mod.intersect_sandbox(box, active_policy)
+    else:
+        config = load_config(a.config)
+        box = sandbox_policy(config, repo, sorted({git_dir, common}), common if common != git_dir else None)
 
     def jflow_seat(step, *extra):
         res = subprocess.run([sys.executable, str(jflow), "seat", step, "--repo", str(repo), *extra],
@@ -2624,18 +2793,32 @@ def preflight(a):
     for e in entries:
         if e["cli"] is None:
             continue
-        key = (e["cli"], e["model"], e["effort"])
+        key = (e["cli"], e["vendor"], e["model"], e["effort"]) if active_policy is not None else (e["cli"], e["model"], e["effort"])
         if key not in probes:
-            probes[key] = {"cli": e["cli"], "model": e["model"], "effort": e["effort"],
+            probes[key] = {"cli": e["cli"], "vendor": e["vendor"], "model": e["model"], "effort": e["effort"],
                            "labels": [], "primary": False}
         probes[key]["labels"].append(e["label"])
         probes[key]["primary"] = probes[key]["primary"] or e["primary"]
+
+    probe_decisions = {}
+    for key, probe in probes.items():
+        try:
+            binding = policy_mod.verify_seat_binding(
+                active_policy, config, probe, probe["cli"],
+                config_path=config_path, base_env=env,
+            )
+            probe_decisions[key] = (None, binding)
+        except policy_mod.PolicyDenial as denial:
+            probe_decisions[key] = (denial, None)
 
     fmt = lambda items: ", ".join(items) if items else "(none)"
     jev = config["jev"]
     print(f"Conductor preflight: {repo}")
     print("\nConfig:")
     print(f"  transport: {config['transport']}")
+    if active_policy is not None:
+        perms_fmt = ", ".join(f"{k}={str(v).lower()}" for k, v in sorted(active_policy["permissions"].items()))
+        print(f"  policy: active ({perms_fmt})")
     print(f"  sandbox.enabled: {str(box['enabled']).lower()}")
     print(f"  sandbox.allow_local_unix_sockets: {str(box['allow_local_unix_sockets']).lower()}")
     print(f"  sandbox.allowed_hosts: {fmt(box['hosts'])}")
@@ -2668,8 +2851,11 @@ def preflight(a):
 
     if not box["enabled"]:
         record("WARN", "sandbox: sandbox.enabled is false for this repo; steps run with auto-approved permissions without a sandbox")
-    if jev["enabled"] and not env.get("TYPESAFE_API_KEY", "").strip():
-        record("WARN", "jev: jev.enabled is true but TYPESAFE_API_KEY is unset")
+    if jev["enabled"]:
+        if active_policy is not None and not active_policy["permissions"]["jev"]:
+            record("OK", "jev: denied by policy (jev is denied by policy)")
+        elif not env.get("TYPESAFE_API_KEY", "").strip():
+            record("WARN", "jev: jev.enabled is true but TYPESAFE_API_KEY is unset")
     for e in entries:
         if e["cli"] is None:
             record("FAIL" if e["primary"] else "WARN",
@@ -2690,22 +2876,25 @@ def preflight(a):
         record("FAIL", "gitleaks: not found on PATH")
 
     if gh:
-        gh_bin = shutil.which("gh", path=env.get("PATH"))
-        if not gh_bin:
-            record("FAIL", "gh auth: gh is not found on PATH")
+        if active_policy is not None and not active_policy["permissions"]["github"]:
+            record("FAIL", "gh auth: skipped (policy denied (github): github access is denied by policy)")
         else:
-            try:
-                res = subprocess.run([gh_bin, "auth", "status"], capture_output=True, text=True, env=env)
-            except OSError as e:
-                record("FAIL", f"gh auth: cannot run gh ({e.strerror or e})")
+            gh_bin = shutil.which("gh", path=env.get("PATH"))
+            if not gh_bin:
+                record("FAIL", "gh auth: gh is not found on PATH")
             else:
-                if res.returncode == 0:
-                    record("OK", "gh auth: logged in")
+                try:
+                    res = subprocess.run([gh_bin, "auth", "status"], capture_output=True, text=True, env=env)
+                except OSError as e:
+                    record("FAIL", f"gh auth: cannot run gh ({e.strerror or e})")
                 else:
-                    detail = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}").splitlines()[0]
-                    record("FAIL", f"gh auth: not logged in ({detail})")
+                    if res.returncode == 0:
+                        record("OK", "gh auth: logged in")
+                    else:
+                        detail = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}").splitlines()[0]
+                        record("FAIL", f"gh auth: not logged in ({detail})")
 
-    codex_probes = [p for p in probes.values() if p["cli"] == "codex"]
+    codex_probes = [p for k, p in probes.items() if p["cli"] == "codex" and probe_decisions[k][0] is None]
     codex_ok, codex_err = True, None
     if codex_probes:
         codex_primary = any(p["primary"] for p in codex_probes)
@@ -2720,7 +2909,7 @@ def preflight(a):
         else:
             record("OK", f"codex: {ver_str}")
 
-    copilot_probes = [p for p in probes.values() if p["cli"] == "copilot"]
+    copilot_probes = [p for k, p in probes.items() if p["cli"] == "copilot" and probe_decisions[k][0] is None]
     slirp_ok, slirp_err = True, None
     if copilot_probes and box["enabled"] and box["hosts"] and sys.platform.startswith("linux"):
         copilot_primary = any(p["primary"] for p in copilot_probes)
@@ -2734,10 +2923,14 @@ def preflight(a):
 
     tmp_root = Path(tempfile.mkdtemp(prefix="conductor-check-"))
     try:
-        for idx, probe in enumerate(probes.values(), 1):
+        for idx, (key, probe) in enumerate(probes.items(), 1):
             cli, model, effort = probe["cli"], probe["model"], probe["effort"]
             tag = f"probe {cli} / {model} / {effort} [{', '.join(probe['labels'])}]"
             fail_level = "FAIL" if probe["primary"] else "WARN"
+            denial, binding = probe_decisions[key]
+            if denial is not None:
+                record(fail_level, f"{tag}: skipped ({denial})")
+                continue
             if config["transport"] == "headless":
                 bin_name = HEADLESS_BIN[cli]
                 found = shutil.which(bin_name, path=env.get("PATH"))
@@ -2756,7 +2949,8 @@ def preflight(a):
                 if cli == "copilot" and not slirp_ok:
                     record(fail_level, f"{tag}: skipped ACP probe ({slirp_err})")
                     continue
-                ok, detail, has_effort = probe_acp_seat(idx, cli, probe, repo, box, env, gh, tmp_root)
+                ok, detail, has_effort = probe_acp_seat(idx, cli, probe, repo, box, env, gh, tmp_root,
+                                                        route_binding=binding)
                 if not ok:
                     record(fail_level, f"{tag}: {detail}")
                 elif not has_effort:
@@ -2800,6 +2994,8 @@ def main(argv_=None):
                         "cleared --answer resumes and exit 0")
     parser.add_argument("--finding", metavar="FILE", help="a coordinator's finding and its reproduction, a UTF-8 text "
                         "file; conductor delivers it to the builder session once")
+    parser.add_argument("--policy", metavar="FILE",
+                        help="versioned JSON policy file outside the repository and .git")
     parser.add_argument("--attribution", metavar="CLI:MODEL[:EFFORT]", action="append",
                         help="measure whether each named client's commits reach conductor's record, with one "
                         "disposable commit through its own shell and sandbox; run it in a disposable repo; repeat for "
@@ -2904,9 +3100,11 @@ def measure(a):
     c.run, c.log_path = c.state, c.state / "conductor.jsonl"  # never a run.jsonl in the checkout
     failures = 0
     try:
+        c.init_policy(persist=False)
         for cli, seat in seats:
             n = {"step": "build", "n": None, "role": "builder"}
-            code, why = c.probe(n, cli, seat)
+            binding = c.enforce_seat_policy(n, cli, seat)
+            code, why = c.probe(n, cli, seat, route_binding=binding)
             why = "its CLI is not installed" if code is None else why
             c.log("attribution", result="fail" if why else "pass", **({"reason": why} if why else {}),
                   **{"for": "measure", "model": seat["model"], "effort": seat["effort"]})
