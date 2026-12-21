@@ -39,6 +39,12 @@ BASE_URL_ENV_VARS = (
     "OPENAI_BASE_URL", "OPENAI_API_BASE", "ANTHROPIC_BASE_URL",
     "GEMINI_API_BASE", "GOOGLE_GEMINI_BASE_URL", "COPILOT_API_URL",
 )
+CLI_ENDPOINT_ENVS = {
+    "claude": ("ANTHROPIC_BASE_URL",),
+    "codex": ("OPENAI_BASE_URL", "OPENAI_API_BASE"),
+    "copilot": ("COPILOT_API_URL",),
+    "antigravity": ("GEMINI_API_BASE", "GOOGLE_GEMINI_BASE_URL"),
+}
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 DENY_REASONS = {
     "hosted_agents": "hosted agents are denied by policy",
@@ -274,6 +280,18 @@ def has_sandbox_constraints(policy):
     )
 
 
+def _intersect_paths(host_paths, policy_paths):
+    """Intersect two directory/path allowlists, keeping whichever side is narrower when one contains the other."""
+    out = []
+    for host_p in host_paths:
+        for pol_p in policy_paths:
+            if _path_within(host_p, pol_p):
+                out.append(host_p)
+            elif _path_within(pol_p, host_p):
+                out.append(pol_p)
+    return list(dict.fromkeys(out))
+
+
 def intersect_sandbox(box, policy):
     """Intersect host sandbox config box with active policy sandbox ceilings."""
     if policy is None:
@@ -289,17 +307,10 @@ def intersect_sandbox(box, policy):
         hosts = [h for h in box["hosts"] if h.lower() in allowed_hosts]
     git_dirs = list(box["git_dirs"])
     extra_write = [p for p in box["write"] if p not in git_dirs]
-    if sb["allow_write"] is None:
-        kept_write = extra_write
-    else:
-        kept_write = [p for p in extra_write if any(_path_within(p, pol_p) for pol_p in sb["allow_write"])]
+    kept_write = extra_write if sb["allow_write"] is None else _intersect_paths(extra_write, sb["allow_write"])
     write = list(dict.fromkeys(git_dirs + kept_write))
     deny = list(dict.fromkeys(box["deny"] + sb["deny_read"]))
-    if sb["allow_unix_sockets"] is None:
-        sockets = list(box["sockets"])
-    else:
-        allowed_socks = {_norm_path(s) for s in sb["allow_unix_sockets"]}
-        sockets = [s for s in box["sockets"] if _norm_path(s) in allowed_socks]
+    sockets = list(box["sockets"]) if sb["allow_unix_sockets"] is None else _intersect_paths(box["sockets"], sb["allow_unix_sockets"])
     return {
         "enabled": enabled,
         "allow_local_unix_sockets": allow_local_unix,
@@ -493,6 +504,12 @@ def _reload_routes_from_config(config_path, fallback_routes, clis):
     return routes
 
 
+def _canonical_endpoint(url):
+    parsed = urllib.parse.urlsplit(url.strip())
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), port, parsed.path or "/", parsed.query)
+
+
 def verify_seat_route(policy, config, seat, cli, *, config_path=None, base_env=None):
     """Enforce sandbox capability and hosted vs bound local-only route before every CLI call.
     Returns a dict of route environment variables to merge into the child process environment.
@@ -505,7 +522,7 @@ def verify_seat_route(policy, config, seat, cli, *, config_path=None, base_env=N
         return _route_env(route) if isinstance(route, dict) else {}
 
     # Hosted agents are denied: re-read host config routes if present, require bound local_only route,
-    # and re-verify its local destination before every call.
+    # verify its local destination, and require an effective CLI destination env binding matching endpoint.
     live_routes = _reload_routes_from_config(config_path, routes, config.get("clis") or {})
     route = live_routes.get(vendor)
     if not isinstance(route, dict) or not route.get("local_only"):
@@ -523,12 +540,21 @@ def verify_seat_route(policy, config, seat, cli, *, config_path=None, base_env=N
     for val in extra_env.values():
         if URL_SCHEME_RE.match(val.strip()):
             _parse_loopback_url(val, reason_non_local="local route environment points to non-local destination")
+    cli_vars = CLI_ENDPOINT_ENVS.get(cli, ())
+    bound_vars = [v for v in cli_vars if extra_env.get(v, "").strip()]
+    if not bound_vars:
+        raise PolicyDenial("hosted_agents", "local route does not bind cli destination")
+    expected_ep = _canonical_endpoint(endpoint)
     merged_env = dict(os.environ if base_env is None else base_env)
     merged_env.update(extra_env)
     for var in (*PROXY_ENV_VARS, *BASE_URL_ENV_VARS):
         val = merged_env.get(var, "").strip()
         if val:
             _parse_loopback_url(val, reason_non_local="local route environment points to non-local destination")
+    for var in cli_vars:
+        val = merged_env.get(var, "").strip()
+        if val and _canonical_endpoint(val) != expected_ep:
+            raise PolicyDenial("hosted_agents", "local route destination binding mismatch")
     return extra_env
 
 

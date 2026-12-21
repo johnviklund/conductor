@@ -728,15 +728,14 @@ class Conductor:
         self.lock = tuple(acquired)
         try:
             self.log_path = self.run / ("conductor.jsonl" if self.gh else "run.jsonl")
-            self.jflow, self.config = find_jflow(a.jflow), load_config(a.config)
-            gate_label = getattr(a, "gate_label", None)
-            if gate_label is None:
-                gate_label = self.config["labels"]["gate_label"]
-            self.gate_label = gate_label.strip() if gate_label is not None else None
+            self.jflow = find_jflow(a.jflow)
+            self._config_arg = a.config
+            self._gate_label_arg = getattr(a, "gate_label", None)
+            self._sandbox_git_dirs = (sorted({git_dir, common}), common if common != git_dir else None)
+            self.config, self.box, self.gate_label = None, None, None
+            if self.policy_arg is None and not self.policy_path.exists():
+                self._load_host_config()
             self._gh_target = None
-            # The git dir and the common dir are the same folder outside a linked worktree.
-            self.box = sandbox_policy(self.config, self.repo, sorted({git_dir, common}),
-                                      common if common != git_dir else None)
             self.outbox = self.run / "outbox.jsonl"  # jflow.py's queue of GitHub writes, beside its snapshot.json
             self.sync_context_path = self.run / "sync-context.json"
             prune_logs(lambda d: time.time() - d.stat().st_mtime > LOG_DAYS * 86400)
@@ -979,18 +978,36 @@ class Conductor:
             fields.update(extra)
         self.log("policy-denied", **fields)
 
+    def _load_host_config(self):
+        """Load host conductor config, gate label, and base sandbox policy for this repo."""
+        self.config = load_config(self._config_arg)
+        gate_label = self._gate_label_arg if self._gate_label_arg is not None else self.config["labels"]["gate_label"]
+        self.gate_label = gate_label.strip() if gate_label is not None else None
+        # The git dir and the common dir are the same folder outside a linked worktree.
+        git_dirs, common_dir = self._sandbox_git_dirs
+        self.box = sandbox_policy(self.config, self.repo, git_dirs, common_dir)
+
     def init_policy(self, persist=True):
-        """Load saved host-only policy and optional --policy FILE, check narrowing and trust, and intersect sandbox."""
+        """Load saved host-only policy and optional --policy FILE, validate host config safely, and intersect sandbox."""
+        if self.policy_arg is None and not self.policy_path.exists():
+            return
         try:
-            self.active_policy = policy_mod.resolve_policy(
+            candidate = policy_mod.resolve_policy(
                 self.policy_arg, self.policy_path, repo=self.repo, git_dir=self.git_dir,
                 common_git_dir=self.common_git_dir, sandbox_marker=sandbox_context_marker(),
-                persist=persist,
+                persist=False,
             )
-            if self.active_policy is not None:
+            if candidate is not None:
                 policy_mod.check_config_path_trusted(
                     self.config_path, self.repo, self.git_dir, self.common_git_dir
                 )
+            try:
+                self._load_host_config()
+            except Stop:
+                raise policy_mod.PolicyDenial("policy", "host config is invalid")
+            if persist and self.policy_arg is not None and candidate is not None:
+                guards.atomic_write_json(self.policy_path, candidate)
+            self.active_policy = candidate
         except policy_mod.PolicyDenial as denial:
             self.log_policy_denial(denial, for_step="policy")
             raise Stop(1, str(denial))
@@ -1103,7 +1120,7 @@ class Conductor:
     def jflow_live(self, command, extra_args=()):
         """jflow.py stage or sync, run here with this process's GitHub access; Stop on a failure."""
         self.require_permission("github", for_step=command)
-        if command == "sync" and any(it.get("op") == "pr" and it.get("do") in ("create", "push")
+        if command == "sync" and any(it.get("op") == "pr" and it.get("do") in ("create", "push", "ready")
                                      for it in self.outbox_items()):
             self.require_permission("git_push", for_step="sync")
         result = subprocess.run([sys.executable, str(self.jflow), command, self.slug, "--repo", str(self.repo), *extra_args],
@@ -2710,10 +2727,16 @@ def preflight(a):
             policy_mod.check_config_path_trusted(config_path, repo, git_dir, common)
     except policy_mod.PolicyDenial as denial:
         raise Stop(1, str(denial))
-    config = load_config(a.config)
-    box = sandbox_policy(config, repo, sorted({git_dir, common}), common if common != git_dir else None)
     if active_policy is not None:
+        try:
+            config = load_config(a.config)
+            box = sandbox_policy(config, repo, sorted({git_dir, common}), common if common != git_dir else None)
+        except Stop:
+            raise Stop(1, str(policy_mod.PolicyDenial("policy", "host config is invalid")))
         box = policy_mod.intersect_sandbox(box, active_policy)
+    else:
+        config = load_config(a.config)
+        box = sandbox_policy(config, repo, sorted({git_dir, common}), common if common != git_dir else None)
 
     def jflow_seat(step, *extra):
         res = subprocess.run([sys.executable, str(jflow), "seat", step, "--repo", str(repo), *extra],

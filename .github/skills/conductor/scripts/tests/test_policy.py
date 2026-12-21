@@ -274,7 +274,37 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(origin_refs, "")
             self.assertEqual(self.conductor_lines(event="policy-denied")[-1]["capability"], "git_push")
 
-        # 1d. Direct runtime check of an unknown required permission fails closed.
+        # 1d. Denied git_push on GitHub-mode done (pr ready) stops before pushing or readying PR.
+        with self.subTest("git_push denied on pr ready"):
+            self.setUp()
+            self.gh_fixture(checks=ALL_PROVED, fail=["done"])
+            pol_allow = self.write_policy({"schema_version": 1, "permissions": {"git_push": True}},
+                                          path=self.tmp / "pol-allow.json")
+            r_pause = self.conduct("--policy", str(pol_allow), target="#3")
+            self.assertEqual(r_pause.returncode, 1, r_pause.stdout + r_pause.stderr)
+            pushed_before = subprocess.run(
+                ["git", "-C", str(self.tmp / "origin.git"), "rev-parse", "refs/heads/jflow/3"],
+                capture_output=True, text=True, env=self.env,
+            ).stdout.strip()
+            self.assertTrue(pushed_before)
+            (self.tmp / "scenario.json").write_text(json.dumps({
+                "target": "#3", "checks": ALL_PROVED, "done_commit_files": {"WORKLOG.md": "done\n"},
+            }), encoding="utf-8")
+            pol_no_push = self.write_policy({"schema_version": 1, "permissions": {"git_push": False}},
+                                            path=self.tmp / "pol-no-push.json")
+            r_ready = self.conduct("--policy", str(pol_no_push), target="#3")
+            self.assertEqual(r_ready.returncode, 1, r_ready.stdout + r_ready.stderr)
+            pushed_after = subprocess.run(
+                ["git", "-C", str(self.tmp / "origin.git"), "rev-parse", "refs/heads/jflow/3"],
+                capture_output=True, text=True, env=self.env,
+            ).stdout.strip()
+            self.assertEqual(pushed_after, pushed_before)
+            gh_state = json.loads((self.tmp / "gh.json").read_text(encoding="utf-8"))
+            self.assertTrue(gh_state["pulls"][0]["draft"])
+            self.assertEqual(self.conductor_lines(target="#3", gh=True, event="policy-denied")[-1]["capability"],
+                             "git_push")
+
+        # 1e. Direct runtime check of an unknown required permission fails closed.
         with self.assertRaises(policy_mod.PolicyDenial) as ctx:
             policy_mod.require_permission(None, "unknown_future_cap")
         self.assertEqual(ctx.exception.capability, "unknown_future_cap")
@@ -379,6 +409,21 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertEqual(self.calls("probe.jsonl"), [])
             self.assertEqual(self.calls("argv.jsonl"), [])
+
+        # 3e. Unbound local route (no CLI destination env binding) -> exits 1, 0 probe or step calls.
+        with self.subTest("unbound local route missing cli env binding"):
+            _, pol = setup_local_seats(local_check=True)
+            cfg_path = Path(self.env["CONDUCTOR_CONFIG"])
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["routes"]["local"].pop("endpoint_env", None)
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            r = self.conduct("--policy", str(pol))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.calls("probe.jsonl"), [])
+            self.assertEqual(self.calls("argv.jsonl"), [])
+            denials = self.conductor_lines(event="policy-denied")
+            self.assertEqual(denials[-1]["capability"], "hosted_agents")
+            self.assertIn("bind", denials[-1]["reason"])
 
     # ------------------------------------------------------------------ Row 4
 
@@ -526,6 +571,22 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(self.calls("argv.jsonl"), [])
             self.assertEqual(self.conductor_lines(event="policy-denied")[-1]["capability"], "sandbox")
 
+        # 5d. allow_write path intersection preserves a narrower policy child inside a broader host parent.
+        with self.subTest("allow_write child intersection"):
+            base_box = {
+                "enabled": True, "allow_local_unix_sockets": False, "hosts": [],
+                "write": ["/workspace/.git", "/opt/assets", "/opt/other"],
+                "deny": ["~/.ssh", "~/.config/gh"], "sockets": [], "git_dirs": ["/workspace/.git"],
+            }
+            narrowed = policy_mod.intersect_sandbox(
+                base_box,
+                policy_mod.validate_policy({
+                    "schema_version": 1,
+                    "sandbox": {"allow_write": ["/opt/assets/generated"]},
+                }),
+            )
+            self.assertEqual(narrowed["write"], ["/workspace/.git", "/opt/assets/generated"])
+
     # ------------------------------------------------------------------ Row 6
 
     def test_row6_denials_omit_sensitive_markers_and_check_read_only(self):
@@ -550,23 +611,38 @@ class PolicyTests(unittest.TestCase):
         endpoint, _ = self.start_local_route_stub(state)
         self.write_config({
             "schema_version": 1, "transport": "headless",
-            "routes": {"anthropic": {"local_only": True, "cli": "claude", "endpoint": endpoint}},
+            "routes": {"anthropic": {"local_only": True, "cli": "claude", "endpoint": endpoint,
+                                     "endpoint_env": "ANTHROPIC_BASE_URL"}},
         })
         pol_local = self.write_policy({"schema_version": 1, "permissions": {"hosted_agents": False}})
         r_redir = self.conduct("--policy", str(pol_local), target="#3")
         self.assertEqual(r_redir.returncode, 1)
 
+        # Malformed external host config under an active --policy: safe denial logged, 0 path leaks, 0 CLI calls.
+        bad_cfg = self.tmp / markers[2] / "bad-config.json"
+        bad_cfg.parent.mkdir(parents=True, exist_ok=True)
+        bad_cfg.write_text("{not valid json", encoding="utf-8")
+        r_bad_cfg = self.conduct("--config", str(bad_cfg), "--policy", str(pol_local), target="#3")
+        self.assertEqual(r_bad_cfg.returncode, 1)
+        self.assertEqual(self.calls("argv.jsonl"), [])
+
         # Check stderr and conductor.jsonl for 0 leaks and valid safe denial records.
         git_dir = Path(self.git("rev-parse", "--path-format=absolute", "--git-dir"))
         log_text = (git_dir / "jflow" / "3" / "conductor.jsonl").read_text(encoding="utf-8")
-        combined = r_bad.stderr + "\n" + r_redir.stderr + "\n" + log_text
+        combined = r_bad.stderr + "\n" + r_redir.stderr + "\n" + r_bad_cfg.stderr + "\n" + log_text
         for marker in markers:
             self.assertNotIn(marker, combined)
         denials = self.conductor_lines(target="#3", gh=True, event="policy-denied")
-        self.assertGreaterEqual(len(denials), 2)
+        self.assertGreaterEqual(len(denials), 3)
         for d in denials:
             self.assertIn(d["capability"], ("policy", "hosted_agents", "unknown_permission"))
             self.assertTrue(d["reason"])
+
+        # --check --policy with malformed external host config also omits path markers and writes nothing.
+        r_chk_bad = self.run_check("#3", "--config", str(bad_cfg), "--policy", str(pol_local))
+        self.assertEqual(r_chk_bad.returncode, 1)
+        for marker in markers:
+            self.assertNotIn(marker, r_chk_bad.stdout + r_chk_bad.stderr)
 
         # 6b. --check --policy stays read-only, skips denied probes and gh auth, and leaks 0 markers.
         with self.subTest("check --policy read-only"):

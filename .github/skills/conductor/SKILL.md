@@ -97,11 +97,16 @@ policy, standalone defaults apply unchanged.
   `permissions.git_push` is false, conductor stops with exit 1 before any GitHub or push call.
 - **Bound local routes.** When `permissions.hosted_agents` is false, every primary, fallback,
   resumed, and probe call requires a matching entry in the host config's `routes` map with
-  `local_only: true` and a loopback `endpoint` URL. Optional `cli`, `models`, `endpoint_env`, and
-  `env` fields bind the route further. Before every call, conductor re-reads the host config routes,
-  checks loopback DNS resolution, sends a no-redirect loopback verification probe, and verifies
-  child proxy and provider base-URL variables stay on loopback. A hosted fallback or a local
-  endpoint that redirects to a non-local target exits 1 with zero probe or step calls.
+  `local_only: true`, a loopback `endpoint` URL, and a matching CLI destination binding via
+  `endpoint_env` or `env`. Each CLI requires its own destination variable matching `endpoint`:
+  `ANTHROPIC_BASE_URL` for `claude`, `OPENAI_BASE_URL` or `OPENAI_API_BASE` for `codex`,
+  `COPILOT_API_URL` for `copilot`, and `GEMINI_API_BASE` or `GOOGLE_GEMINI_BASE_URL` for
+  `antigravity`. Optional `cli` and `models` fields bind the route further. Before every call,
+  conductor re-reads the host config routes, checks loopback resolution, sends a no-redirect
+  loopback verification probe, verifies the CLI destination binding matches `endpoint`, and checks
+  that child proxy and provider base-URL variables stay on loopback. An unbound local route, a
+  hosted fallback, or a local endpoint that redirects to a non-local target exits 1 with zero probe
+  or step calls.
 - **Sandbox intersection.** Policy sandbox ceilings intersect with host sandbox settings across all
   calls. `required: true` or any policy sandbox ceiling enables the sandbox even when host config
   disables it, intersects `allowed_hosts`, `allow_write`, and `allow_unix_sockets`, unions
