@@ -4033,8 +4033,36 @@ class ConductorTests(unittest.TestCase):
                 if mode == "github":
                     self.assertNotIn("probe", (self.tmp / "gh.json").read_text())
 
+    def test_claude_sandbox_shell_keeps_build_seat(self):
+        """A shell that replaces GIT_CONFIG_PARAMETERS, as Claude Code's sandbox does, still runs the commit hook through
+        GIT_CONFIG_COUNT: the primary seat passes the probe and builds, its commits are credited to it, the repo's own
+        hook runs once a commit, and a caller's own GIT_CONFIG_COUNT entry still reaches the step."""
+        for transport, strip in (("headless", "parameters"), ("acp", "parameters"), ("headless", None)):
+            with self.subTest(transport=transport, strip=strip):
+                self.setUp()
+                if transport == "acp":
+                    self.acp_config()
+                self.env.update(GIT_CONFIG_PARAMETERS="'safe.directory'='*'", GIT_CONFIG_COUNT="1",
+                                GIT_CONFIG_KEY_0="demo.caller", GIT_CONFIG_VALUE_0="kept")
+                self.fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: strip} if strip else {})
+                ran = self.tmp / "own-hook.log"
+                own = self.repo / ".git/hooks/post-commit"
+                own.parent.mkdir(exist_ok=True)
+                own.write_text(f'#!/bin/sh\necho "$(git rev-parse HEAD) $(git config demo.caller)" >> "{ran}"\n')
+                own.chmod(0o755)
+                result = self.conduct()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([(l["model"], l["result"]) for l in self.lines("attribution")], [(CLAUDE, "pass")])
+                self.assertEqual(self.lines("fallback"), [])
+                built = [c for r in self.ledger() if r["step"] == "build" for c in r["commits"]]
+                self.assertTrue(built)
+                self.assertEqual({r["model"] for r in self.ledger() if r["step"] == "build"}, {CLAUDE})
+                seen = ran.read_text().splitlines()
+                for commit in built:
+                    self.assertEqual(seen.count(f"{commit} kept"), 1)
+
     def test_dropped_hook_stops_before_build(self):
-        """#44 row 3: a build seat whose shell keeps only safe.directory in GIT_CONFIG_PARAMETERS, or drops
+        """#44 row 3: a build seat whose shell drops core.hooksPath from both git config variables, or drops
         CONDUCTOR_STEP_COMMITS, fails the probe; with no fallback, conductor stops before build and changes nothing.
         The CLI also prints model_not_found, which must not pass its probe commit off as a refused model."""
         for strip, words in (("hookspath", "drops core.hooksPath"), ("record", "drops CONDUCTOR_STEP_COMMITS")):
@@ -4146,7 +4174,7 @@ class ConductorTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(result.stdout.splitlines()[:2], [
                 f"PASS  claude {CLAUDE} medium",
-                "FAIL  codex gpt-6.1-sol high: its shell drops core.hooksPath from GIT_CONFIG_PARAMETERS, so "
+                "FAIL  codex gpt-6.1-sol high: its shell drops core.hooksPath from git's environment config, so "
                 "conductor's commit hook never ran"])
             self.assertIn("Attribution: 1 of 2 clients passed.", result.stdout)
             self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain", "--untracked-files=all"),
