@@ -410,9 +410,10 @@ Conductor refuses it with exit 1 when it is empty, too long or holds a key-like 
 
 ## Who wrote the code
 
-Each step's git runs with a `post-commit` hook, set through `GIT_CONFIG_PARAMETERS` as
-`core.hooksPath`. The hook writes each commit the step's own git creates to a record file that only the
-step's environment names, `CONDUCTOR_STEP_COMMITS` in `<git-dir>/jflow/<id>/`. Wrappers in that hooks
+Each step's git runs with a `post-commit` hook, set as `core.hooksPath` through both
+`GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`, because Claude Code's sandbox shell replaces the first
+and keeps the second. The hook writes each commit the step's own git creates to a record file that only
+the step's environment names, `CONDUCTOR_STEP_COMMITS` in `<git-dir>/jflow/<id>/`. Wrappers in that hooks
 folder run the repo's own hooks as before. Commit, amend, cherry-pick and rebase picks run the hook; a
 reset, checkout or fast-forward creates no commit and runs none. After the step, conductor credits the
 step with the new commits on the branch that are in its record. It writes them to `contributions.jsonl`
@@ -430,7 +431,7 @@ and commit trailers never establish a vendor.
   step reset, checked out or fast-forwarded onto. Conductor stops with exit 1 right after that step,
   before it syncs or pushes anything, as for unknown authorship below. A step's own non-fast-forward
   `git merge` runs `post-merge`, not `post-commit`, so its merge commit stops the run the same way. A
-  CLI that drops `GIT_CONFIG_PARAMETERS` or `CONDUCTOR_STEP_COMMITS` from its commands' environment, or
+  CLI that drops both git variables, or `CONDUCTOR_STEP_COMMITS`, from its commands' environment, or
   a sandbox that cannot write `<git-dir>/jflow/<id>/`, makes every commit it writes look outside.
 
 - **Attribution probe.** Before it sends `jflow build` to a seat, conductor starts that seat's CLI as
@@ -440,9 +441,8 @@ and commit trailers never establish a vendor.
   the checkout, `git worktree list`, `contributions.jsonl` and GitHub never see the probe. Each probe
   logs an `"event": "attribution"` line with `result` `pass` or `fail`, the model, the effort and a
   safe `reason`; nothing the CLI printed is shown, logged or kept. A seat whose shell drops
-  `core.hooksPath` or `CONDUCTOR_STEP_COMMITS`, as Claude Code's sandbox shell did on `hq#299`, gets
-  no build prompt: build moves to the seat's named fallback, which is probed in turn, and its usage
-  records `selection_policy` `fallback`. With `different_vendors` true, a build seat whose vendor
+  `core.hooksPath` or `CONDUCTOR_STEP_COMMITS` gets no build prompt: build moves to the seat's named
+  fallback, which is probed in turn, and its usage records `selection_policy` `fallback`. With `different_vendors` true, a build seat whose vendor
   would leave no check seat on another vendor with a mapped CLI is passed over the same way, without
   a probe. When no seat is left, conductor stops with exit 1 before build, names each seat's reason
   and says what to change. A missing CLI or a refused model falls back as for any step. The probe

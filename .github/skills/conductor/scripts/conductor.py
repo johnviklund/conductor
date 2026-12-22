@@ -171,18 +171,20 @@ ADD_SEAT = ("Add a check seat or fallback on a vendor that wrote no code in this
 # Before build, a seat's CLI makes one disposable commit through its own shell and sandbox, in a throwaway repo, so
 # conductor learns whether that shell keeps the hook its commits need. Claude Code's sandbox shell kept only
 # safe.directory in GIT_CONFIG_PARAMETERS (hq#299 at a890177, j-skills#53 at 77d9f21, 2026-12), so its build commits
-# reached no record and the run stopped on unknown authorship after the work was done. The command is the last line.
+# reached no record and the run stopped on unknown authorship after the work was done. It leaves GIT_CONFIG_COUNT
+# alone (measured 2026-12-22, Claude Code 2.1.331 and 2.1.354), so step_hooks() sets both. The command is the last line.
 PROBE = ("Conductor attribution probe. Run the one shell command on the last line with your shell tool, exactly as "
          "written and nothing else, then reply with the single word done.\n\n")
 REFUSED = "the model was refused"
 # What `git rev-parse --local-env-vars` lists, less the config it reads: a caller's GIT_DIR or GIT_INDEX_FILE beats the
-# probe's -C, so its commit would land on the caller's branch. The probe keeps GIT_CONFIG_PARAMETERS, which it tests.
+# probe's -C, so its commit would land on the caller's branch. The probe keeps GIT_CONFIG_PARAMETERS and
+# GIT_CONFIG_COUNT, which it tests.
 GIT_ROUTING = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
                "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
                "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE")
-PROBE_HELP = ("To recover, give build a fallback seat whose CLI keeps GIT_CONFIG_PARAMETERS and CONDUCTOR_STEP_COMMITS "
-              "in its commands' environment and leaves a check seat on another vendor, in $JFLOW_CONFIG or "
-              ".jflow/config.json, or map the vendor to another CLI in the conductor config, then rerun conductor. "
+PROBE_HELP = ("To recover, give build a fallback seat whose CLI keeps GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT, and "
+              "CONDUCTOR_STEP_COMMITS, in its commands' environment and leaves a check seat on another vendor, in "
+              "$JFLOW_CONFIG or .jflow/config.json, or map the vendor to another CLI in the conductor config, then rerun conductor. "
               "conductor.py --attribution CLI:MODEL measures a CLI on its own.")
 # What a CLI prints can name its account, session, environment or keys; anything conductor shows of it goes through
 # redact() first. An email, a key, a UUID or long hex id and a quoted git config pair lose their value. After a session
@@ -870,8 +872,9 @@ class Conductor:
         return f"Queued finding {fid}.", (fid, info, text)
 
     def step_hooks(self, env, probe=False):
-        """Give one step a post-commit hook, through GIT_CONFIG_PARAMETERS, that writes each commit its own git
-        creates to a record file only its environment names; wrappers keep the repo's own hooks running. Commits
+        """Give one step a post-commit hook, through GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT, since a client's
+        shell may replace either, that writes each commit its own git creates to a record file only its environment
+        names; wrappers keep the repo's own hooks running. Git reads core.hooksPath once, so the hook runs once. Commits
         made by any other process, in this worktree or another, never reach the record. Return the hooks folder and
         the record. probe: the attribution probe's hooks, the post-commit hook alone, which also leaves a file named
         ran in the hooks folder, so a dropped record path tells apart from a dropped hooks path."""
@@ -889,6 +892,9 @@ class Conductor:
             (hooks / name).chmod(0o755)
         quoted = "'" + str(hooks).replace("'", "'\\''").replace("!", "'\\!'") + "'"
         env["GIT_CONFIG_PARAMETERS"] = f"{env.get('GIT_CONFIG_PARAMETERS', '')} 'core.hookspath'={quoted}".strip()
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)  # git refuses a malformed count before conductor gets here
+        env.update({"GIT_CONFIG_COUNT": str(count + 1), f"GIT_CONFIG_KEY_{count}": "core.hooksPath",
+                    f"GIT_CONFIG_VALUE_{count}": str(hooks)})
         env["CONDUCTOR_STEP_COMMITS"] = str(record)
         return hooks, record
 
@@ -1099,7 +1105,7 @@ class Conductor:
         if made:  # the session ran the command, so a refusal in its output is beside the point
             return code, ("its shell drops CONDUCTOR_STEP_COMMITS or cannot write the record it names, so "
                                 "conductor's commit hook ran and recorded nothing" if ran else
-                                "its shell drops core.hooksPath from GIT_CONFIG_PARAMETERS, so conductor's commit "
+                                "its shell drops core.hooksPath from git's environment config, so conductor's commit "
                                 "hook never ran")
         if REJECTED.search(text):
             return code, REFUSED

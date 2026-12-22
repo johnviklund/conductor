@@ -28,8 +28,9 @@ for the test to interrupt conductor).
 usage (each CLI ends as the real one does with usage on: Claude Code's result object, Codex's two turn.completed
 lines, agy's JSON with input and output only, and Copilot's text summary, with its two models' metrics in the
 --usage-output-file it was given).
-strip_hooks (model -> "hookspath" or "record": that model's shell keeps only safe.directory in GIT_CONFIG_PARAMETERS,
-as Claude Code's sandbox shell did on hq#299, or unsets CONDUCTOR_STEP_COMMITS, for every git command it runs).
+strip_hooks (model -> "parameters", "hookspath" or "record": that model's shell keeps only safe.directory in
+GIT_CONFIG_PARAMETERS, as Claude Code's sandbox shell does, or also drops GIT_CONFIG_COUNT, or unsets
+CONDUCTOR_STEP_COMMITS, for every git command it runs).
 noise (text every CLI prints on stdout and on stderr first, standing for account, session and environment values).
 An attribution probe prompt runs its last line in sh and changes nothing else; its argv goes to probe.jsonl beside
 FAKE_LOG, not FAKE_LOG.
@@ -80,11 +81,13 @@ else:
     effort = opt("--effort") or opt("--reasoning-effort")
 
 strip = scenario.get("strip_hooks", {}).get(model)
-if strip == "hookspath":
+if strip in ("parameters", "hookspath"):
     kept = re.findall(r"'safe\.directory'='[^']*'", os.environ.get("GIT_CONFIG_PARAMETERS", ""))
     os.environ.pop("GIT_CONFIG_PARAMETERS", None)
     if kept:
         os.environ["GIT_CONFIG_PARAMETERS"] = " ".join(kept)
+    if strip == "hookspath":
+        os.environ.pop("GIT_CONFIG_COUNT", None)
 elif strip == "record":
     os.environ.pop("CONDUCTOR_STEP_COMMITS", None)
 if scenario.get("noise"):
