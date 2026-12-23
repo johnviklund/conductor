@@ -1079,11 +1079,13 @@ class Conductor:
         repo = self.state / f"probe-{hooks.name[6:]}"
         try:
             subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True, env=clean)
+            # The user's own hooks stay off here, not through --no-verify: a client whose deny rules name that flag
+            # refuses the command. The step's hooks path comes from the environment, which beats this one.
             for key, value in (("user.name", "conductor probe"), ("user.email", "probe@conductor.invalid"),
-                               ("commit.gpgsign", "false")):
+                               ("commit.gpgsign", "false"), ("core.hooksPath", os.devnull)):
                 subprocess.run(["git", "-C", str(repo), "config", key, value], check=True, capture_output=True,
                                env=clean)
-            prompt = PROBE + f"git -C {shlex.quote(str(repo))} commit --allow-empty --no-verify -q -m probe"
+            prompt = PROBE + f"git -C {shlex.quote(str(repo))} commit --allow-empty -q -m probe"
             if self.acp(cli):
                 code, text, *_ = self.acp_step(n, cli, seat, prompt, None, box, env, out, quiet=True)
             else:
