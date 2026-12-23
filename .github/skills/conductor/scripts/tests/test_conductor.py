@@ -4084,6 +4084,27 @@ class ConductorTests(unittest.TestCase):
                 self.assertEqual((self.tmp / "gh.json").read_text(), gh_state)
                 self.assertEqual(self.pushed(), "")
 
+    def test_probe_needs_no_flag_that_skips_hooks(self):
+        """The probe's command has no --no-verify, which a client's deny rules may forbid, and the user's own hooks
+        still cannot refuse the probe's commit or hide why a probe failed."""
+        for strip, code, words in ((None, 0, ""), ("hookspath", 1, "its shell drops core.hooksPath")):
+            with self.subTest(strip=strip):
+                self.setUp()
+                hooks = self.tmp / "own-hooks"
+                hooks.mkdir()
+                (hooks / "pre-commit").write_text('#!/bin/sh\ncase "$(git rev-parse --show-toplevel)" in\n'
+                                                  '*/probe-*) exit 1 ;;\nesac\n')
+                (hooks / "pre-commit").chmod(0o755)
+                (self.tmp / "gitconfig").write_text(f'[core]\n\thooksPath = "{hooks}"\n')
+                self.env["GIT_CONFIG_GLOBAL"] = str(self.tmp / "gitconfig")
+                self.fixture(checks=ALL_PROVED, strip_hooks={CLAUDE: strip} if strip else {})
+                result = self.conduct()
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(words, result.stderr)
+                (probe,) = self.probes()
+                self.assertIn(" commit --allow-empty ", probe[2])
+                self.assertNotIn("--no-verify", probe[2])
+
     def test_attribution_fallback_builds_with_independent_check(self):
         """#44 row 4: the primary build seat fails the probe, so its fallback on another vendor is probed and builds,
         credited and recorded as a fallback, and check runs on a third vendor."""
